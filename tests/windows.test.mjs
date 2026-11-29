@@ -361,7 +361,9 @@ function askProgram(request, { action = "dialog.DialogResult = DialogResult.Canc
 	const dir = scratch();
 	const source = join(ROOT, "crates", "ai-vault", "windows", "dialog.cs");
 	const anchored = "            var dialog = new Dialog(theme, request);\n            var result = dialog.ShowDialog();";
-	const text = readFileSync(source, "utf8");
+	// A checkout with core.autocrlf=true (GitHub's Windows runners) has CRLF
+	// line endings; the anchor is written with LF, so normalise before matching.
+	const text = readFileSync(source, "utf8").replace(/\r\n/g, "\n");
 	const occurrences = text.split(anchored).length - 1;
 	assert.equal(occurrences, 1, "dialog.cs still shows the dialog the same way");
 	const script = text.replace(anchored, `${anchored.replace("var result = dialog.ShowDialog();", "")}
