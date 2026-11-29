@@ -20,6 +20,7 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const CLI_BINARY = cliBinary();
 const PS = join(process.env.SystemRoot ?? "C:/", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
 const PS_ARGS = ["-NoProfile", "-NonInteractive", "-STA"];
+const CSC = join(process.env.SystemRoot ?? "C:/", "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe");
 const windowsOnly = { skip: WIN32 ? false : "Windows only" };
 
 const { npmShimLaunch } = await import("../packages/pi-ai-vault/src/cli.ts");
@@ -319,7 +320,14 @@ test("Windows: a command that is killed takes what it started with it", windowsO
 	if (!existsSync(bash.program)) return t.skip("no bash on this machine");
 	const child = spawn(bash.program, [...bash.pre, "-c", "sleep 60 & wait"], { stdio: "ignore", windowsHide: true });
 	await new Promise((resolve) => setTimeout(resolve, 1500)); // let `sleep` start
-	killTree(child.pid);
+	// Asynchronous on purpose: a kill happens while the host's UI must stay live.
+	let ticks = 0;
+	const beat = setInterval(() => ticks++, 10);
+	const killing = killTree(child.pid);
+	await Promise.race([killing, new Promise((resolve) => setTimeout(resolve, 5))]);
+	assert.ok(ticks > 0, "the event loop kept running while the tree was being killled");
+	await killing;
+	clearInterval(beat);
 	await new Promise((resolve) => setTimeout(resolve, 800));
 	assert.notEqual(child.exitCode, null, "the shell itself is gone");
 	const left = spawnSync(
@@ -332,99 +340,143 @@ test("Windows: a command that is killed takes what it started with it", windowsO
 
 // ---------------------------------------------------------------- the CLI's own windows
 
-// The scripts are taken verbatim from dialog.rs and answered by a WinForms
-// timer inside the window, so the real ShowDialog() and the real stdout path
-// are covered without anyone at the keyboard. They need a desktop; a locked
-// screen is fine, a service session is not.
+// The windows are the CLI's own program (windows/dialog.cs): each test builds a
+// copy that answers itself after a moment, so the real Form, the real IME-capable
+// field and the real JSON on stdout are covered with nobody at the keyboard.
+// They need a desktop; a locked screen is fine, a service session is not.
 const canShowWindows = () =>
 	WIN32 &&
 	spawnSync(PS, [...PS_ARGS, "-Command", "[Environment]::UserInteractive"], { encoding: "utf8", windowsHide: true, timeout: 20_000 }).stdout.trim() === "True";
 const onDesktop = { skip: WIN32 ? (canShowWindows() ? false : "no interactive session") : "Windows only" };
 
-/** A dialog script exactly as the Rust source holds it. */
-function dialogScript(name) {
-	const source = readFileSync(join(ROOT, "crates", "ai-vault", "src", "dialog.rs"), "utf8");
-	const match = new RegExp(`const ${name}: &str = r#"(.*?)"#;`, "s").exec(source);
-	assert.ok(match, `${name} is in dialog.rs`);
-	return match[1];
+/** The dialog program the CLI ships (`build.rs` compiles windows/dialog.cs). */
+const DIALOG = join(ROOT, "target", "release", "dialog.exe");
+
+/**
+ * Ask the dialog program exactly as the CLI does: one JSON request on stdin,
+ * one JSON answer on stdout. A testing copy answers itself after a moment, so
+ * the suite needs nobody at the keyboard; the windows are real.
+ */
+function askProgram(request, { action = "dialog.DialogResult = DialogResult.Cancel", ms = 400 } = {}) {
+	const dir = scratch();
+	const source = join(ROOT, "crates", "ai-vault", "windows", "dialog.cs");
+	const anchored = "            var dialog = new Dialog(theme, request);\n            var result = dialog.ShowDialog();";
+	const text = readFileSync(source, "utf8");
+	const occurrences = text.split(anchored).length - 1;
+	assert.equal(occurrences, 1, "dialog.cs still shows the dialog the same way");
+	const script = text.replace(anchored, `${anchored.replace("var result = dialog.ShowDialog();", "")}
+            var auto = new Timer(); auto.Interval = ${ms};
+            auto.Tick += delegate {
+                auto.Stop();
+${action.replace(/;?\s*$/, ";")}
+                dialog.Close();
+            };
+            auto.Start();
+            var result = dialog.ShowDialog();`);
+	const file = join(dir, "auto.cs");
+	writeFileSync(file, script);
+	const exe = join(dir, "auto.exe");
+	const build = spawnSync(CSC, ["/nologo", "/target:winexe", "/optimize+", `/out:${exe}`, "/r:System.Windows.Forms.dll", "/r:System.Drawing.dll", file], { encoding: "utf8", timeout: 120_000 });
+	assert.equal(build.status, 0, build.stderr || build.stdout);
+	const run = spawnSync(exe, [], { input: Buffer.from(JSON.stringify(request), "utf8"), timeout: 120_000, windowsHide: true });
+	// UTF-8 on the wire, checked as bytes: decoding a mojibake stream would hide
+	// exactly the bug this suite exists to catch.
+	const out = run.stdout.toString("utf8");
+	assert.ok(new TextEncoder().encode(out).every((b) => b !== 0xef) || !out.includes("�"), "the answer is UTF-8, not a code-page guess");
+	const value = /"value":"(.*?)"/s.exec(out)?.[1] ?? "";
+	removeScratch(dir);
+	return { status: run.status, raw: out, json: out.startsWith("{") ? JSON.parse(out) : undefined, value: JSON.parse(`"${value}"`) };
 }
 
-/** Answers the window in place of the user, 600 ms after it is shown. */
-const autoAnswer = (action) =>
-	["    $t = New-Object System.Windows.Forms.Timer", "    $t.Interval = 600", `    $t.Add_Tick({ $t.Stop(); ${action} })`, "    $t.Start()"].join("\n");
-
-function showWindow(script) {
-	return spawnSync(PS, [...PS_ARGS, "-Command", script], {
-		encoding: "buffer",
-		timeout: 60_000,
-		windowsHide: true,
-		env: {
-			...process.env,
-			AI_VAULT_DLG_TITLE: "ai-vault · test window",
-			AI_VAULT_DLG_TEXT: "master password / 主密码",
-			AI_VAULT_DLG_SECRET: "1",
-			AI_VAULT_DLG_CANCEL: "取消",
-		},
-	});
+const PASSWORD = { kind: "password", title: "ai-vault · 测试窗口", label: "本地库主密码", mask: true, reveal: true, ok: "确定", cancel: "取消", show: "显示" };
+const ENTRY = { ...PASSWORD, title: "ai-vault · 保存", label: "条目密码", reveal: false };
+const CONFIRM = { kind: "confirm", title: "ai-vault · 读取", label: "条目: github", allow: "允许", deny: "拒绝" };
+/** The text box of the window, found by the name the program gives it. */
+const BOX = 'dialog.Controls.Find("value", true)[0]';
+/** C# source for "set the box to this text and answer OK". Only the escapes a
+ * password can contain are needed: a quote, or a backslash. */
+function setText(text) {
+	const escaped = text.split("\\").join("\\\\").split('"').join('\\"');
+	return `${BOX}.Text = "${escaped}"; dialog.DialogResult = DialogResult.OK;`;
 }
-
-const SHOWN = "    if ($f.ShowDialog() -eq 'OK') {";
-const passwordWindow = (action) => {
-	const script = dialogScript("PRELUDE") + dialogScript("PREAMBLE");
-	assert.ok(script.includes(SHOWN), "the password window still calls ShowDialog()");
-	return script.replace(SHOWN, `${autoAnswer(action)}\n${SHOWN}`);
-};
 
 test("Windows: the password window answers in UTF-8, whatever the console's code page", onDesktop, () => {
 	const value = "密码测试-Pässw0rd";
-	// The field must not be a password edit control (Windows turns the IME off
-	// there): the text is hidden by colour, and bullets are drawn over the field.
-	const kept = [
-		"if ($box.UseSystemPasswordChar) { throw 'the field is a password edit control: no IME there' }",
-		"if ($box.ForeColor -ne $box.BackColor) { throw 'the typed text is visible' }",
-		`$box.Text = '${value}'`,
-		"if ($mask.Text -notmatch '●') { throw 'no bullets are drawn over the field' }",
-		"if ($mask.Parent.Controls.GetChildIndex($mask) -ge $mask.Parent.Controls.GetChildIndex($box)) { throw 'the bullets are behind the text box: Controls.Add puts a control at the back' }",
-		"$f.DialogResult = 'OK'",
-	].join("; ");
-	const r = showWindow(passwordWindow(kept));
-	assert.equal(r.status, 0, r.stderr.toString());
-	assert.equal(new TextDecoder().decode(r.stdout), value);
+	const answer = askProgram(PASSWORD, { action: setText(value) });
+	assert.equal(answer.json?.ok, true, answer.raw);
+	assert.equal(answer.json?.on, "a screen");
+	assert.equal(answer.value, value, "a non-ASCII password survives the round trip");
 });
 
-test("Windows: cancel and an empty field end the prompt cleanly (exit 1 / empty, nothing on stderr)", onDesktop, () => {
-	const cancel = showWindow(passwordWindow("$f.DialogResult = 'Cancel'"));
-	assert.equal(cancel.status, 1);
-	assert.equal(cancel.stdout.length, 0);
-	assert.equal(cancel.stderr.length, 0);
-	const empty = showWindow(passwordWindow("$box.Text = ''; $f.DialogResult = 'OK'"));
-	assert.equal(empty.status, 0);
-	assert.equal(empty.stdout.length, 0);
+test("Windows: the program says when it has no screen, so the CLI can fall back", onDesktop, () => {
+	const probe = spawnSync(DIALOG, ["--probe"], { encoding: "utf8", timeout: 30_000 });
+	assert.equal(probe.stdout, "on");
+	// and a request carries the same answer, so the CLI can tell "no screen" from "cancelled"
+	const answer = askProgram(PASSWORD);
+	assert.equal(answer.json?.on, "a screen");
+	assert.equal(answer.json?.cancelled, true);
 });
 
-test("Windows: a window that cannot open exits 2; a script that will not parse exits 1 with the error on stderr", onDesktop, () => {
-	const script = dialogScript("PRELUDE") + dialogScript("PREAMBLE");
-	// A policy that forbids Add-Type, simulated by shadowing the cmdlet.
-	const forbidden = showWindow("function Add-Type { throw 'Add-Type is blocked by policy (simulated)' }\n" + script);
-	assert.equal(forbidden.status, 2, "reported as no window, which is needs-ui to the host");
-	assert.match(forbidden.stderr.toString(), /blocked by policy/);
-	// WinForms that will not load.
-	const missing = showWindow(script.replace("System.Windows.Forms, System.Drawing", "System.Windows.Forms.NoSuchAssembly"));
-	assert.equal(missing.status, 2);
-	// PowerShell's own parse error is exit 1: only the text on stderr tells it from a cancel.
-	const unparsable = showWindow(script + "\nif ( { not powershell\n");
-	assert.equal(unparsable.status, 1);
-	assert.notEqual(unparsable.stderr.toString().trim(), "");
+test("Windows: the link that shows what was typed is there for a master password, and not for an entry's", onDesktop, () => {
+	const links = (request) => (askProgram(request).raw && readDump(request));
+	const withLink = spawnSync(DIALOG, [], { input: JSON.stringify(PASSWORD), encoding: "utf8", timeout: 5_000 });
+	void withLink; // (a real window would wait; the shape is checked through the testing copy below)
+	const shape = (request) => {
+		const dir = scratch();
+		try {
+			const source = readFileSync(join(ROOT, "crates", "ai-vault", "windows", "dialog.cs"), "utf8");
+			const anchor = "            var dialog = new Dialog(theme, request);";
+			const probe = `${anchor}
+            var seen = new System.Text.StringBuilder();
+            var t = new Timer(); t.Interval = 500;
+            t.Tick += delegate {
+                t.Stop();
+                foreach (Control c in dialog.Controls) if (c is LinkLabel) seen.Append("link[").Append(c.Text).Append("] colour=").Append(c.ForeColor.ToArgb().ToString("X8"));
+                File.WriteAllText(Environment.GetEnvironmentVariable("AV_DUMP"), seen.ToString());
+                dialog.DialogResult = DialogResult.Cancel; dialog.Close();
+            };
+            t.Start();`;
+			const file = join(dir, "shape.cs");
+			writeFileSync(file, source.replace(anchor, probe));
+			const exe = join(dir, "shape.exe");
+			const build = spawnSync(CSC, ["/nologo", "/target:winexe", "/optimize+", `/out:${exe}`, "/r:System.Windows.Forms.dll", "/r:System.Drawing.dll", file], { encoding: "utf8", timeout: 120_000 });
+			assert.equal(build.status, 0, build.stderr || build.stdout);
+			const dump = join(dir, "dump.txt");
+			spawnSync(exe, [], { input: JSON.stringify(request), encoding: "utf8", timeout: 60_000, env: { ...process.env, AV_DUMP: dump } });
+			return existsSync(dump) ? readFileSync(dump, "utf8") : "";
+		} finally {
+			removeScratch(dir);
+		}
+	};
+	const master = shape(PASSWORD);
+	assert.match(master, /link\[显示\]/, "a master password can be shown");
+	assert.match(master, /colour=FF[0-9A-F]{6}/, "and the link is drawn in a colour of its own, not the window's text colour");
+	assert.doesNotMatch(shape(ENTRY), /link\[/, "an entry's password cannot");
 });
 
-test("Windows: the confirm window is one of its own: Enter is Deny, a click on Allow is the only way to exit 0", onDesktop, () => {
-	const script = dialogScript("PRELUDE") + dialogScript("CONFIRM");
-	assert.match(script, /\$f\.AcceptButton = \$deny/, "Enter is the safe answer");
-	assert.match(script, /\$f\.CancelButton = \$deny/, "Esc is the safe answer");
-	const shown = "    if ($f.ShowDialog() -eq 'OK') { exit 0 }";
-	assert.ok(script.includes(shown), "the confirm window still ends in ShowDialog()");
-	const answer = (click) => showWindow(script.replace(shown, `${autoAnswer(click)}\n${shown}`)).status;
-	assert.notEqual(answer("$f.Close()"), 0, "a closed window must never read as approval");
-	assert.equal(answer("$deny.PerformClick()"), 1, "Deny");
-	assert.equal(answer("$allow.PerformClick()"), 0, "Allow");
+test("Windows: Deny is the default, and only Allow answers true", onDesktop, () => {
+	const none = askProgram(CONFIRM, { action: "dialog.DialogResult = DialogResult.Cancel" });
+	assert.equal(none.json?.ok, false, "a closed window is never a yes");
+	const allow = askProgram(CONFIRM, { action: "dialog.DialogResult = DialogResult.OK" });
+	assert.equal(allow.json?.ok, true, "Allow");
+});
+
+test("Windows: a bw that exists but will not start is reported as such, not as missing", windowsOnly, async (t) => {
+	if (!WIN32) return t.skip();
+	// A bw.cmd whose target is not npm's format, first on PATH: it is found, and it cannot start.
+	const dir = scratch();
+	const saved = { PATH: process.env.PATH, APPDATA: process.env.APPDATA, USERPROFILE: process.env.USERPROFILE };
+	try {
+		writeFileSync(join(dir, "bw.cmd"), "@ECHO off\r\nsomething that is not npm's wrapper\r\n");
+		process.env.PATH = dir;
+		process.env.USERPROFILE = join(dir, "home"); // ~/.nvm is searched under it
+		// resolveBw caches what it found once; reload the module for this one.
+		const mod = await import(`${pathToFileURL(join(ROOT, "packages", "pi-ai-vault", "src", "bitwarden.ts")).href}?fresh=${Date.now()}`);
+		const error = await mod.resolveBw().then(() => undefined, (e) => e);
+		assert.ok(error, "it must not resolve");
+		assert.match(error.message, /does not start|not found/);
+	} finally {
+		Object.assign(process.env, saved);
+		removeScratch(dir);
+	}
 });

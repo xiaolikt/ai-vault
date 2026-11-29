@@ -2,7 +2,8 @@
 //!
 //!   Linux    zenity (X11 or Wayland)
 //!   macOS    osascript (a native dialog, hidden answer for secrets)
-//!   Windows  PowerShell + WinForms (a native dialog, PasswordChar for secrets)
+//!   Windows  a small WinForms program of our own (`windows/dialog.cs`), which
+//!            follows the display and the user's theme
 //!
 //! When no window can open at all, the caller gets `NoUi` and the host UI
 //! (pi/omp prompt) takes over. Cancel and our own timeout end the prompt here:
@@ -170,421 +171,226 @@ mod mac {
 
 // -------------------------------------------------------------- Windows
 
+// The windows are their own small program: `windows/dialog.cs`, a WinForms
+// binary that `build.rs` compiles with the C# compiler Windows ships. It reads
+// one JSON request on the stdin it inherits (never a console of its own) and
+// writes one JSON answer:
+//
+//   {"kind":"password"|"text"|"confirm","title":…,"label":…,"mask":bool,
+//    "ok":…,"cancel":…,"show":…,"allow":…,"deny":…}
+//   -> {"ok":bool,"cancelled":bool,"value":"…","on":"a screen"|""}
+//
+// It used to be PowerShell scripts, about two seconds a window: loading the
+// assemblies and compiling the DPI helper for every prompt. The program reads
+// the palette from the settings Windows already keeps and opens in about
+// 150 ms. Without it (an older install, a platform package built before it)
+// the scripts below are used again.
+
 #[cfg(target_os = "windows")]
 mod win {
-    use super::{Answer, DIALOG_SECONDS};
-    use std::io::Read;
-    use std::path::PathBuf;
-    use std::process::{Command, Stdio};
-    use std::thread::JoinHandle;
-    use std::time::{Duration, Instant};
+    use super::DIALOG_SECONDS;
 
-    // WinForms from PowerShell: no extra dependency, and the windows can follow
-    // the display and the theme. Exit 0 = OK (value on stdout), 1 = cancel,
-    // 2 = no window.
-    //
-    // Four things matter on a real Windows desktop:
-    //   * `[Console]::Out.Write` encodes with the console's code page (936 on a
-    //     Chinese Windows), so a password typed in Chinese arrived as mojibake
-    //     and keyed a store no other machine could open. The value leaves as
-    //     UTF-8 bytes through the raw stream instead.
-    //   * Any error (a policy that forbids Add-Type, WinForms that will not
-    //     load) used to make PowerShell exit 1, which reads as "the user
-    //     cancelled": the host was told not to retry. The scripts trap into
-    //     exit 2, and an exit 1 that printed an error counts the same.
-    //   * Windows turns the IME off in a password edit control (so that a
-    //     candidate window cannot show what is typed), and a Chinese password
-    //     could not be entered at all. The field is an ordinary text box whose
-    //     text is hidden by colour; a bullet per character is drawn over it.
-    //   * `Controls.Add` puts a control at the back, and the label with the
-    //     bullets sat under the box: what was typed looked like nothing. It is
-    //     brought to the front. (DrawToBitmap paints the other way round, so
-    //     only a capture from the screen showed it.)
-    const PRELUDE: &str = r#"
-$ErrorActionPreference = 'Stop'
-try {
-    Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-    [System.Windows.Forms.Application]::EnableVisualStyles()
+    /// Where `build.rs` leaves the dialog program, beside the CLI.
+    const PROGRAM: &str = "dialog.exe";
 
-    # The window follows the display and the theme, the way a zenity window
-    # follows the GTK theme: DPI-aware when the display is scaled, a dark
-    # palette and a dark title bar when the user's apps are dark, and the
-    # user's accent colour on the one positive button.
-    $scale = 1.0
-    $dark = $false
-    $accent = [System.Drawing.Color]::FromArgb(0, 120, 212)
-    $native = $false
-    try {
-        Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class AiVaultWin { [DllImport("user32.dll")] public static extern bool SetProcessDPIAware(); [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr h, int a, ref int v, int s); }'
-        $native = $true
-    } catch { }
-    try {
-        $dpi = [int](Get-ItemProperty 'HKCU:\Control Panel\Desktop\WindowMetrics' -Name AppliedDPI -ErrorAction Stop).AppliedDPI
-        if ($dpi -gt 96 -and $native -and [AiVaultWin]::SetProcessDPIAware()) { $scale = $dpi / 96.0 }
-    } catch { }
-    try {
-        $dark = [int](Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -Name AppsUseLightTheme -ErrorAction Stop).AppsUseLightTheme -eq 0
-    } catch { }
-    try {
-        $palette = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Accent' -Name AccentPalette -ErrorAction Stop).AccentPalette
-        if ($palette -and $palette.Length -ge 4) { $accent = [System.Drawing.Color]::FromArgb($palette[2], $palette[1], $palette[0]) }
-    } catch { }
-    $accentHover = [System.Drawing.Color]::FromArgb([Math]::Min(255, $accent.R + 24), [Math]::Min(255, $accent.G + 24), [Math]::Min(255, $accent.B + 24))
-    $onAccent = if ((0.299 * $accent.R + 0.587 * $accent.G + 0.114 * $accent.B) -gt 150) { [System.Drawing.Color]::Black } else { [System.Drawing.Color]::White }
-    if ($dark) {
-        $paper = [System.Drawing.Color]::FromArgb(32, 32, 32)
-        $card = [System.Drawing.Color]::FromArgb(43, 43, 43)
-        $hover = [System.Drawing.Color]::FromArgb(54, 54, 54)
-        $line = [System.Drawing.Color]::FromArgb(66, 66, 66)
-        $ink = [System.Drawing.Color]::FromArgb(255, 255, 255)
-        $muted = [System.Drawing.Color]::FromArgb(170, 170, 170)
-    } else {
-        $paper = [System.Drawing.Color]::FromArgb(243, 243, 243)
-        $card = [System.Drawing.Color]::FromArgb(255, 255, 255)
-        $hover = [System.Drawing.Color]::FromArgb(234, 234, 234)
-        $line = [System.Drawing.Color]::FromArgb(173, 173, 173)
-        $ink = [System.Drawing.Color]::FromArgb(26, 26, 26)
-        $muted = [System.Drawing.Color]::FromArgb(96, 96, 96)
+    /// What a window is for.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Kind {
+        /// A password: bullets over a field that keeps the IME, and a link to show it.
+        Secret,
+        /// One line of text, in the clear.
+        Text,
+        /// Yes or no, with both buttons weighing the same.
+        Confirm,
     }
 
-    function Px([double]$v) { [int][Math]::Round($v * $scale) }
-
-    # One typeface for Latin and Chinese where there is one; the system's otherwise.
-    $families = [System.Drawing.FontFamily]::Families | ForEach-Object { $_.Name }
-    $ui = 'Segoe UI'
-    foreach ($name in 'Microsoft YaHei UI', 'Microsoft YaHei') {
-        if ($families -contains $name) { $ui = $name; break }
-    }
-    function New-Font([double]$size, [System.Drawing.FontStyle]$style = [System.Drawing.FontStyle]::Regular) {
-        [System.Drawing.Font]::new($ui, [single]$size, $style, [System.Drawing.GraphicsUnit]::Point)
-    }
-
-    # A control's shape with round corners. Call it once the control has its size.
-    function Round-Corners($control, [int]$radius) {
-        $w = $control.Width; $h = $control.Height; $d = [Math]::Min($radius * 2, [Math]::Min($w, $h))
-        if ($d -lt 2) { return }
-        $path = [System.Drawing.Drawing2D.GraphicsPath]::new()
-        $path.AddArc(0, 0, $d, $d, 180, 90); $path.AddArc($w - $d, 0, $d, $d, 270, 90)
-        $path.AddArc($w - $d, $h - $d, $d, $d, 0, 90); $path.AddArc(0, $h - $d, $d, $d, 90, 90)
-        $path.CloseFigure()
-        $control.Region = [System.Drawing.Region]::new($path)
-    }
-
-    function New-Window([string]$title) {
-        $w = [System.Windows.Forms.Form]::new()
-        $w.Text = $title
-        $w.FormBorderStyle = 'FixedDialog'; $w.MaximizeBox = $false; $w.MinimizeBox = $false
-        $w.AutoScaleMode = 'None'
-        $w.StartPosition = 'CenterScreen'; $w.TopMost = $true
-        $w.BackColor = $paper; $w.Font = New-Font 10
-        $w.Icon = [System.Drawing.Icon]::new([System.Drawing.SystemIcons]::Shield, (Px 16), (Px 16))
-        $w.ClientSize = [System.Drawing.Size]::new((Px 460), 0)
-        if ($dark -and $native) {
-            $on = 1   # DWMWA_USE_IMMERSIVE_DARK_MODE: the title bar follows the theme
-            [void][AiVaultWin]::DwmSetWindowAttribute($w.Handle, 20, [ref]$on, 4)
-        }
-        return $w
-    }
-
-    # A label that wraps, as tall as its text needs.
-    function Add-Text($w, [string]$text, [int]$top) {
-        $lbl = [System.Windows.Forms.Label]::new()
-        $lbl.Text = $text; $lbl.Font = New-Font 10.5; $lbl.ForeColor = $ink
-        $lbl.Left = Px 24; $lbl.Top = $top; $lbl.Width = (Px 460) - (Px 48)
-        $g = $lbl.CreateGraphics()
-        $lbl.Height = [int]($g.MeasureString($text, $lbl.Font, $lbl.Width).Height) + (Px 2)
-        $g.Dispose()
-        $w.Controls.Add($lbl)
-        return $lbl
-    }
-
-    # kind: accent (the one positive action), outline (an equal partner), quiet
-    # (text only, like the Cancel of a GNOME dialog).
-    function New-Button($w, [string]$text, [string]$result, [string]$kind) {
-        $b = [System.Windows.Forms.Button]::new()
-        $b.Text = $text; $b.DialogResult = $result; $b.FlatStyle = 'Flat'; $b.Tag = $kind
-        $b.Size = [System.Drawing.Size]::new((Px 96), (Px 34))
-        $b.Font = New-Font 10 ([System.Drawing.FontStyle]::Bold)
-        if ($kind -eq 'accent') {
-            $b.FlatAppearance.BorderSize = 0; $b.BackColor = $accent; $b.ForeColor = $onAccent
-            Round-Corners $b (Px 6)
-        } elseif ($kind -eq 'outline') {
-            $b.FlatAppearance.BorderSize = 1; $b.FlatAppearance.BorderColor = $line
-            $b.BackColor = $card; $b.ForeColor = $ink
-            Round-Corners $b (Px 6)
-        } else {
-            $b.FlatAppearance.BorderSize = 0; $b.BackColor = $paper; $b.ForeColor = $ink
-            $b.Font = New-Font 10
-        }
-        $b.Add_MouseEnter({ if ($this.Tag -eq 'accent') { $this.BackColor = $accentHover } else { $this.BackColor = $hover } })
-        $b.Add_MouseLeave({ if ($this.Tag -eq 'accent') { $this.BackColor = $accent } elseif ($this.Tag -eq 'quiet') { $this.BackColor = $paper } else { $this.BackColor = $card } })
-        $w.Controls.Add($b)
-        return $b
-    }
-
-    # A row at the bottom, flush right, in the order given (left to right): as
-    # in a GNOME dialog, the affirmative button is the rightmost one.
-    function Add-Buttons($w, $buttons, [int]$top) {
-        $x = $w.ClientSize.Width - (Px 24)
-        for ($i = $buttons.Count - 1; $i -ge 0; $i--) {
-            $b = $buttons[$i]
-            $b.Left = $x - $b.Width; $b.Top = $top
-            $x = $b.Left - (Px 8)
-        }
-        $w.ClientSize = [System.Drawing.Size]::new((Px 460), $top + (Px 34) + (Px 24))
-    }
-"#;
-
-    const PREAMBLE: &str = r#"
-    $f = New-Window $env:AI_VAULT_DLG_TITLE
-    $secret = $env:AI_VAULT_DLG_SECRET -eq '1'
-
-    $lbl = Add-Text $f $env:AI_VAULT_DLG_TEXT (Px 22)
-
-    # The field: a panel draws a border that scales with the display and turns
-    # to the accent colour while the field has the focus; the text box fills it.
-    $field = [System.Windows.Forms.Panel]::new()
-    $field.BackColor = $line
-    $field.Left = Px 24; $field.Top = $lbl.Bottom + (Px 12); $field.Width = (Px 460) - (Px 48); $field.Height = Px 40
-    Round-Corners $field (Px 6)
-    $inner = [System.Windows.Forms.Panel]::new()
-    $inner.BackColor = $card; $inner.Dock = 'Fill'
-    $field.Padding = [System.Windows.Forms.Padding]::new((Px 1))
-    $inner.Add_SizeChanged({ Round-Corners $inner (Px 5) })
-    $field.Controls.Add($inner)
-    $f.Controls.Add($field)
-
-    $box = [System.Windows.Forms.TextBox]::new()
-    $box.Font = New-Font 11
-    $box.BorderStyle = 'None'; $box.AutoSize = $false
-    $box.BackColor = $card
-    if ($secret) { $box.ForeColor = $card }
-    $box.Height = $box.PreferredHeight
-    $inner.Padding = [System.Windows.Forms.Padding]::new((Px 12), 0, (Px 12), 0)
-    $inner.Controls.Add($box)
-
-    # Over the box, a label with one bullet per typed character and a caret of
-    # its own: the box keeps its text (and the IME), and shows none of it.
-    $mask = [System.Windows.Forms.Label]::new()
-    $mask.BackColor = $card; $mask.Font = New-Font 12; $mask.ForeColor = $ink
-    $mask.TextAlign = 'MiddleLeft'
-    $mask.Padding = [System.Windows.Forms.Padding]::new((Px 12), 0, 0, 0)
-    $mask.Visible = $secret
-    $caret = [System.Windows.Forms.Label]::new()
-    $caret.BackColor = $ink; $caret.Width = [Math]::Max(1, (Px 1)); $caret.Height = Px 18
-    $caret.Visible = $false
-    if ($secret) { $inner.Controls.Add($mask); $inner.Controls.Add($caret) }
-    # Controls.Add puts a control at the BACK: the mask and the caret have to be
-    # in front of the box, or the box paints over them.
-    $mask.BringToFront(); $caret.BringToFront()
-    function Layout-Field {
-        $box.Left = $inner.Padding.Left
-        $box.Top = [int](($inner.ClientSize.Height - $box.Height) / 2)
-        $box.Width = $inner.ClientSize.Width - $inner.Padding.Horizontal
-        $mask.Bounds = $inner.ClientRectangle
-        Update-Mask
-    }
-    $inner.Add_SizeChanged({ Round-Corners $inner (Px 5); Layout-Field })
-
-    $show = [System.Windows.Forms.LinkLabel]::new()
-    $show.Text = $env:AI_VAULT_DLG_SHOW
-    $show.Font = New-Font 9.5
-    $show.LinkColor = $accent; $show.ActiveLinkColor = $accentHover; $show.VisitedLinkColor = $accent
-    $show.LinkBehavior = [System.Windows.Forms.LinkBehavior]::HoverUnderline
-    $show.Visible = $secret
-    $f.Controls.Add($show)
-    $show.Width = $show.PreferredWidth + (Px 4); $show.Height = $show.PreferredHeight
-    $show.Left = $field.Right - $show.Width; $show.Top = $field.Bottom + (Px 10)
-
-    $shown = $false
-    function Set-Field-Look {
-        if ($shown -or -not $secret) { $box.ForeColor = $ink; $mask.Visible = $false }
-        else { $box.ForeColor = $card; $mask.Visible = $true }
-        $caret.Visible = ($box.Focused -and -not $shown -and $secret)
-        Update-Mask
-    }
-    function Update-Mask {
-        $mask.Text = ('● ' * $box.TextLength).TrimEnd()
-        $typed = if ($mask.Text) { $mask.Text + ' ' } else { '' }
-        $width = [System.Windows.Forms.TextRenderer]::MeasureText($typed, $mask.Font).Width
-        $caret.Left = $mask.Left + [Math]::Min($mask.Padding.Left + $width, $mask.Width - $caret.Width)
-        $caret.Top = $mask.Top + [int](($mask.Height - $caret.Height) / 2)
-    }
-    $box.Add_TextChanged({ Update-Mask })
-    $box.Add_GotFocus({ $caret.Visible = (-not $shown -and $secret); $field.BackColor = $accent })
-    $box.Add_LostFocus({ $caret.Visible = $false; $field.BackColor = $line })
-    $mask.Add_Click({ $box.Focus() })
-    $show.Add_LinkClicked({ $shown = -not $shown; Set-Field-Look; [void]$box.Focus() })
-    $blink = [System.Windows.Forms.Timer]::new(); $blink.Interval = 530
-    $blink.Add_Tick({ if ($box.Focused -and $secret -and -not $shown) { $caret.Visible = -not $caret.Visible } })
-    $blink.Start()
-
-    $cancel = New-Button $f $env:AI_VAULT_DLG_CANCEL 'Cancel' 'quiet'
-    $ok = New-Button $f $env:AI_VAULT_DLG_OK 'OK' 'accent'
-    $bottom = $(if ($secret) { $show.Bottom } else { $field.Bottom }) + (Px 20)
-    Add-Buttons $f @($cancel, $ok) $bottom
-    $f.AcceptButton = $ok; $f.CancelButton = $cancel
-    $f.Add_Shown({ Layout-Field; [void]$box.Focus() })
-
-    if ($f.ShowDialog() -eq 'OK') {
-        $bytes = [System.Text.Encoding]::UTF8.GetBytes($box.Text)
-        $stdout = [Console]::OpenStandardOutput()
-        $stdout.Write($bytes, 0, $bytes.Length); $stdout.Flush()
-        exit 0
-    }
-    exit 1
-} catch {
-    [Console]::Error.Write($_)
-    exit 2
-}
-"#;
-
-    // A window of its own rather than a MessageBox: the buttons then say
-    // Allow and Deny in the user's language, and it matches the other one.
-    // Both weigh the same, and Deny has the focus: Enter is the safe answer
-    // from wherever the focus starts, Esc too. Allow takes a click, or Tab
-    // and Enter on it.
-    const CONFIRM: &str = r#"
-    $f = New-Window $env:AI_VAULT_DLG_TITLE
-    $lbl = Add-Text $f $env:AI_VAULT_DLG_TEXT (Px 22)
-
-    $deny = New-Button $f $env:AI_VAULT_DLG_DENY 'Cancel' 'outline'
-    $allow = New-Button $f $env:AI_VAULT_DLG_ALLOW 'OK' 'outline'
-    Add-Buttons $f @($deny, $allow) ($lbl.Bottom + (Px 24))
-    $f.AcceptButton = $deny
-    $f.CancelButton = $deny
-    $f.Add_Shown({ $deny.Focus() })
-
-    if ($f.ShowDialog() -eq 'OK') { exit 0 }
-    exit 1
-} catch {
-    [Console]::Error.Write($_)
-    exit 2
-}
-"#;
-
-    /// Windows PowerShell by its full path. The window takes the master
-    /// password, so the bare name is not left for a PATH entry or a working
-    /// directory to answer to.
-    fn powershell_exe() -> PathBuf {
-        std::env::var_os("SystemRoot")
-            .map(PathBuf::from)
-            .map(|root| root.join("System32").join("WindowsPowerShell").join("v1.0").join("powershell.exe"))
-            .unwrap_or_else(|| PathBuf::from("powershell"))
-    }
-
-    struct Out {
-        spawned: bool,
-        code: i32,
-        stdout: String,
-        stderr: String,
-    }
-
-    /// Read a pipe to its end on its own thread: a chatty start must not block
-    /// on a full pipe while the window is open.
-    fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> JoinHandle<String> {
-        std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_end(&mut bytes);
+    impl Kind {
+        fn name(self) -> &'static str {
+            match self {
+                Kind::Secret => "password",
+                Kind::Text => "text",
+                Kind::Confirm => "confirm",
             }
-            String::from_utf8_lossy(&bytes).into_owned()
-        })
+        }
     }
 
-    fn powershell(body: &str, title: &str, text: &str, secret: bool) -> Out {
-        let script = format!("{PRELUDE}{body}");
-        let mut cmd = Command::new(powershell_exe());
-        cmd.args(["-NoProfile", "-NonInteractive", "-STA", "-Command", &script])
-            .env("AI_VAULT_DLG_TITLE", title)
-            .env("AI_VAULT_DLG_TEXT", text)
-            .env("AI_VAULT_DLG_SECRET", if secret { "1" } else { "0" })
-            .env("AI_VAULT_DLG_OK", crate::i18n::tr("OK", "确定"))
-            .env("AI_VAULT_DLG_CANCEL", crate::i18n::tr("Cancel", "取消"))
-            .env("AI_VAULT_DLG_SHOW", crate::i18n::tr("Show", "显示"))
-            .env("AI_VAULT_DLG_ALLOW", crate::i18n::tr("Allow", "允许"))
-            .env("AI_VAULT_DLG_DENY", crate::i18n::tr("Deny", "拒绝"))
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let unspawned = || Out {
-            spawned: false,
-            code: 127,
-            stdout: String::new(),
-            stderr: String::new(),
+    /// The words in the window, in the user's language.
+    struct Words {
+        title: String,
+        label: String,
+        ok: &'static str,
+        cancel: &'static str,
+        show: &'static str,
+        allow: &'static str,
+        deny: &'static str,
+    }
+
+    fn words(title: &str, label: &str) -> Words {
+        Words {
+            title: title.to_string(),
+            label: label.to_string(),
+            ok: crate::i18n::tr("OK", "确定"),
+            cancel: crate::i18n::tr("Cancel", "取消"),
+            show: crate::i18n::tr("Show", "显示"),
+            allow: crate::i18n::tr("Allow", "允许"),
+            deny: crate::i18n::tr("Deny", "拒绝"),
+        }
+    }
+
+    fn json_string(text: &str) -> String {
+        let mut out = String::with_capacity(text.len() + 2);
+        out.push('"');
+        for c in text.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        out
+    }
+
+    fn request(kind: Kind, w: &Words, mask: bool) -> String {
+        format!(
+            "{{\"kind\":{},\"title\":{},\"label\":{},\"mask\":{},\"ok\":{},\"cancel\":{},\"show\":{},\"allow\":{},\"deny\":{}}}",
+            json_string(kind.name()),
+            json_string(&w.title),
+            json_string(&w.label),
+            mask,
+            json_string(w.ok),
+            json_string(w.cancel),
+            json_string(w.show),
+            json_string(w.allow),
+            json_string(w.deny),
+        )
+    }
+
+    /// A string field out of the program's flat JSON answer.
+    fn field(json: &str, key: &str) -> Option<String> {
+        let at = json.find(&format!("\"{key}\":"))? + key.len() + 3;
+        let rest = &json[at..];
+        let Some(body) = rest.strip_prefix('"') else {
+            if rest.starts_with("true") {
+                return Some("true".to_string());
+            }
+            if rest.starts_with("false") {
+                return Some("false".to_string());
+            }
+            return None;
         };
-        let mut child = match cmd.spawn() {
-            Ok(child) => child,
-            Err(_) => return unspawned(),
-        };
-        let stdout = drain(child.stdout.take());
-        let stderr = drain(child.stderr.take());
+        let mut out = String::new();
+        let mut chars = body.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => return Some(out),
+                '\\' => match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some('u') => {
+                        let hex: String = chars.by_ref().take(4).collect();
+                        if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                            if let Some(c) = char::from_u32(code) {
+                                out.push(c);
+                            }
+                        }
+                    }
+                    Some(c) => out.push(c),
+                    None => break,
+                },
+                c => out.push(c),
+            }
+        }
+        None
+    }
+
+    /// The dialog program, next to this executable, when `build.rs` put it there.
+    fn program() -> Option<std::path::PathBuf> {
+        let exe = std::env::current_exe().ok()?;
+        let beside = exe.parent()?.join(PROGRAM);
+        beside.is_file().then_some(beside)
+    }
+
+    fn wait(child: &mut std::process::Child) -> Option<bool> {
+        use std::time::{Duration, Instant};
         // A window nobody answers must not hold the caller forever, exactly as
-        // zenity's --timeout does not: after DIALOG_SECONDS it is ours to close,
-        // and closing it is a cancel. (Windows has no `giving up after`.)
+        // zenity's --timeout does not. Closing it is a cancel.
         let deadline = Instant::now() + Duration::from_secs(DIALOG_SECONDS as u64);
-        let status = loop {
+        loop {
             match child.try_wait() {
-                Ok(Some(status)) => break Some(status),
-                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
+                Ok(Some(_)) => return Some(true),
+                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
                 _ => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    break None;
+                    return None;
                 }
             }
-        };
-        let stdout = stdout.join().unwrap_or_default();
-        let stderr = stderr.join().unwrap_or_default();
-        match status {
-            None => Out { spawned: true, code: 1, stdout, stderr },
-            Some(status) => Out { spawned: true, code: status.code().unwrap_or(-1), stdout, stderr },
         }
     }
 
-    /// Exit 1 with nothing on stderr is the user's cancel. Anything else means
-    /// no answer came out of a window: our own exit 2, a script PowerShell
-    /// could not even parse (exit 1, with the error on stderr), or a crash.
-    fn failed(out: &Out) -> bool {
-        !out.spawned || (out.code != 0 && out.code != 1) || (out.code == 1 && !out.stderr.trim().is_empty())
+    /// Ask the dialog program. `Ok(None)` means it could not run or reported no
+    /// screen: the caller decides what to do instead.
+    fn ask(kind: Kind, w: &Words, mask: bool) -> Option<super::Answer<String>> {
+        use std::io::{Read, Write};
+        use std::process::{Command, Stdio};
+        use super::Answer;
+        let program = program()?;
+        let mut child = Command::new(&program)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .ok()?;
+        let body = request(kind, w, mask);
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(body.as_bytes());
+        }
+        if wait(&mut child).is_none() {
+            return Some(Answer::Cancelled);
+        }
+        let mut out = String::new();
+        child.stdout.take()?.read_to_string(&mut out).ok()?;
+        if field(&out, "on").as_deref() == Some("") {
+            return None; // no screen
+        }
+        match field(&out, "ok").as_deref() {
+            Some("true") => Some(Answer::Value(field(&out, "value").unwrap_or_default())),
+            _ => Some(Answer::Cancelled),
+        }
     }
 
-    pub fn prompt_secret(title: &str, label: &str) -> Answer<String> {
-        let out = powershell(PREAMBLE, title, label, true);
-        if failed(&out) {
-            return Answer::NoUi;
-        }
-        if out.code != 0 || out.stdout.is_empty() {
-            return Answer::Cancelled;
-        }
-        Answer::Value(out.stdout)
+    pub fn prompt_secret(title: &str, label: &str, revealable: bool) -> super::Answer<String> {
+        ask(Kind::Secret, &words(title, label), revealable).unwrap_or(super::Answer::NoUi)
     }
 
-    pub fn prompt_text(title: &str, label: &str) -> Answer<String> {
-        let out = powershell(PREAMBLE, title, label, false);
-        if failed(&out) {
-            return Answer::NoUi;
-        }
-        if out.code != 0 {
-            return Answer::Cancelled;
-        }
-        Answer::Value(out.stdout)
+    pub fn prompt_text(title: &str, label: &str) -> super::Answer<String> {
+        ask(Kind::Text, &words(title, label), false).unwrap_or(super::Answer::NoUi)
     }
 
-    pub fn confirm(title: &str, message: &str) -> Answer<bool> {
-        let out = powershell(CONFIRM, title, message, false);
-        if failed(&out) {
-            return Answer::NoUi;
+    pub fn confirm(title: &str, message: &str) -> super::Answer<bool> {
+        match ask(Kind::Confirm, &words(title, message), false) {
+            Some(super::Answer::Value(_)) => super::Answer::Value(true),
+            Some(super::Answer::Cancelled) => super::Answer::Cancelled,
+            Some(super::Answer::NoUi) | None => super::Answer::NoUi,
         }
-        Answer::Value(out.code == 0)
     }
 
-    /// Whether this process may show a window at all. Only the interactive
-    /// session's window station (`WinSta0`) is visible; a service, a scheduled
-    /// task that runs without a logged-on user, or an sshd session gets a
-    /// `Service-0x0-…` station instead, where a dialog would open onto a
-    /// desktop nobody sees and never be answered.
+    /// Whether this process may show a window at all: a window station that is
+    /// not visible, or an input desktop it cannot open, means a service, a
+    /// scheduled task without a logged-on user, or an sshd session.
     pub fn has_display() -> bool {
+        use std::process::{Command, Stdio};
+        if let Some(program) = program() {
+            if let Ok(out) = Command::new(program).arg("--probe").stdin(Stdio::null()).output() {
+                return String::from_utf8_lossy(&out.stdout) == "on";
+            }
+        }
         // USEROBJECTFLAGS, as user32 lays it out: two BOOLs and a DWORD.
         #[repr(C)]
         #[derive(Default)]
@@ -605,9 +411,13 @@ try {
                 len: u32,
                 needed: *mut u32,
             ) -> i32;
+            fn OpenInputDesktop(flags: u32, inherit: i32, access: u32) -> *mut core::ffi::c_void;
+            fn CloseDesktop(desktop: *mut core::ffi::c_void) -> i32;
         }
-        // SAFETY: two Win32 queries against the calling process's own window
-        // station; every pointer is either handed out by the OS or a live local.
+        const DESKTOP_READOBJECTS: u32 = 0x0001;
+        // SAFETY: Win32 queries against the calling process's own window station
+        // and the input desktop; every pointer is handed out by the OS or is a
+        // live local.
         unsafe {
             let station = GetProcessWindowStation();
             if station.is_null() {
@@ -622,7 +432,15 @@ try {
                 std::mem::size_of::<UserObjectFlags>() as u32,
                 &mut needed,
             );
-            ok != 0 && flags.dw_flags & WSF_VISIBLE != 0
+            if ok == 0 || flags.dw_flags & WSF_VISIBLE == 0 {
+                return false;
+            }
+            let desktop = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
+            if desktop.is_null() {
+                return false;
+            }
+            CloseDesktop(desktop);
+            true
         }
     }
 }
@@ -772,14 +590,17 @@ pub fn for_dialog(value: &str, max: usize) -> String {
 }
 
 /// Secret entry. Empty and cancel are both "no value".
-pub fn prompt_secret(title: &str, label: &str) -> Answer<String> {
+/// A password. `revealable` puts a link in the window that shows what was typed:
+/// right for a master password (a typo is expensive), not for an entry's own
+/// password (it is read back with `vault_get` anyway).
+pub fn prompt_secret(title: &str, label: &str, revealable: bool) -> Answer<String> {
     #[cfg(target_os = "macos")]
     {
         return mac::prompt_secret(title, label);
     }
     #[cfg(target_os = "windows")]
     {
-        return win::prompt_secret(title, label);
+        return win::prompt_secret(title, label, revealable);
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     prompt_secret_zenity(title, label)

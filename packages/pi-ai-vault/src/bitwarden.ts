@@ -298,14 +298,27 @@ const WIN32 = process.platform === "win32";
 /** A file under the Windows directory: `%SystemRoot%` already is `C:\Windows`. */
 const systemFile = (...parts: string[]): string => path.join(process.env.SystemRoot ?? "C:/Windows", ...parts);
 
-/** `taskkill /T /F`: the process and everything it started. Windows has no process groups. Exported for tests. */
-export function killTree(pid: number): void {
+/**
+ * `taskkill /T /F`: the process and everything it started. Windows has no
+ * process groups. Exported for tests.
+ *
+ * Asynchronous on purpose: this runs when a command times out or the user
+ * cancels, which is a moment the host's UI must stay live. The promise is
+ * unref'd, so a pending taskkill never holds the process open.
+ */
+export function killTree(pid: number): Promise<void> {
 	const taskkill = systemFile("System32", "taskkill.exe");
-	try {
-		spawnSync(taskkill, ["/PID", String(pid), "/T", "/F"], { stdio: "ignore", timeout: 5000, windowsHide: true });
-	} catch {
-		/* best-effort: the caller still kills the process itself */
-	}
+	return new Promise<void>((resolve) => {
+		try {
+			const child = spawn(taskkill, ["/PID", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+			child.on("error", () => resolve());
+			child.on("close", () => resolve());
+			child.unref();
+			setTimeout(resolve, 5000).unref();
+		} catch {
+			resolve();
+		}
+	});
 }
 
 /** How long a copy command may take to set the clipboard and exit. */
@@ -366,9 +379,11 @@ function exec(cmd: string, args: string[], opts: ExecOptions = {}): Promise<Exec
 	const kill = () => {
 		if (WIN32) {
 			// No process groups on Windows: take the whole tree down, or a command
-			// that timed out leaves what it started running with the secret in its environment.
-			if (child.pid) killTree(child.pid);
+			// that timed out leaves what it started running with the secret in its
+			// environment. The child goes first and at once; the tree follows off
+			// the event loop, so a slow taskkill cannot freeze the host's UI.
 			child.kill("SIGKILL");
+			if (child.pid) void killTree(child.pid);
 			return;
 		}
 		if (opts.group && child.pid) {
@@ -457,22 +472,28 @@ export async function auditEvent(event: string, detail: string, session?: string
 let bwLaunch: CliLaunch | undefined;
 
 /** Runs at all: answers `--version` with exit 0. */
-async function bwRuns(launch: CliLaunch): Promise<boolean> {
+async function bwRuns(launch: CliLaunch): Promise<{ ok: boolean; why?: string }> {
 	try {
 		const r = await exec(launch.program, [...launch.pre, "--version"], { timeout: 20_000 });
-		return r.code === 0;
-	} catch {
-		return false;
+		return r.code === 0 ? { ok: true } : { ok: false, why: `exit ${r.code}${r.stderr ? `: ${tail(r.stderr, 120)}` : ""}` };
+	} catch (error) {
+		// A timeout or a refused start is worth reporting; a missing file is not.
+		const why = error instanceof Error && !(error as NodeJS.ErrnoException).code ? error.message : undefined;
+		return { ok: false, why };
 	}
 }
 
 export async function resolveBw(): Promise<CliLaunch> {
 	if (bwLaunch) return bwLaunch;
 	// `bw.exe` is found by the bare name on Windows, `bw` elsewhere.
-	if (await bwRuns({ program: "bw", pre: [] })) {
+	const first = await bwRuns({ program: "bw", pre: [] });
+	if (first.ok) {
 		bwLaunch = { program: "bw", pre: [] };
 		return bwLaunch;
 	}
+	// "Not found" is what the search below fixes; a bw that is there but will
+	// not answer is not, and saying so beats a list of places it is not.
+	let trouble = first.why;
 	// npm installs `bw` as bw.cmd (with a .ps1 and a sh script beside it), which
 	// Windows cannot start without a shell: start the JavaScript it wraps with
 	// this Node instead.
@@ -483,10 +504,13 @@ export async function resolveBw(): Promise<CliLaunch> {
 				const candidate = path.join(dir, name);
 				if (!existsSync(candidate)) continue;
 				const launch = name === "bw.exe" ? { program: candidate, pre: [] } : npmShimLaunch(candidate);
-				if (launch && (await bwRuns(launch))) {
+				if (!launch) continue;
+				const run = await bwRuns(launch);
+				if (run.ok) {
 					bwLaunch = launch;
 					return bwLaunch;
 				}
+				trouble ??= run.why && `${candidate}: ${run.why}`;
 			}
 		}
 	}
@@ -506,6 +530,7 @@ export async function resolveBw(): Promise<CliLaunch> {
 	} catch {
 		/* ignore */
 	}
+	if (trouble) throw new Error(`Bitwarden CLI (\`bw\`) does not start: ${trouble}`);
 	throw new Error("Bitwarden CLI (`bw`) not found in PATH or ~/.nvm. Install it, `bw login`, and retry.");
 }
 

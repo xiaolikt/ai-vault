@@ -476,8 +476,10 @@ fn read_approval() -> Result<bool, Fault> {
     Ok(matches!(answer.as_str(), "y" | "yes" | "allow" | "允许" | "1" | "true"))
 }
 
+/// The master password, in a window that can show what was typed: a typo in it
+/// is expensive.
 fn ask_password(title: &str, label: &str) -> Result<String, Fault> {
-    match dialog::prompt_secret(title, label) {
+    match dialog::prompt_secret(title, label, true) {
         Answer::Value(value) => Ok(value),
         Answer::Cancelled => Err(Fault::Denied("cancelled: no password entered".into())),
         Answer::NoUi => Err(Fault::NeedsUi("password")),
@@ -491,7 +493,7 @@ fn ask_password(title: &str, label: &str) -> Result<String, Fault> {
 /// The field is reported in the error's text, which the host reads after the
 /// `needs-ui: password` line.
 fn ask_field_password(field: &str, title: &str, label: &str) -> Result<String, Fault> {
-    match dialog::prompt_secret(title, label) {
+    match dialog::prompt_secret(title, label, false) {
         Answer::Value(value) => Ok(value),
         Answer::Cancelled => Err(Fault::Denied("cancelled: no password entered".into())),
         Answer::NoUi => Err(Fault::NeedsUiField(field.to_string())),
@@ -707,6 +709,39 @@ fn which(program: &str) -> bool {
     })
 }
 
+/// What a master password must be, and a word of advice on what it should be.
+/// One key derives the store's key, so its strength is the strength of the
+/// whole store; the floor is eight characters, as it has always been.
+fn check_master_password(password: &str) -> Result<(), Fault> {
+    let length = password.chars().count();
+    if length < 8 {
+        return Err(Fault::Usage(tr(
+            "the master password must be at least 8 characters",
+            "主密码至少需要 8 个字符",
+        ).to_string()));
+    }
+    let classes = [
+        password.chars().any(|c| c.is_ascii_lowercase()),
+        password.chars().any(|c| c.is_ascii_uppercase()),
+        password.chars().any(|c| c.is_ascii_digit()),
+        password.chars().any(|c| !c.is_ascii_alphanumeric()),
+    ]
+    .iter()
+    .filter(|present| **present)
+    .count();
+    let strong = length >= 16 || (length >= 12 && classes >= 3);
+    if !strong {
+        eprintln!(
+            "ai-vault: {}",
+            tr(
+                "advice: a passphrase of four unrelated words is both stronger and easier to remember than a short password.",
+                "建议：四个互不相关的词组成的长口令，比短短一个密码既更安全也更好记。",
+            )
+        );
+    }
+    Ok(())
+}
+
 fn init(paths: &Paths, out: &Out, password_stdin: bool, requester: &str, idle_min: Option<i64>) -> Outcome {
     if paths.store().exists() {
         return Err(Fault::Error(format!(
@@ -717,9 +752,15 @@ fn init(paths: &Paths, out: &Out, password_stdin: bool, requester: &str, idle_mi
     let password = if password_stdin {
         read_password()?
     } else {
-        let first = ask_password(tr("ai-vault · set master password", "ai-vault · 创建主密码"), tr("at least 8 characters", "至少 8 位"))?;
-        if first.len() < 8 {
-            return Err(Fault::Usage("the master password must be at least 8 characters".into()));
+        let first = ask_password(
+            tr("ai-vault · set master password", "ai-vault · 创建主密码"),
+            tr(
+                "Choose a long passphrase, not a word: this one key protects every secret in the store.",
+                "请选一句足够长的口令，而不是一个单词：这一把钥匙保护库里所有密码。",
+            ),
+        )?;
+        if let Err(fault) = check_master_password(&first) {
+            return Err(fault);
         }
         let again = ask_password(tr("ai-vault · confirm master password", "ai-vault · 确认主密码"), tr("type it again", "再输入一次"))?;
         if again != first {
