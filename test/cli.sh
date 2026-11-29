@@ -79,6 +79,10 @@ setting() {
 }
 # The value of one setting, as `settings KEY` prints it.
 setting_value() { python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['value'])" "$1"; }
+# The per-read window is off by default (the unlock is the approval). Everything
+# below about the relay, the denial and the grant is about that window, so it is
+# turned on for this store first, the way a user would.
+setting vault.confirm true >/dev/null
 # relay <entry> <y|n>: a signed approval for the host's token.
 relay() {
 	local ap
@@ -89,6 +93,21 @@ relay() {
 SESS="$XDG_RUNTIME_DIR/ai-vault/sessions/$TOKEN.json"
 [[ -f "$SESS" ]] && ok "the token file lives under XDG_RUNTIME_DIR" || bad "token file missing"
 [[ "$(stat -c %a "$SESS")" == "600" ]] && ok "the token file is 0600" || bad "the token file is not 0600"
+
+echo "== the default: a read after unlock opens no window =="
+export AI_VAULT_DIR="$TMP/store-default"
+printf 'correct horse' | "$BIN" init --password-stdin --json >/dev/null
+TD=$(printf 'correct horse' | env -u AI_VAULT_HOST -u AI_VAULT_HOST_SECRET "$BIN" unlock --password-stdin --json | json token)
+printf 'D3FAULT\n' | "$BIN" add --name Quiet --username u --password-stdin --yes --token "$TD" >/dev/null
+unset DISPLAY WAYLAND_DISPLAY
+"$BIN" get Quiet --token "$TD" --json >"$TMP/quiet" 2>"$TMP/quieterr"
+[[ $? -eq 0 ]] && ok "a bare read succeeds with no window and no relay" || bad "the default read needed a window: $(head -1 "$TMP/quieterr")"
+grep -q '"via": *"unlocked-no-confirm"' "$TMP/quiet" && ok "and is labelled unlocked-no-confirm" || bad "via is wrong"
+grep -q '"reason": *"confirm-off"' "$AI_VAULT_DIR/audit.log" && ok "the read is audited as confirm-off" || bad "not audited"
+setting_default() { printf 'correct horse\n' | env -u AI_VAULT_HOST -u AI_VAULT_HOST_SECRET "$BIN" settings "$@" --password-stdin --token "$TD" --json; }
+setting_default vault.confirm >"$TMP/cf"
+[[ "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["value"])' "$TMP/cf")" == "false" ]] && ok "a fresh store reads vault.confirm as false" || bad "default is not false: $(head -c 160 "$TMP/cf")"
+export AI_VAULT_DIR="$TMP/store"
 
 echo "== add / list =="
 check "add needs a window for the password" 3 bash -c "'$BIN' add --name GitHub --username octo --token '$TOKEN'"

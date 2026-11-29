@@ -593,7 +593,7 @@ pub fn for_dialog(value: &str, max: usize) -> String {
 /// A password. `revealable` puts a link in the window that shows what was typed:
 /// right for a master password (a typo is expensive), not for an entry's own
 /// password (it is read back with `vault_get` anyway).
-pub fn prompt_secret(title: &str, label: &str, revealable: bool) -> Answer<String> {
+pub fn prompt_secret(title: &str, label: &str, _revealable: bool) -> Answer<String> {
     #[cfg(target_os = "macos")]
     {
         return mac::prompt_secret(title, label);

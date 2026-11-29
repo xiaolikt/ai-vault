@@ -605,11 +605,15 @@ fn persist(paths: &Paths, session: &Session) {
     let _ = if auto {
         session::save_auto(paths, session)
     } else {
-        // Best-effort like the rest of this helper; a failed sign means the
-        // next call simply asks to unlock again.
-        match signer(paths) {
-            Ok(signer) => session.save(paths, &signer),
-            Err(e) => Err(e),
+        // Write it back under the key it was signed with, never the caller's
+        // own: the caller got here only by holding that key, so it has it.
+        let (host, wrap) = match signing_keys(paths) {
+            Ok(keys) => keys,
+            Err(e) => return drop(e),
+        };
+        match session.resigner(host, wrap) {
+            Some(signer) => session.save(paths, &signer),
+            None => Ok(()), // an unsigned file is not ours to re-sign; leave it
         }
     };
 }

@@ -238,7 +238,10 @@ test("a session switch while the master password is being typed discards the unl
 			() => "resolved",
 			(error) => error.message,
 		);
-		for (let i = 0; i < 50 && !answer; i++) await new Promise((resolve) => setImmediate(resolve));
+		// Wait for the dialog to open, with a real deadline: a fixed number of
+		// setImmediate ticks raced under a full test run.
+		const deadline = Date.now() + 10_000;
+		while (!answer && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 5));
 		assert.equal(typeof answer, "function", "the password dialog opened");
 
 		await b.fire("session_switch", { reason: "new" }, ctx.ctx);

@@ -120,6 +120,19 @@ impl Session {
         }
     }
 
+    /// The signer this session was signed with, for writing it back unchanged.
+    /// A session is signed by whoever opened it; a later call made with the
+    /// other kind of key must not re-sign it under its own, or the opener
+    /// loses their own session (a human token used once by the pi process
+    /// became unusable at the terminal).
+    pub fn resigner(&self, host_secret: Option<String>, wrap_key: Option<String>) -> Option<Signer> {
+        match self.signed_by.as_deref() {
+            Some("host") => host_secret.map(Signer::Host),
+            Some("wrap") => wrap_key.map(Signer::Wrap),
+            _ => None,
+        }
+    }
+
     /// (Re)sign this session and record who signed it. Called before every save.
     pub fn sign(&mut self, signer: &Signer) {
         self.signed_by = Some(signer.label().to_string());

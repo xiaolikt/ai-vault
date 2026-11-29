@@ -79,14 +79,16 @@ pub struct UnlockPolicy {
     #[serde(default = "default_hours")]
     pub hours: i64,
     /// Whether each read of an entry opens a confirm window while the session
-    /// is unlocked. On by default. Off means "the master password I just typed
-    /// is enough" — reads are still audited, entry by entry.
+    /// is unlocked. Off by default: the master password that opened the
+    /// session is the approval (a window the model cannot answer for you),
+    /// and every read is still audited entry by entry. On means the second
+    /// window on every read, for someone who wants to see each request.
     #[serde(default = "default_confirm")]
     pub confirm: bool,
 }
 
 fn default_confirm() -> bool {
-    true
+    false
 }
 
 fn default_hours() -> i64 {
@@ -211,7 +213,7 @@ mod tests {
         // A config written by the previous version had only `unlock`.
         let parsed: Config = serde_json::from_str(r#"{"unlock":{"mode":"time","hours":4}}"#).unwrap();
         assert_eq!(parsed.unlock.mode, UnlockMode::Time);
-        assert_eq!(parsed.unlock.confirm, true, "a config from before the switch keeps confirming");
+        assert!(!parsed.unlock.confirm, "a config from before the switch reads as off: the unlock is the approval");
         assert_eq!(parsed.bitwarden.import, ImportPolicy::Ask);
         assert_eq!(parsed.bitwarden.store.hours, 8);
     }

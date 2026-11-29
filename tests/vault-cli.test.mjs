@@ -22,6 +22,11 @@ before(async () => {
 	answers.master(dir, PW, PW);
 	await boot.cmd("init", makeCtx().ctx);
 	assert.ok(existsSync(STORE), "init created the shared store");
+	// The per-read window is off by default (the unlock is the approval). These
+	// tests are about the window itself: grant, denial, the signed relay — so
+	// it is turned on for this store, the way a user would.
+	const on = setSetting("vault.confirm", "true");
+	assert.equal(on.status, 0, on.stderr);
 });
 
 after(() => answers.deny(dir, false));
@@ -371,3 +376,54 @@ test("vault_get falls back to Bitwarden for a non-login hit and imports it with 
 	assert.equal(JSON.stringify(listed).includes("4111111111111111"), false, "list must mask the card number");
 });
 
+
+test("two processes on one machine share the host secret: a session opened in one is usable in the other", async () => {
+	// Each `bind()` is a fresh extension; each VaultCli is a fresh process as far
+	// as the secret goes. Before, each minted its own and the second could not
+	// read what the first had opened — so every herdr tab asked again.
+	const { VaultCli } = await import("../packages/pi-ai-vault/src/cli.ts");
+	const { mkdtempSync, readFileSync, statSync } = await import("node:fs");
+	const { join } = await import("node:path");
+	const previous = process.env.AI_VAULT_DIR;
+	const store = mkdtempSync(join(process.env.TMPDIR ?? "/tmp", "ai-vault-shared-"));
+	process.env.AI_VAULT_DIR = store;
+	try {
+		const a = new VaultCli();
+		const b = new VaultCli();
+		assert.notEqual(a.host.value, undefined);
+		assert.equal(a.host.value, b.host.value, "both read the same <store>/.host");
+		const secret = readFileSync(join(store, ".host"), "utf8").trim();
+		assert.equal(secret, a.host.value);
+		assert.equal(statSync(join(store, ".host")).mode & 0o777, 0o600);
+
+		// A session minted under a's secret is accepted by a call made under b's.
+		const init = await a.json(["init", "--requester", "tab-a", "--password-stdin"], { stdin: `${PW}\n` });
+		const status = await b.json(["status", "--token", init.token]);
+		assert.equal(status.unlocked, true);
+		assert.equal(status.requester, "tab-a");
+	} finally {
+		if (previous === undefined) delete process.env.AI_VAULT_DIR;
+		else process.env.AI_VAULT_DIR = previous;
+	}
+});
+
+test("by default a read after unlock opens no window: the unlock is the approval (and it is audited)", async () => {
+	// Through the raw CLI on a fresh store, so the default is the CLI's and not
+	// whatever this file's other tests set on the shared one.
+	const { mkdtempSync, readFileSync } = await import("node:fs");
+	const { join } = await import("node:path");
+	const { spawnSync } = await import("node:child_process");
+	const bin = process.env.AI_VAULT_BIN;
+	const dir = mkdtempSync(join(process.env.TMPDIR ?? "/tmp", "ai-vault-default-"));
+	const run = (args, input) => spawnSync(bin, args, { input, env: { ...process.env, AI_VAULT_DIR: dir, AI_VAULT_HOST: "", AI_VAULT_HOST_SECRET: "" }, encoding: "utf8" });
+	assert.equal(run(["init", "--password-stdin"], `${PW}\n`).status, 0);
+	const token = JSON.parse(run(["unlock", "--password-stdin", "--json"], `${PW}\n`).stdout).token;
+	assert.equal(run(["add", "--name", "DefaultRead", "--username", "u", "--password-stdin", "--yes", "--token", token], "default-pw\n").status, 0);
+	// No --answer-stdin, no approval: the bare read must succeed with no window.
+	const read = run(["get", "DefaultRead", "--token", token, "--json"]);
+	assert.equal(read.status, 0, read.stderr);
+	assert.equal(JSON.parse(read.stdout).via, "unlocked-no-confirm");
+	const audit = readFileSync(join(dir, "audit.log"), "utf8");
+	assert.match(audit, /"event":"read_allow","item":"DefaultRead"/, "the read is still audited");
+	assert.match(audit, /"reason":"confirm-off"/, "and says the window was off");
+});

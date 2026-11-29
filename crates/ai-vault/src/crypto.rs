@@ -312,7 +312,9 @@ mod tests {
         let v1 = StoreFile { v: 1, salt: salt.iter().map(|b| format!("{b:02x}")).collect(), kdf: Some(kdf), ct: base64::engine::general_purpose::STANDARD.encode(blob) };
         let (payload, _) = open_with_passphrase(&v1, "pw").unwrap();
         assert_eq!(payload.items[0].name, "GitHub");
-        assert!(payload.config.unlock.confirm, "a store from before the switch keeps the safe default");
+        // A store from before the switch carries no `confirm`; it reads as the
+        // default, which is off: the unlock is the approval.
+        assert!(!payload.config.unlock.confirm);
     }
 
     #[test]

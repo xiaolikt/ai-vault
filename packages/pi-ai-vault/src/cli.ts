@@ -9,7 +9,7 @@
  */
 import { createHmac, randomBytes } from "node:crypto";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { delimiter, dirname, extname, join } from "node:path";
@@ -216,14 +216,31 @@ function message(stderr: string, fallback: string): string {
 }
 
 /**
- * The secret this process keeps for the sessions it unlocked. It never reaches
- * disk: the CLI writes it into the HMAC on each session file, and uses it to
- * check the approvals we relay. A model-driven `bash` that finds a session
- * token can therefore `list`, but can neither forge a read approval nor edit
- * the token's grants.
+ * The secret every pi/omp process on this machine shares for the sessions
+ * it unlocked. It lives in `<store>/.host` (0600), next to the store and its
+ * `.wrap` key, so it is protected by exactly what protects them: the user's
+ * home directory.
+ *
+ * It used to be minted per process, which meant every herdr tab, every
+ * subagent and every `/new` had its own secret and could not read a session
+ * another one had opened — so each of them asked for the master password
+ * again. One secret per store fixes that: a session opened in one tab is
+ * usable in the next.
+ *
+ * What this does not change: a session file is still signed with this secret,
+ * so the model's bash still cannot use a token it finds on disk *unless* it
+ * also reads `.host`. That is the same exposure as `.wrap` — the "same user"
+ * line the README already draws — and the per-read confirm window is the
+ * control on top of it, unchanged.
  */
 export class HostSecret {
 	#value: string | undefined;
+	#file: string | undefined;
+
+	/** Point the secret at a store directory: the first `value` reads or creates it there. */
+	attach(storeDir: string): void {
+		this.#file = join(storeDir, ".host");
+	}
 
 	get present(): boolean {
 		return this.#value !== undefined;
@@ -234,15 +251,19 @@ export class HostSecret {
 		if (secret && secret.length >= 32) this.#value = secret;
 	}
 
-	/** 32 fresh bytes, hex — minted once per process, before the first unlock. */
+	/** 32 fresh bytes, hex — a new secret for this store; every live session is voided. */
 	rotate(): string {
-		this.#value = randomBytes(32).toString("hex");
-		return this.#value;
+		const fresh = randomBytes(32).toString("hex");
+		this.#value = fresh;
+		if (this.#file) this.#persist(fresh);
+		return fresh;
 	}
 
-	/** The secret, minting it on first use. */
+	/** The secret: the store's, read or created on first use. */
 	get value(): string {
-		return (this.#value ??= randomBytes(32).toString("hex"));
+		if (this.#value) return this.#value;
+		this.#value = this.#read() ?? this.rotate();
+		return this.#value;
 	}
 
 	/** Environment for a CLI child: marks us as the host and passes the secret. */
@@ -257,14 +278,44 @@ export class HostSecret {
 			.update(`allow:${token}:${entry.toLowerCase()}:${answer ? "y" : "n"}`)
 			.digest("hex");
 	}
+
+	#read(): string | undefined {
+		if (!this.#file) return undefined;
+		try {
+			const text = readFileSync(this.#file, "utf8").trim();
+			if (/^[0-9a-f]{64}$/.test(text)) return text;
+		} catch {
+			/* not there yet */
+		}
+		return undefined;
+	}
+
+	#persist(secret: string): void {
+		if (!this.#file) return;
+		try {
+			writeFileSync(this.#file, `${secret}\n`, { mode: 0o600 });
+			chmodSync(this.#file, 0o600);
+		} catch {
+			/* a read-only store directory: the secret stays in memory for this process */
+		}
+	}
+}
+
+/** The store directory, by the CLI's own rule: `AI_VAULT_DIR`, else `~/.ai-vault`. */
+export function storeDir(): string {
+	return process.env.AI_VAULT_DIR || join(homedir(), ".ai-vault");
 }
 
 export class VaultCli {
 	private readonly launch = resolveLaunch();
 	/** The program that gets started: `AI_VAULT_BIN` when that was set. */
 	readonly bin = this.launch?.program;
-	/** Set by the extension at startup; the same secret for every binding. */
+	/** One per store, shared by every process that uses it: `<store>/.host`. */
 	host = new HostSecret();
+
+	constructor() {
+		this.host.attach(storeDir());
+	}
 
 	get available(): boolean {
 		return this.bin !== undefined;
