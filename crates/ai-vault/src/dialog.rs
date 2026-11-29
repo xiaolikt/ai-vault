@@ -183,8 +183,9 @@ mod mac {
 // It used to be PowerShell scripts, about two seconds a window: loading the
 // assemblies and compiling the DPI helper for every prompt. The program reads
 // the palette from the settings Windows already keeps and opens in about
-// 150 ms. Without it (an older install, a platform package built before it)
-// the scripts below are used again.
+// 150 ms. A Windows build always has it (`build.rs` fails without the C#
+// compiler), so the missing case is only an installation whose files were
+// changed; there the CLI reports `needs-ui` and the host asks instead.
 
 #[cfg(target_os = "windows")]
 mod win {

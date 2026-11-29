@@ -71,7 +71,7 @@ must not be rewritten).
 | Platform | Status |
 |---|---|
 | Linux x64 / arm64 | ✅ published (`@xiaolikt/ai-vault-linux-x64` / `-linux-arm64`) |
-| Windows x64 | ✅ published (`@xiaolikt/ai-vault-win32-x64`); dialogs via Windows PowerShell + WinForms, both built in |
+| Windows x64 | ✅ published (`@xiaolikt/ai-vault-win32-x64`); the dialogs are a small WinForms program of our own, built beside the CLI |
 | macOS arm64 / x64 | ✅ published (`@xiaolikt/ai-vault-darwin-arm64` / `-darwin-x64`), built by `.github/workflows/build.yml` on a macOS runner — the Apple SDK cannot be had anywhere else |
 
 What is portable:
@@ -82,7 +82,7 @@ What is portable:
 - **Session directory**: `$XDG_RUNTIME_DIR` (Linux), `$TMPDIR` (macOS), `%TEMP%`
   (Windows) — per-user; tmpfs on Linux, and on Windows a regular folder that the
   next `ai-vault` run sweeps of expired tokens
-- **Dialogs**: zenity / osascript / PowerShell+WinForms behind one `Answer`
+- **Dialogs**: zenity / osascript / our own WinForms program (`windows/dialog.cs`, built by `build.rs`) behind one `Answer`
   contract (`NoUi` is what falls back to the host prompt)
 
 Cross-compile yourself (no Mac or Windows machine needed):
@@ -133,6 +133,11 @@ here must also report the version being published.
   `bw_run` needs Git for Windows: `bash.exe` is looked up next to the `git.exe`
   on PATH. The clipboard goes through Windows PowerShell, as UTF-8 on stdin and
   stdout.
+- **Building on Windows needs the C# compiler** that ships with the .NET
+  Framework (`%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe`, or
+  `CSC` if it moved): `build.rs` compiles the dialog program with it, and the
+  build stops with that reason if it is missing, rather than shipping a CLI that
+  cannot ask for a password.
 - The store is `%USERPROFILE%\.ai-vault`, protected by the profile's ACL.
 
 ### From source / git

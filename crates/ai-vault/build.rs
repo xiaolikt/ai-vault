@@ -5,9 +5,9 @@
 //! stdout. Building it from the Rust build keeps it honest — the binary lands
 //! beside `ai-vault.exe`, and `cargo build` is still all there is to do.
 //!
-//! Nothing here touches the Rust build when it cannot run: a host without the
-//! C# compiler still builds `ai-vault.exe`, and the Windows dialogs fall back to
-//! the PowerShell scripts in `dialog.rs` (slower, same windows).
+//! On a Windows target the compiler is required: without the program the CLI
+//! has no way to ask for a password, so the build stops and says why. Other
+//! targets emit nothing at all.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -33,13 +33,16 @@ fn main() {
         .unwrap_or_else(|| PathBuf::from(&out_dir));
     let output = bin_dir.join("dialog.exe");
 
-    match compile(&source, &output) {
-        Ok(()) => {}
-        Err(why) => {
-            // The Linux and macOS builds never get here; a Windows host without
-            // csc does, and keeps working with the fallback.
-            println!("cargo:warning=the Windows dialog program was not built ({why}); the PowerShell dialogs will be used");
-        }
+    // A Windows build without its dialog program would ship a CLI that cannot
+    // ask for a password: fail here, where the reason is on screen, rather than
+    // at runtime, where it would be a window that never opens.
+    if let Err(why) = compile(&source, &output) {
+        panic!(
+            "cannot build the Windows dialog program: {why}\n\
+             it is compiled with the C# compiler that ships with the .NET Framework\n\
+             (%SystemRoot%\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe);\n\
+             set CSC to another one to use that instead"
+        );
     }
 }
 

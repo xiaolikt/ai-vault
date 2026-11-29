@@ -72,7 +72,7 @@ printf '//registry.npmjs.org/:_authToken=%s\n' "<token>" > ~/.npmrc && chmod 600
 | 平台 | 状态 |
 |---|---|
 | Linux x64 / arm64 | ✅ 已发布（`@xiaolikt/ai-vault-linux-x64` / `-linux-arm64`） |
-| Windows x64 | ✅ 已发布（`@xiaolikt/ai-vault-win32-x64`），对话框走系统自带的 Windows PowerShell + WinForms |
+| Windows x64 | ✅ 已发布（`@xiaolikt/ai-vault-win32-x64`），对话框是自己的一小段 WinForms 程序，编译在 CLI 旁边 |
 | macOS arm64 / x64 | ✅ 已发布（`@xiaolikt/ai-vault-darwin-arm64` / `-darwin-x64`），由 `.github/workflows/build.yml` 在 macOS runner 上构建——Apple SDK 别处拿不到 |
 
 跨平台的部分：
@@ -80,7 +80,7 @@ printf '//registry.npmjs.org/:_authToken=%s\n' "<token>" > ~/.npmrc && chmod 600
 - **文件锁**：`fs4`（Linux/macOS 用 flock，Windows 用 LockFileEx）
 - **权限**：Unix 设 0600/0700；Windows 没有位权限，靠 `%USERPROFILE%\.ai-vault` 的 ACL
 - **会话目录**：Linux `$XDG_RUNTIME_DIR`、macOS `$TMPDIR`、Windows `%TEMP%`，都是每人一份；Linux 上是 tmpfs，Windows 上是普通目录，过期的令牌由下一次 `ai-vault` 运行清掉
-- **弹窗**：Linux zenity / macOS osascript / Windows PowerShell+WinForms，同一套 `Answer` 契约（`NoUi` 才回退到宿主输入框）
+- **弹窗**：Linux zenity / macOS osascript / Windows 自己的 WinForms 程序（`windows/dialog.cs`，由 `build.rs` 编译），同一套 `Answer` 契约（`NoUi` 才回退到宿主输入框）
 
 自己交叉编译（不需要 Mac/Windows 机器）：
 
@@ -119,7 +119,7 @@ omp plugin install git+ssh://git@github.com/xiaolikt/ai-vault.git
 /vault init
 ```
 
-要求：Rust（`cargo`）编译期用；运行时需要 `zenity` 才弹窗，没有就退回宿主的输入框。
+要求：Rust（`cargo`）编译期用；运行时需要 `zenity` 才弹窗，没有就退回宿主的输入框。**在 Windows 上编译还需要 .NET Framework 自带的 C# 编译器**（`%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe`，挪过位置就设 `CSC`）——`build.rs` 用它编译弹窗程序，找不到时构建会直接失败并说明原因，而不是发出一个没法要密码的 CLI。
 
 **不要同时安装 `omp-vault` 或 `pi-bitwarden` 和 `ai-vault`**：它们注册同一批 `vault_*` / `bw_*` 工具，会重复。两者都已归档，见上面的「迁移」。
 
