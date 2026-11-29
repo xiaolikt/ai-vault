@@ -319,7 +319,14 @@ test("Windows: a command that is killed takes what it started with it", windowsO
 	if (!existsSync(bash.program)) return t.skip("no bash on this machine");
 	const child = spawn(bash.program, [...bash.pre, "-c", "sleep 60 & wait"], { stdio: "ignore", windowsHide: true });
 	await new Promise((resolve) => setTimeout(resolve, 1500)); // let `sleep` start
-	killTree(child.pid);
+	// Asynchronous on purpose: a kill happens while the host's UI must stay live.
+	let ticks = 0;
+	const beat = setInterval(() => ticks++, 10);
+	const killing = killTree(child.pid);
+	await Promise.race([killing, new Promise((resolve) => setTimeout(resolve, 5))]);
+	assert.ok(ticks > 0, "the event loop kept running while the tree was being killled");
+	await killing;
+	clearInterval(beat);
 	await new Promise((resolve) => setTimeout(resolve, 800));
 	assert.notEqual(child.exitCode, null, "the shell itself is gone");
 	const left = spawnSync(
@@ -427,4 +434,24 @@ test("Windows: the confirm window is one of its own: Enter is Deny, a click on A
 	assert.notEqual(answer("$f.Close()"), 0, "a closed window must never read as approval");
 	assert.equal(answer("$deny.PerformClick()"), 1, "Deny");
 	assert.equal(answer("$allow.PerformClick()"), 0, "Allow");
+});
+
+test("Windows: a bw that exists but will not start is reported as such, not as missing", windowsOnly, async (t) => {
+	if (!WIN32) return t.skip();
+	// A bw.cmd whose target is not npm's format, first on PATH: it is found, and it cannot start.
+	const dir = scratch();
+	const saved = { PATH: process.env.PATH, APPDATA: process.env.APPDATA, USERPROFILE: process.env.USERPROFILE };
+	try {
+		writeFileSync(join(dir, "bw.cmd"), "@ECHO off\r\nsomething that is not npm's wrapper\r\n");
+		process.env.PATH = dir;
+		process.env.USERPROFILE = join(dir, "home"); // ~/.nvm is searched under it
+		// resolveBw caches what it found once; reload the module for this one.
+		const mod = await import(`${pathToFileURL(join(ROOT, "packages", "pi-ai-vault", "src", "bitwarden.ts")).href}?fresh=${Date.now()}`);
+		const error = await mod.resolveBw().then(() => undefined, (e) => e);
+		assert.ok(error, "it must not resolve");
+		assert.match(error.message, /does not start|not found/);
+	} finally {
+		Object.assign(process.env, saved);
+		removeScratch(dir);
+	}
 });

@@ -174,12 +174,32 @@ export function resolveBinary(): string | undefined {
  * Start one CLI call. A program Node will not start is reported through
  * `CliError` like every other failure, not thrown from inside the promise.
  */
-function startCli(launch: CliLaunch, args: string[], env: NodeJS.ProcessEnv): ChildProcessWithoutNullStreams {
+/** The message of the last start failure, for the callback below. */
+let lastStartError = "";
+
+/**
+ * Start one CLI call. A program Node will not start is reported through
+ * `CliError` like every other failure — thrown here when `spawn` refuses
+ * outright, or handed to `onError` when the failure arrives as an event (a
+ * policy, a virus scanner holding the file) — never thrown from inside the
+ * promise the caller is building.
+ */
+function startCli(
+	launch: CliLaunch,
+	args: string[],
+	env: NodeJS.ProcessEnv,
+	onError: () => void,
+): ChildProcessWithoutNullStreams {
 	try {
 		// windowsHide: the CLI is a console program, and gets no window of its
 		// own when the host has none. The dialogs it opens are windows it opens
 		// on purpose, and show regardless.
-		return spawn(launch.program, [...launch.pre, ...args], { stdio: ["pipe", "pipe", "pipe"], env, windowsHide: true });
+		const child = spawn(launch.program, [...launch.pre, ...args], { stdio: ["pipe", "pipe", "pipe"], env, windowsHide: true });
+		child.on("error", (error) => {
+			lastStartError = error.message;
+			onError();
+		});
+		return child;
 	} catch (error) {
 		throw new CliError(EXIT.error, undefined, `cannot run ${launch.program}: ${error instanceof Error ? error.message : String(error)}`, "");
 	}
@@ -266,7 +286,10 @@ export class VaultCli {
 		const run = await new Promise<CliRun>((resolve, reject) => {
 			// A program Node will not start fails here like any other CLI failure,
 			// not as a bare exception from inside the promise.
-			const child = startCli(launch, args, { ...process.env, ...this.host.env() });
+			const child = startCli(launch, args, { ...process.env, ...this.host.env() }, () => {
+				opts.signal?.removeEventListener("abort", onAbort);
+				reject(new CliError(EXIT.error, undefined, `cannot run ${launch.program}: ${lastStartError}`, ""));
+			});
 			let stdout = "";
 			let stderr = "";
 			const onAbort = () => child.kill("SIGKILL");
