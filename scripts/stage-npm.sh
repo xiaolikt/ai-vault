@@ -80,6 +80,19 @@ EXE="ai-vault"
 mkdir -p "$OUT/bin"
 install -m 755 "$SOURCE" "$OUT/bin/$EXE"
 
+# Windows: the dialog program build.rs compiled next to the exe travels with
+# it. Without it the CLI still works, on the PowerShell scripts — at about two
+# seconds a window instead of a quarter — so a missing one is refused here
+# rather than shipped by accident.
+if [[ "$OS" == "win32" ]]; then
+	DIALOG="$(dirname "$SOURCE")/dialog.exe"
+	if [[ ! -f "$DIALOG" ]]; then
+		echo "refusing: $DIALOG is missing — build.rs did not compile it (no csc.exe on the build host?)" >&2
+		exit 1
+	fi
+	install -m 755 "$DIALOG" "$OUT/bin/dialog.exe"
+fi
+
 cat >"$OUT/package.json" <<JSON
 {
 	"name": "$PACKAGE-$TARGET",
@@ -96,6 +109,6 @@ cat >"$OUT/package.json" <<JSON
 }
 JSON
 
-echo "staged $PACKAGE-$TARGET@$VERSION -> npm/$TARGET/bin/$EXE"
+echo "staged $PACKAGE-$TARGET@$VERSION -> npm/$TARGET/bin/$EXE$( [[ "$OS" == "win32" ]] && echo ' + dialog.exe' )"
 echo "publish:  npm publish npm/$TARGET --access public"
 echo "then:     npm publish --access public"
