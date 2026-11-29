@@ -315,6 +315,15 @@ When `ai-vault` asks for its master password is a per-machine setting
 | `never` | never asks. The key lives in `~/.ai-vault/agent.session.json` (0600) and **reads open no window either** | handing the agent a set of "use freely" passwords |
 | `time` | asks again N hours after the unlock (default 8, `--hours`) | long bounded tasks |
 | `session` | once per session; dies with it (default) | everyday |
+| `vault.confirm` | whether each read opens a confirm window **while the session is unlocked** (default **off**). The master password that opened the session is the approval — a window the model cannot answer for you — and every read is still audited entry by entry. `on` puts a second window on every read; turning it off costs the master password, turning it back on is free | `off` for everyday; `on` to see each request before it is answered |
+
+**Why `session` no longer means "every tab asks".** Every pi/omp process on the
+machine shares one store-wide host secret (`~/.ai-vault/.host`, 0600), so a
+session opened in one process is usable in the next: a second herdr tab, a
+subagent, a `/fork` — none of them asks again while an unlocked session
+exists. The secret is protected by exactly what protects the store and its
+wrap key, the user's home directory; a token found on disk is still refused
+without it.
 
 ```bash
 ai-vault mode                      # show
@@ -356,6 +365,22 @@ In the extension: `/vault settings`, `/vault settings bitwarden.import always`.
 `bw-session put/get/clear` is the handle for that persisted key: the extension
 writes it after a successful master-password unlock, it is cleared when the
 policy goes back to `session`, and `/bw lock` clears it too.
+
+### Where the settings live
+
+Not in a file. They are inside `store.json`, sealed under the same key as the
+passwords, so reading or changing them needs the store's key — a password, or
+a session opened with one. There is nothing to edit on disk: flipping a byte
+of the store is a tamper and the whole store is refused. A plaintext
+`config.json` from an older version is brought inside at the next unlock, but
+only its harmless keys travel; `confirm = false` and `unlock = never` are not
+taken from a file, so an edit made while the file was still plain text grants
+nothing.
+
+Every change that **lowers** protection costs the master password — `unlock =
+never`, keeping the Bitwarden or Ente key on disk, importing Bitwarden hits
+without asking. Turning `confirm` *on* is free; it is off by default, so
+turning it off costs nothing until you have turned it on.
 
 ## Extension commands
 
@@ -522,6 +547,13 @@ may *use* passwords but cannot *get around you* to take them.
   `bw_run` / `bw_inject` are about keeping values out of the conversation, not
   about stopping an agent that has been injected.
 - `notes` appear only in `get` (after approval); `list` never prints them.
+
+- **A token is bound to who signed it, and re-signed by its own signer.** A
+  session file records whether the host's secret or the store key signed it
+  and is checked with that key only, so a token created one way is refused —
+  not deleted — when presented the other way. And a later call never re-signs
+  it under the caller's key: a human's terminal session that the pi process
+  used once stays the human's.
 
 ### Known limits
 

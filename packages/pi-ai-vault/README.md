@@ -57,6 +57,8 @@ When the local store asks for its master password is a per-machine setting (`/va
 | Mode | Behaviour |
 |---|---|
 | `never` | never asks, and reads open no window — the "the agent may use these freely" passwords |
+
+By default (`session`) a read opens no window either: the master password that unlocked the session is the approval, and every read is audited. `/vault confirm on` puts a window on every read.
 | `time` | asks again N hours after the unlock (default 8) |
 | `session` | once per session, dies with it (default) |
 
