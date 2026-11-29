@@ -478,7 +478,25 @@ fn read_approval() -> Result<bool, Fault> {
 
 /// The master password, in a window that can show what was typed: a typo in it
 /// is expensive.
-fn ask_password(title: &str, label: &str) -> Result<String, Fault> {
+///
+/// Takes the store's prompt lock first, so two agents asking at the same moment
+/// queue up instead of opening two windows. A window lasts up to ten minutes
+/// and the caller is waiting on a human, so waiting for it here would look
+/// exactly like a hang: the second caller is told to deal with the first.
+fn ask_password(paths: &Paths, title: &str, label: &str) -> Result<String, Fault> {
+    let _window = match session::PromptLock::try_acquire(paths) {
+        Ok(Some(guard)) => Some(guard),
+        Ok(None) => {
+            return Err(Fault::Error(
+                tr(
+                    "another password window is already open for this store — answer it, or close it, and try again",
+                    "这个库已经有一个密码窗口开着——先处理它，再重试",
+                )
+                .into(),
+            ))
+        }
+        Err(e) => return Err(Fault::Error(e)),
+    };
     match dialog::prompt_secret(title, label, true) {
         Answer::Value(value) => Ok(value),
         Answer::Cancelled => Err(Fault::Denied("cancelled: no password entered".into())),
@@ -651,7 +669,7 @@ fn rekey(paths: &Paths, out: &Out, password_stdin: bool) -> Outcome {
     let password = if password_stdin {
         read_password()?
     } else {
-        ask_password(tr("ai-vault · upgrade key parameters", "ai-vault · 升级密钥参数"), tr("master password", "主密码"))?
+        ask_password(paths, tr("ai-vault · upgrade key parameters", "ai-vault · 升级密钥参数"), tr("master password", "主密码"))?
     };
     let (payload, _old_key) = crypto::open_with_passphrase(&store, &password).map_err(|e| match e {
         crypto::OpenError::WrongPassword => Fault::Auth("wrong master password".into()),
@@ -753,6 +771,7 @@ fn init(paths: &Paths, out: &Out, password_stdin: bool, requester: &str, idle_mi
         read_password()?
     } else {
         let first = ask_password(
+            paths,
             tr("ai-vault · set master password", "ai-vault · 创建主密码"),
             tr(
                 "Choose a long passphrase, not a word: this one key protects every secret in the store.",
@@ -762,7 +781,7 @@ fn init(paths: &Paths, out: &Out, password_stdin: bool, requester: &str, idle_mi
         if let Err(fault) = check_master_password(&first) {
             return Err(fault);
         }
-        let again = ask_password(tr("ai-vault · confirm master password", "ai-vault · 确认主密码"), tr("type it again", "再输入一次"))?;
+        let again = ask_password(paths, tr("ai-vault · confirm master password", "ai-vault · 确认主密码"), tr("type it again", "再输入一次"))?;
         if again != first {
             return Err(Fault::Denied("the two passwords do not match".into()));
         }
@@ -817,7 +836,7 @@ fn unlock(paths: &Paths, out: &Out, password_stdin: bool, requester: &str, idle_
     let password = if password_stdin {
         read_password()?
     } else {
-        ask_password(tr("ai-vault · unlock", "ai-vault · 解锁"), tr("local store master password", "本地库主密码"))?
+        ask_password(paths, tr("ai-vault · unlock", "ai-vault · 解锁"), tr("local store master password", "本地库主密码"))?
     };
     let (mut payload, key) = crypto::open_with_passphrase(&store, &password).map_err(|e| match e {
         crypto::OpenError::WrongPassword => {
@@ -1106,7 +1125,7 @@ fn verify_master(
     let password = if password_stdin {
         read_password()?
     } else {
-        ask_password(tr("ai-vault · master password", "ai-vault · 主密码"), why)?
+        ask_password(paths, tr("ai-vault · master password", "ai-vault · 主密码"), why)?
     };
     crypto::open_with_passphrase(store, &password).map_err(|e| match e {
         crypto::OpenError::WrongPassword => {
@@ -1725,7 +1744,7 @@ fn grant(paths: &Paths, out: &Out, token: Option<String>, name: &str, minutes: O
         let password = if is_host() {
             read_password()?
         } else {
-            ask_password(tr("ai-vault · grant read", "ai-vault · 授权读取"), tr("master password (lets one entry be read without confirmation)", "主密码（给一条条目免确认读取）"))?
+            ask_password(paths, tr("ai-vault · grant read", "ai-vault · 授权读取"), tr("master password (lets one entry be read without confirmation)", "主密码（给一条条目免确认读取）"))?
         };
         if let Err(e) = crypto::open_with_passphrase(&store, &password) {
             return Err(match e {

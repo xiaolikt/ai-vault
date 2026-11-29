@@ -357,24 +357,26 @@ const DIALOG = join(ROOT, "target", "release", "dialog.exe");
  * one JSON answer on stdout. A testing copy answers itself after a moment, so
  * the suite needs nobody at the keyboard; the windows are real.
  */
-function askProgram(request, { action = "dialog.DialogResult = DialogResult.Cancel", ms = 400 } = {}) {
+function askProgram(request, { action = "dialog.DialogResult = DialogResult.Cancel;", ms = 400 } = {}) {
 	const dir = scratch();
 	const source = join(ROOT, "crates", "ai-vault", "windows", "dialog.cs");
-	const anchored = "            var dialog = new Dialog(theme, request);\n            var result = dialog.ShowDialog();";
+	const opened = "            var dialog = new Dialog(theme, request);";
+	const shown = "            var result = dialog.ShowDialog();";
 	// A checkout with core.autocrlf=true (GitHub's Windows runners) has CRLF
-	// line endings; the anchor is written with LF, so normalise before matching.
-	const text = readFileSync(source, "utf8").replace(/\r\n/g, "\n");
-	const occurrences = text.split(anchored).length - 1;
-	assert.equal(occurrences, 1, "dialog.cs still shows the dialog the same way");
-	const script = text.replace(anchored, `${anchored.replace("var result = dialog.ShowDialog();", "")}
-            var auto = new Timer(); auto.Interval = ${ms};
+	// line endings; the anchors are written with LF, so normalise before matching.
+	const text = readFileSync(source, "utf8").split("\r\n").join("\n");
+	assert.equal(text.split(opened).length - 1, 1, "dialog.cs still opens the dialog the same way");
+	assert.equal(text.split(shown).length - 1, 1, "dialog.cs still shows it the same way");
+	// A copy that answers itself: the window, the timer, the real ShowDialog().
+	const script = text.replace(shown,
+		`            var auto = new Timer { Interval = ${ms} };
             auto.Tick += delegate {
                 auto.Stop();
-${action.replace(/;?\s*$/, ";")}
+                ${action}
                 dialog.Close();
             };
             auto.Start();
-            var result = dialog.ShowDialog();`);
+            ${shown}`);
 	const file = join(dir, "auto.cs");
 	writeFileSync(file, script);
 	const exe = join(dir, "auto.exe");
@@ -397,10 +399,10 @@ const CONFIRM = { kind: "confirm", title: "ai-vault · 读取", label: "条目: 
 const BOX = 'dialog.Controls.Find("value", true)[0]';
 /** C# source for "set the box to this text and answer OK". Only the escapes a
  * password can contain are needed: a quote, or a backslash. */
-function setText(text) {
+const setText = (text) => {
 	const escaped = text.split("\\").join("\\\\").split('"').join('\\"');
 	return `${BOX}.Text = "${escaped}"; dialog.DialogResult = DialogResult.OK;`;
-}
+};
 
 test("Windows: the password window answers in UTF-8, whatever the console's code page", onDesktop, () => {
 	const value = "密码测试-Pässw0rd";
@@ -457,9 +459,9 @@ test("Windows: the link that shows what was typed is there for a master password
 });
 
 test("Windows: Deny is the default, and only Allow answers true", onDesktop, () => {
-	const none = askProgram(CONFIRM, { action: "dialog.DialogResult = DialogResult.Cancel" });
+	const none = askProgram(CONFIRM, { action: "dialog.DialogResult = DialogResult.Cancel;" });
 	assert.equal(none.json?.ok, false, "a closed window is never a yes");
-	const allow = askProgram(CONFIRM, { action: "dialog.DialogResult = DialogResult.OK" });
+	const allow = askProgram(CONFIRM, { action: "dialog.DialogResult = DialogResult.OK;" });
 	assert.equal(allow.json?.ok, true, "Allow");
 });
 

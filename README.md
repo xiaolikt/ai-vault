@@ -493,6 +493,20 @@ may *use* passwords but cannot *get around you* to take them.
   `~/.ai-vault/agent.session.json` and reads open no window. Its point is to
   separate "the AI may use these" from "ask me every time". Turning it on means
   trusting the agent's output channel, not just the agent.
+- **Where the key lives while unlocked, and for how long.** `unlock` derives the
+  store key and writes it, base64, into a session file under the session
+  directory: `$XDG_RUNTIME_DIR/ai-vault/sessions` on Linux (a tmpfs, gone at
+  logout), `$TMPDIR` on macOS, `%TEMP%\ai-vault\sessions` on Windows. Every
+  `ai-vault` run deletes the expired ones, but **on Windows that directory is an
+  ordinary folder that survives a reboot**: if the process dies and ai-vault is
+  not run again, a file with the key in it stays until it is. It is readable by
+  anything running as you — the same boundary as the store itself, but with no
+  scrypt in the way. `lock --all` deletes them at once, and `unlock` again is
+  cheap. A Windows build that sealed that file with DPAPI would be better; it
+  would also cost the cross-platform shape of the session code, so it is not done.
+- **One window per store.** A password window holds a `prompt.lock` beside the
+  store, so two agents asking at the same moment do not open two windows: the
+  second is told to deal with the first. The lock lasts as long as the window.
 - **Sealed Bitwarden session.** With `bitwarden.unlock = never|time` the `bw`
   session key is sealed with ChaCha20-Poly1305 under `~/.ai-vault/.wrap` (0600)
   into `~/.ai-vault/bitwarden.session.json`. Copying that file alone opens
@@ -567,3 +581,4 @@ test/npm.sh            npm pack/install/forwarding tests
 ## License
 
 MIT
+

@@ -384,6 +384,8 @@ pi-ai-vault 只是这套 CLI 的客户端，本身不保存 Ente 的任何密钥
 - **令牌文件不能改。** 每个会话文件带 HMAC（宿主会话用 host secret，手敲 CLI 的会话用库目录的 wrap key）。改了 `grants`、改了 `requester`、哪怕只改一个字节，CLI 都报 `session file was modified outside ai-vault` 并删掉文件。
 - **`grant` 不再是免费的。** 给一条条目「N 分钟免确认」是一次长期授权，现在要主密码（和切模式同一级别）。
 - **`never` 模式是明确放弃上面这些。** 密钥写在 `~/.ai-vault/agent.session.json`，读取不再有任何窗口。它的意义是把「可以让 AI 随便用」和「每次都要问我」分开；开了它，就等于信任 agent 的输出渠道，不只是 agent。
+- **解锁期间密钥放在哪、放多久。** `unlock` 派生出的库密钥以 base64 写进会话目录里的一个文件：Linux 是 `$XDG_RUNTIME_DIR/ai-vault/sessions`（tmpfs，注销即消失），macOS 是 `$TMPDIR`，Windows 是 `%TEMP%\ai-vault\sessions`。每次运行 `ai-vault` 都会删掉过期的，但 **Windows 上那是个普通文件夹，重启不会清**：进程被杀之后如果不再运行 ai-vault，带密钥的文件会一直留着。以你的身份运行的程序都能读它——和库本身是同一个信任边界，只是少了 scrypt 那一道。`lock --all` 立即删掉，再 `unlock` 一次代价很小。用 DPAPI 封存这个文件会更好，但那会牺牲会话代码的跨平台形态，所以没做。
+- **一个库同时只有一个窗口。** 密码窗口打开期间会在库旁边持有 `prompt.lock`，两个 agent 同时要求输入时不会开出两个窗口，后者会被告知先处理前一个。锁的存活时间等于窗口的存活时间。
 - **Bitwarden 会话密钥加密封存。** `bitwarden.unlock = never|time` 时，`bw` 的会话密钥用 ChaCha20-Poly1305 封在 `~/.ai-vault/bitwarden.session.json` 下，密钥是 `~/.ai-vault/.wrap`（0600）。单独拷走那个文件什么都打不开。`bw unlock --raw` 的会话密钥等价于**整个** Bitwarden 保险库的读权限，所以这个文件的敏感度 ≥ 库本身。
 - **确认窗里的字不是模型写的。** 条目名、原因、用户名、URI 进窗口前都压成一行、去掉控制字符、截到 80–120 字符，模型没法在名字里塞换行伪造第二条「已授权」。
 - **KDF。** 新库 scrypt `N=2^17`（128 MiB）；文件头记着参数，旧库（`N=2^15`）照常打开，`ai-vault rekey` 升级。低于 `2^15` 的参数一律拒收（防降级）。
