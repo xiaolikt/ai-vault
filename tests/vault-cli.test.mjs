@@ -536,13 +536,18 @@ test("/vault mode never from a time-mode binding reaches the window, not a 'lock
 		const { forgetSettings } = await import("../packages/pi-ai-vault/src/settings.ts");
 		forgetSettings();
 		const b = bind(aiVault, true);
-		const ctx = makeCtx().ctx;
+		const { ctx, notes } = makeCtx();
 		answers.master(dir, PW, PW);
 		await b.cmd("init", ctx);
 		forgetSettings();
 		// The master password for the switch (the unlock is adopted from disk).
 		answers.master(dir, PW);
 		await b.cmd("mode never", ctx);
+		// The plugin parses the CLI's answer: with `--json` missing it showed
+		// `Unexpected token 'v', "vault.unlo"...` while the switch itself worked.
+		const said = notes.map((n) => `${n.type}: ${n.message}`).join("\n");
+		assert.doesNotMatch(said, /not valid JSON|Unexpected token/, `the switch must be parsed, not reported as a JSON error: ${said}`);
+		assert.match(said, /mode → never/, `the switch is reported: ${said}`);
 		const { existsSync } = await import("node:fs");
 		assert.ok(existsSync(join(process.env.AI_VAULT_DIR, "agent.session.json")), "never mode keeps the machine-wide session: the switch went through");
 		// And a bare CLI call now opens without any password — the meaning of never.

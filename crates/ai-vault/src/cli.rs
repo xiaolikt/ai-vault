@@ -354,7 +354,7 @@ fn migrate_legacy(paths: &Paths) {
 }
 
 fn dispatch(cmd: Cmd, paths: &Paths, json: bool) -> Outcome {
-    let out = Out { json };
+    let out = Out { json, quiet: false };
     match cmd {
         Cmd::Path => {
             out.json_value(json!({ "path": paths.store(), "dir": paths.dir, "sessions": paths.sessions() }));
@@ -397,16 +397,29 @@ fn dispatch(cmd: Cmd, paths: &Paths, json: bool) -> Outcome {
 
 struct Out {
     json: bool,
+    /// Print nothing: a sub-command that delegates its work to another and
+    /// then prints one answer of its own.
+    quiet: bool,
 }
 
 impl Out {
+    fn silent(json: bool) -> Out {
+        Out { json, quiet: true }
+    }
+
     fn json_value(&self, value: serde_json::Value) {
+        if self.quiet {
+            return;
+        }
         if self.json {
             println!("{}", serde_json::to_string(&value).unwrap_or_else(|_| "{}".into()));
         }
     }
 
     fn text(&self, text: impl AsRef<str>) {
+        if self.quiet {
+            return;
+        }
         if !self.json {
             println!("{}", text.as_ref());
         }
@@ -1282,12 +1295,40 @@ fn mode(
     hours: Option<i64>,
     password_stdin: bool,
 ) -> Outcome {
-    match action.trim() {
-        "" | "get" | "status" => settings(paths, out, token, Some("vault.unlock"), None, None, password_stdin),
-        "set" => settings(paths, out, token, Some("vault.unlock"), value, hours, password_stdin),
-        other => Err(Fault::Usage(format!("unknown mode action \"{other}\""))),
-    }
+    // `mode` prints its own small answer (mode, hours, machine-wide session):
+    // the work is delegated, the printing is not, so a caller reads one shape
+    // for both actions.
+    let quiet = Out::silent(out.json);
+    let policy = match action.trim() {
+        "" | "get" | "status" => {
+            settings(paths, &quiet, token, Some("vault.unlock"), None, None, password_stdin)?;
+            let session = load_session(paths, token)?;
+            let store = open_store(paths)?;
+            payload_with(&session, &store)?.config.unlock
+        }
+        "set" => {
+            settings(paths, &quiet, token, Some("vault.unlock"), value, hours, password_stdin)?;
+            let session = load_session(paths, token)?;
+            let store = open_store(paths)?;
+            payload_with(&session, &store)?.config.unlock
+        }
+        other => return Err(Fault::Usage(format!("unknown mode action \"{other}\""))),
+    };
+    let auto = paths.auto_session().exists();
+    out.value(
+        json!({ "ok": true, "mode": policy.mode.as_str(), "hours": policy.hours, "auto": auto }),
+        || {
+            format!(
+                "mode: {}\nhours: {}\nmachine-wide session: {}",
+                policy.mode.as_str(),
+                policy.hours,
+                if auto { "yes (no password needed)" } else { "no" }
+            )
+        },
+    );
+    Ok(())
 }
+
 
 fn sealed_session(paths: &Paths, out: &Out, kind: Kind, action: &str, token: Option<&str>) -> Outcome {
     match action.trim() {

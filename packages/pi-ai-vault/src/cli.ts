@@ -396,21 +396,29 @@ export class VaultCli {
 	}
 
 	/** Start a call, turning a "needs-ui password" into the host secret dialog. */
+	/**
+	 * A call the CLI may refuse until the master password is proved. Every
+	 * caller of this one parses the result, so the output is JSON; and a
+	 * failure to prove the password is `needs-ui`, which the `ask` closure
+	 * answers. (`--json` used to be the caller's job and three of them forgot:
+	 * the CLI answered in its human format and JSON.parse threw.)
+	 */
 	async withPassword(
 		args: string[],
 		ask: () => Promise<string | undefined>,
 		opts: { stdin?: string; signal?: AbortSignal; password?: string } = {},
 	): Promise<CliRun> {
+		const json = args.includes("--json") ? args : [...args, "--json"];
 		// In `every` mode the call already carries the master password: the CLI
 		// reuses it for the verification instead of asking for it again.
-		if (opts.password !== undefined) return this.run(args, opts);
+		if (opts.password !== undefined) return this.run(json, opts);
 		try {
-			return await this.run(args, opts);
+			return await this.run(json, opts);
 		} catch (error) {
 			if (!(error instanceof CliError) || !error.needsUi) throw error;
 			const password = await ask();
 			if (!password) throw new CliError(EXIT.denied, undefined, "cancelled: no password entered", "");
-			return this.run([...args, "--password-stdin"], { stdin: `${password}\n`, signal: opts.signal });
+			return this.run([...json, "--password-stdin"], { stdin: `${password}\n`, signal: opts.signal });
 		}
 	}
 }

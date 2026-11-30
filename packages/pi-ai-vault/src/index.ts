@@ -1136,7 +1136,7 @@ function commandHandler(scope: Scope, bw: BwState) {
 					// A standing grant costs the master password, like a mode change.
 					const run = await cli.withPassword(args, () =>
 						promptSecret(dialogs(ctx), tr("ai-vault · grant read", "ai-vault · 授权读取"), tr("master password (lets this entry be read without confirmation for N minutes)", "主密码（给这条条目 N 分钟免确认）")),
-					);
+						callOpts(scope));
 					const result = JSON.parse(run.stdout) as { name: string; minutes: number };
 					setStatus(ctx, scope, "·granted");
 					note(ctx, `granted "${result.name}" for ${result.minutes}m`);
