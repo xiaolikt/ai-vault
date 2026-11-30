@@ -1007,7 +1007,7 @@ function commandHandler(scope: Scope, bw: BwState) {
 				if (!(await ensureUnlocked(scope, ctx))) return;
 				if (!sub || sub === "get" || sub === "status") {
 					try {
-						const current = await cli.json<{ mode: string; hours: number; auto: boolean }>(["mode"]);
+						const current = await cli.json<{ mode: string; hours: number; auto: boolean }>(["mode", ...tokenArgs(scope)], callOpts(scope));
 						note(
 							ctx,
 							[
@@ -1027,10 +1027,10 @@ function commandHandler(scope: Scope, bw: BwState) {
 					note(ctx, tr("usage: /vault mode [every|time|never] [hours]", "用法: /vault mode [every|time|never] [小时]"), "warning");
 					return;
 				}
-				const args = ["mode", "set", sub];
+				const args = ["mode", "set", sub, ...tokenArgs(scope)];
 				if (hoursArg) args.push("--hours", hoursArg);
 				try {
-					const run = await cli.withPassword(args, () => promptSecret(dialogs(ctx), tr("ai-vault · master password", "ai-vault · 主密码"), tr("switch the unlock policy", "切换解锁模式")));
+					const run = await cli.withPassword(args, () => promptSecret(dialogs(ctx), tr("ai-vault · master password", "ai-vault · 主密码"), tr("switch the unlock policy", "切换解锁模式")), callOpts(scope));
 					const result = JSON.parse(run.stdout) as { mode: UnlockModeName; hours: number; auto: boolean };
 					forgetSettings();
 					await lockNow(scope);

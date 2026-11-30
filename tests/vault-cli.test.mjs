@@ -522,3 +522,37 @@ test("time mode: a second process with the store's secret adopts an existing unl
 		forgetSettings();
 	}
 });
+
+test("/vault mode never from a time-mode binding reaches the window, not a 'locked' error", async () => {
+	// 0.14.1's review fix missed the mode-set call: it went out without --token,
+	// the CLI answered "vault is locked", and the user never saw a window.
+	const previous = process.env.AI_VAULT_DIR;
+	const { mkdtempSync, readdirSync } = await import("node:fs");
+	const { join } = await import("node:path");
+	const box = mkdtempSync(join(process.env.TMPDIR ?? "/tmp", "ai-vault-mode-"));
+	process.env.AI_VAULT_DIR = join(box, "store");
+	process.env.XDG_RUNTIME_DIR = join(box, "runtime");
+	try {
+		const { forgetSettings } = await import("../packages/pi-ai-vault/src/settings.ts");
+		forgetSettings();
+		const b = bind(aiVault, true);
+		const ctx = makeCtx().ctx;
+		answers.master(dir, PW, PW);
+		await b.cmd("init", ctx);
+		forgetSettings();
+		// The master password for the switch (the unlock is adopted from disk).
+		answers.master(dir, PW);
+		await b.cmd("mode never", ctx);
+		const { existsSync } = await import("node:fs");
+		assert.ok(existsSync(join(process.env.AI_VAULT_DIR, "agent.session.json")), "never mode keeps the machine-wide session: the switch went through");
+		// And a bare CLI call now opens without any password — the meaning of never.
+		const { spawnSync } = await import("node:child_process");
+		const bare = spawnSync(process.env.AI_VAULT_BIN, ["status", "--json"], { env: { ...process.env, AI_VAULT_HOST: "", AI_VAULT_HOST_SECRET: "" }, encoding: "utf8" });
+		assert.equal(bare.status, 0, bare.stderr);
+		assert.equal(JSON.parse(bare.stdout).mode, "never");
+	} finally {
+		forgetSettings();
+		if (previous === undefined) delete process.env.AI_VAULT_DIR;
+		else process.env.AI_VAULT_DIR = previous;
+	}
+});
