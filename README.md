@@ -185,7 +185,7 @@ ai-vault [--dir DIR] [--json] <command>
 | `bw-session get\|put\|clear` | the persisted `bw` session key (used when `bitwarden.unlock != session`; sealed at rest) |
 | `ente-session get\|put\|clear` | Ente's `ENTE_CLI_VAULT_KEY` (used when `ente.unlock != session`; sealed the same way) |
 | `rekey` | raise an old store's scrypt parameters to the current default (needs the master password) |
-| `status --token T` | item count, expiry, live read grants |
+| `status [--token T] [--requester ID]` | item count, expiry, live read grants. Without a token, pass `--requester` to adopt a shared `time` unlock in a separate session; otherwise status creates no session |
 | `lock --token T \| --all` | drop a token (`--all` ends every session on the machine) |
 | `list --token T` | entry metadata (name/username/URI); no passwords |
 | `get <name> [--reason R] [--answer-stdin]` | read one entry; a confirm window opens unless a grant is live |
@@ -316,7 +316,7 @@ so it asked each time. It is read as `time` where an old setting names it.
 | Mode | Behaviour | For |
 |---|---|---|
 | `time` (**default**, 4 h) | asks once, then any pi/omp process on the machine — another herdr tab, a subagent, a `/fork`, a `--restore` — uses that unlock until N hours have passed (`--hours`, 1–2160) | everyday: a work sitting without asking again |
-| `every` | asks on **every call**; no token is ever written, so nothing on disk can open the store. The password travels in the child's environment, never on a command line | the strict end: a shared machine, or a secret you want to be asked about each time |
+| `every` | requires the master password on **every call** and writes no session token. Supply the password via a prompt, stdin, or `AI_VAULT_PASSWORD`, not a command-line argument | the strict end: a shared machine, or a secret you want to be asked about each time |
 | `never` | never asks. The key lives in `~/.ai-vault/agent.session.json` (0600) and **reads open no window either** | handing the agent a set of "use freely" passwords |
 
 ```bash
@@ -327,7 +327,9 @@ ai-vault mode set never            # lowering: asks the master password
 ```
 In the extension: `/vault mode`, `/vault mode time 8`. Moving **away** from `every`
 or `time` towards `never` costs the master password; moving towards `every`
-is free. Switching to `every` deletes every live token of the store at once.
+is free. Switching to `every` invalidates existing tokens and deletes the
+session files it can reach. Tokens from before the switch stay invalid even
+after leaving `every`.
 
 **One store opens one password window at a time.** A window may stay up for ten
 minutes while a human types, so a second agent asking in the same minute is told
@@ -461,8 +463,8 @@ without a desktop or keychain:
 
 ```bash
 ente vault key generate              # prints a key; generate it once
+/vault settings ente.unlock never    # allow the key to be stored
 /vault ente-key                      # paste it into the dialog; ai-vault seals it
-/vault settings ente.unlock never    # ente children get it automatically
 ```
 
 So in the everyday `session` form, **looking up a code never asks for your
@@ -473,6 +475,10 @@ password** — at most one keychain unlock.
 key is sealed under the store directory's wrap key (0600); copying
 `ente.session.json` away yields nothing. The extension never passes an
 `ENTE_CLI_VAULT_KEY` exported in your shell to a child — only its own sealed copy.
+
+After an upgrade, run `ai-vault unlock` once to check older saved Ente and
+Bitwarden keys against their configured policies. Valid keys keep their original
+expiry.
 
 pi-ai-vault is only a client of that CLI and keeps no Ente key of its own:
 
@@ -590,8 +596,8 @@ may *use* passwords but cannot *get around you* to take them.
 
 ```bash
 cargo test                  # Rust unit tests (store, crypto format, import mapping)
-npm run test:json           # the --json contract: every subcommand answers one JSON object
 npm test                    # builds the CLI, then runs the extension tests (real CLI + mock zenity/ente)
+npm run test:json           # the --json contract: every subcommand answers one JSON object
 npm run test:npm            # pack tarballs, install into a throwaway prefix, run the shim and exit codes
 npm run test:cli            # the binary alone: headless exit-code contract, encryption at rest, audit
 npm run typecheck

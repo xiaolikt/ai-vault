@@ -152,8 +152,6 @@ export function unlockToken() {
  * (confirm off, unlock never, import always …). Returns the CLI result.
  */
 export function setSetting(key, value, { password } = {}) {
-	// The extension caches settings for 30s; a change made here must be seen.
-	process.emit("ai-vault:settings-changed");
 	const bin = process.env.AI_VAULT_BIN;
 	const run = spawnSync(bin, ["unlock", "--password-stdin", "--json"], {
 		input: `${password ?? "correct horse battery"}\n`,

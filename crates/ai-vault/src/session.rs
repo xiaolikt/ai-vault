@@ -68,6 +68,8 @@ pub struct Session {
     /// whether the session itself is the authorization.
     #[serde(default, rename = "kind")]
     pub kind: SessionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,12 +108,15 @@ impl Signer {
     }
 }
 
-fn mac_body(session: &Session) -> Vec<u8> {
+fn mac_body(session: &Session, legacy: bool) -> Vec<u8> {
     // Same struct, `mac` blanked, canonical key order: serde_json::Value sorts
     // object keys, so the encoding is stable across runs.
     let mut value = serde_json::to_value(session).expect("session serializes");
     if let Some(record) = value.as_object_mut() {
         record.remove("mac");
+        if legacy {
+            record.remove("kind");
+        }
     }
     value.to_string().into_bytes()
 }
@@ -134,11 +139,17 @@ impl Session {
             mac: None,
             signed_by: None,
             kind: SessionKind::Normal,
+            epoch: None,
         }
     }
 
     pub fn with_kind(mut self, kind: SessionKind) -> Self {
         self.kind = kind;
+        self
+    }
+
+    pub fn with_epoch(mut self, epoch: Option<u64>) -> Self {
+        self.epoch = epoch;
         self
     }
 
@@ -151,6 +162,8 @@ impl Session {
         match self.signed_by.as_deref() {
             Some("host") => host_secret.map(Signer::Host),
             Some("wrap") => wrap_key.map(Signer::Wrap),
+            None if self.verifies(host_secret.as_deref(), None) => host_secret.map(Signer::Host),
+            None if self.verifies(None, wrap_key.as_deref()) => wrap_key.map(Signer::Wrap),
             _ => None,
         }
     }
@@ -158,41 +171,29 @@ impl Session {
     /// (Re)sign this session and record who signed it. Called before every save.
     pub fn sign(&mut self, signer: &Signer) {
         self.signed_by = Some(signer.label().to_string());
-        let body = mac_body(self);
+        let body = mac_body(self, false);
         self.mac = Some(signer.hmac(&body));
     }
 
     /// True when the file was written by whoever it says signed it, checked
     /// with *that* key — never whichever one happens to be in the environment.
     pub fn verifies(&self, host_secret: Option<&str>, wrap_key: Option<&str>) -> bool {
-        let Some(mac) = self.mac.as_deref() else {
-            // The only legitimate unsigned session is the machine-wide one,
-            // which is protected by the directory instead.
-            return host_secret.is_none() && wrap_key.is_none();
+        let Some(mac) = self.mac.as_deref() else { return false };
+        let keys = match self.signed_by.as_deref() {
+            Some("host") => [host_secret, None],
+            Some("wrap") => [wrap_key, None],
+            None => [host_secret, wrap_key],
+            _ => return false,
         };
-        let key: &str = match self.signed_by.as_deref() {
-            Some("host") => match host_secret {
-                Some(k) => k,
-                None => return false,
-            },
-            Some("wrap") => match wrap_key {
-                Some(k) => k,
-                None => return false,
-            },
-            // A file from before `signedBy`: accept whichever key fits.
-            _ => match host_secret.or(wrap_key) {
-                Some(k) => k,
-                None => return false,
-            },
-        };
-        use hmac::{Hmac, Mac};
-        let Ok(mut hasher) = <Hmac<sha2::Sha256> as Mac>::new_from_slice(key.as_bytes()) else {
-            return false;
-        };
-        hasher.update(&mac_body(self));
-        let expected: String = hasher.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect();
-        expected.len() == mac.len()
-            && expected.bytes().zip(mac.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0
+        keys.into_iter().flatten().any(|key| {
+            let signer = Signer::Host(key.to_string());
+            let verifies = |legacy| {
+                let expected = signer.hmac(&mac_body(self, legacy));
+                expected.len() == mac.len()
+                    && expected.bytes().zip(mac.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0
+            };
+            verifies(false) || (self.kind == SessionKind::Normal && self.epoch.is_none() && verifies(true))
+        })
     }
 
     pub fn key(&self) -> Option<Zeroizing<[u8; 32]>> {
@@ -275,7 +276,7 @@ pub fn load(paths: &Paths, token: &str, host_secret: Option<&str>, wrap_key: Opt
     if !has_key_for_it {
         return Err("this session belongs to another caller — unlock again".into());
     }
-    if !session.verifies(host_secret, wrap_key) {
+    if session.token != token || session.kind != SessionKind::Normal || !session.verifies(host_secret, wrap_key) {
         let _ = fs::remove_file(&path);
         return Err("session file was modified outside ai-vault — unlock again".into());
     }
@@ -292,8 +293,13 @@ pub fn load(paths: &Paths, token: &str, host_secret: Option<&str>, wrap_key: Opt
 /// secret (or, for a human at a terminal, the wrap key). `time` mode's
 /// cross-process unlock rests on this: a call without a token adopts an
 /// existing one rather than asking for the password again.
-pub fn find_live(paths: &Paths, keys: &(Option<String>, Option<String>)) -> Option<Session> {
-    let current = crypto::read_store(&paths.store()).ok().flatten().map(|store| crypto::store_id(&store))?;
+pub fn find_live(
+    paths: &Paths,
+    store: &crypto::StoreFile,
+    keys: &(Option<String>, Option<String>),
+    usable: impl Fn(&Session) -> bool,
+) -> Option<Session> {
+    let current = crypto::store_id(store);
     let now = now_ms();
     let mut best: Option<Session> = None;
     if let Ok(entries) = fs::read_dir(paths.sessions()) {
@@ -304,14 +310,17 @@ pub fn find_live(paths: &Paths, keys: &(Option<String>, Option<String>)) -> Opti
             }
             let Ok(text) = fs::read_to_string(&path) else { continue };
             let Ok(session) = serde_json::from_str::<Session>(&text) else { continue };
-            if session.store_id != current || session.expired(now) || session.kind == SessionKind::Every {
+            if session.store_id != current || session.expired(now) || session.kind != SessionKind::Normal
+                || session.mac.is_none() || path != paths.session_file(&session.token)
+                || session.kdf.is_some_and(|kdf| kdf != store.kdf())
+            {
                 continue;
             }
             if !session.verifies(keys.0.as_deref(), keys.1.as_deref()) {
                 continue;
             }
             let newer = best.as_ref().map_or(true, |b| session.last_active > b.last_active);
-            if newer {
+            if newer && usable(&session) {
                 best = Some(session);
             }
         }
@@ -429,7 +438,7 @@ pub fn load_auto(paths: &Paths) -> Result<Option<Session>, String> {
         let _ = fs::remove_file(&path);
         return Ok(None);
     }
-    Ok(Some(session))
+    Ok(Some(session.with_kind(SessionKind::Auto)))
 }
 
 pub fn save_auto(paths: &Paths, session: &Session) -> Result<(), String> {
@@ -572,6 +581,30 @@ mod tests {
             .flatten()
             .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
             .count()
+    }
+
+    #[test]
+    fn sessions_written_before_kind_was_added_still_load() {
+        // Fixed v0.13.0-format fixture. Its signed body has no `kind`.
+        let fixture = r#"{
+            "token":"fixture","requester":"legacy","createdAt":1,"lastActive":2,"idleMs":0,
+            "storeId":"store","salt":"0011","kdf":null,
+            "key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","grants":{},"signedBy":"wrap",
+            "mac":"723a7f88c227f01c9fca0adcbf45a2045ef151d121ad3cd87c6b5ff7db6ca495"
+        }"#;
+        let mut normal: Session = serde_json::from_str(fixture).unwrap();
+        assert_eq!(normal.kind, SessionKind::Normal);
+        assert!(normal.verifies(Some("other"), Some("legacy-fixture")));
+        normal.sign(&Signer::Wrap("legacy-fixture".into()));
+        assert!(normal.verifies(None, Some("legacy-fixture")));
+
+        let paths = temp_paths();
+        let mut auto: serde_json::Value = serde_json::from_str(fixture).unwrap();
+        auto.as_object_mut().unwrap().remove("mac");
+        auto.as_object_mut().unwrap().remove("signedBy");
+        fs::write(paths.auto_session(), serde_json::to_vec(&auto).unwrap()).unwrap();
+        assert_eq!(load_auto(&paths).unwrap().unwrap().kind, SessionKind::Auto);
+        fs::remove_dir_all(&paths.dir).unwrap();
     }
 
     #[test]

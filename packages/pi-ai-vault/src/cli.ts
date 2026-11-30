@@ -13,7 +13,7 @@ import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { delimiter, dirname, extname, join } from "node:path";
-import { lang } from "./i18n.js";
+import { lang, tr } from "./i18n.js";
 import { fileURLToPath } from "node:url";
 
 export const EXIT = {
@@ -57,6 +57,11 @@ export class CliError extends Error {
 	get auth(): boolean {
 		return this.code === EXIT.auth;
 	}
+}
+
+function unsupported(error: unknown, diagnostic: string, argument: string): boolean {
+	return error instanceof CliError && error.code === EXIT.usage &&
+		error.stderr.includes(`${diagnostic} '${argument}'`);
 }
 
 /** How to start the CLI: a program, plus what has to precede our arguments. */
@@ -306,8 +311,18 @@ export function storeDir(): string {
 	return process.env.AI_VAULT_DIR || join(homedir(), ".ai-vault");
 }
 
+interface CallOptions {
+	stdin?: string;
+	signal?: AbortSignal;
+	password?: string;
+	current?: () => boolean;
+}
+
 export class VaultCli {
 	private readonly launch = resolveLaunch();
+	private legacyStatus = false;
+	private legacyPromptLock = false;
+	private prompting = false;
 	/** The program that gets started: `AI_VAULT_BIN` when that was set. */
 	readonly bin = this.launch?.program;
 	/** One per store, shared by every process that uses it: `<store>/.host`. */
@@ -326,7 +341,11 @@ export class VaultCli {
 		return process.env.AI_VAULT_DIR ?? join(homedir(), ".ai-vault");
 	}
 
-	async run(args: string[], opts: { stdin?: string; signal?: AbortSignal; password?: string } = {}): Promise<CliRun> {
+	async run(args: string[], opts: CallOptions = {}): Promise<CliRun> {
+		return this.invoke(args, opts);
+	}
+
+	private async invoke(args: string[], opts: CallOptions, onReady?: () => Promise<void>): Promise<CliRun> {
 		const launch = this.launch;
 		if (!launch) {
 			throw new CliError(EXIT.error, undefined, "ai-vault CLI not found", "");
@@ -334,22 +353,34 @@ export class VaultCli {
 		if (opts.signal?.aborted) {
 			throw new CliError(EXIT.denied, undefined, "aborted", "");
 		}
+		if (opts.current && !opts.current()) {
+			throw new CliError(EXIT.denied, undefined, "cancelled: vault session changed", "");
+		}
 		const run = await new Promise<CliRun>((resolve, reject) => {
 			// A program Node will not start fails here like any other CLI failure,
 			// not as a bare exception from inside the promise.
 			// `every` mode: the master password travels in the child's environment,
 			// never on the command line, and lives for exactly this call.
-			const passwordEnv = opts.password !== undefined ? { AI_VAULT_PASSWORD: opts.password } : {};
-			const child = startCli(launch, args, { ...process.env, ...this.host.env(), ...passwordEnv }, () => {
+			const env = { ...process.env, ...this.host.env() };
+			// The extension owns its tokens. Ambient CLI credentials are not an
+			// owned unlock and must not override tokenless discovery or cleanup.
+			delete env.AI_VAULT_TOKEN;
+			if (opts.password !== undefined) env.AI_VAULT_PASSWORD = opts.password;
+			const child = startCli(launch, args, env, () => {
 				opts.signal?.removeEventListener("abort", onAbort);
 				reject(new CliError(EXIT.error, undefined, `cannot run ${launch.program}: ${lastStartError}`, ""));
 			});
 			let stdout = "";
 			let stderr = "";
+			let prompt: Promise<void> | undefined;
 			const onAbort = () => child.kill("SIGKILL");
 			opts.signal?.addEventListener("abort", onAbort, { once: true });
 			child.stdout?.on("data", (chunk: Buffer | string) => {
 				if (stdout.length < 32 * 1024 * 1024) stdout += chunk;
+				if (onReady && !prompt && /^ready\r?\n$/.test(stdout)) {
+					prompt = Promise.resolve().then(onReady).finally(() => child.stdin.end());
+					void prompt.catch(() => undefined);
+				}
 			});
 			child.stderr?.on("data", (chunk: Buffer | string) => {
 				if (stderr.length < 256_000) stderr += chunk;
@@ -360,12 +391,12 @@ export class VaultCli {
 			});
 			child.on("close", (code) => {
 				opts.signal?.removeEventListener("abort", onAbort);
-				resolve({ code: code ?? -1, stdout, stderr });
+				const done = () => resolve({ code: code ?? -1, stdout, stderr });
+				if (prompt) void prompt.then(done, reject);
+				else done();
 			});
-			// A dialog may keep stdin open for minutes; closing it early would
-			// make a password read fail, so only write when there is input.
-			if (opts.stdin !== undefined) child.stdin?.end(opts.stdin);
-			else child.stdin?.end();
+			// EOF releases a delegated prompt lock. Never send a password there.
+			if (!onReady) child.stdin.end(opts.stdin);
 		});
 		if (run.code !== 0) {
 			const match = NEEDS_UI.exec(run.stderr);
@@ -373,6 +404,47 @@ export class VaultCli {
 			throw new CliError(run.code, step, message(run.stderr, `ai-vault exited with ${run.code}`), run.stderr, match?.[2]);
 		}
 		return run;
+	}
+
+	/** Request an owned session. v0.15.0 issued one on plain tokenless status. */
+	async adoptStatus<T>(requester: string): Promise<T> {
+		if (!this.legacyStatus) {
+			try {
+				return await this.json<T>(["status", "--requester", requester]);
+			} catch (error) {
+				if (!unsupported(error, "unexpected argument", "--requester")) throw error;
+				this.legacyStatus = true;
+			}
+		}
+		return this.json<T>(["status"]);
+	}
+
+	/** Share the Rust advisory lock with native windows in other processes. */
+	async withPromptLock(ask: () => Promise<string | undefined>, opts: Pick<CallOptions, "current">): Promise<string | undefined> {
+		if (this.prompting) {
+			throw new CliError(EXIT.error, undefined, tr(
+				"another password window is already open for this store — answer it, or close it, and try again",
+				"这个库已经有一个密码窗口开着——先处理它，再重试",
+			), "");
+		}
+		this.prompting = true;
+		try {
+			if (!this.legacyPromptLock) {
+				let answer: string | undefined;
+				try {
+					await this.invoke(["prompt-lock"], opts, async () => {
+						if (!opts.current || opts.current()) answer = await ask();
+					});
+					return answer;
+				} catch (error) {
+					if (!unsupported(error, "unrecognized subcommand", "prompt-lock")) throw error;
+					this.legacyPromptLock = true;
+				}
+			}
+			return !opts.current || opts.current() ? await ask() : undefined;
+		} finally {
+			this.prompting = false;
+		}
 	}
 
 	/**
@@ -386,7 +458,7 @@ export class VaultCli {
 	}
 
 	/** One CLI call whose output is a JSON object. */
-	async json<T>(args: string[], opts: { stdin?: string; signal?: AbortSignal; password?: string } = {}): Promise<T> {
+	async json<T>(args: string[], opts: CallOptions = {}): Promise<T> {
 		const run = await this.run([...args, "--json"], opts);
 		try {
 			return JSON.parse(run.stdout) as T;
@@ -406,7 +478,7 @@ export class VaultCli {
 	async withPassword(
 		args: string[],
 		ask: () => Promise<string | undefined>,
-		opts: { stdin?: string; signal?: AbortSignal; password?: string } = {},
+		opts: CallOptions = {},
 	): Promise<CliRun> {
 		const json = args.includes("--json") ? args : [...args, "--json"];
 		// In `every` mode the call already carries the master password: the CLI
@@ -416,9 +488,10 @@ export class VaultCli {
 			return await this.run(json, opts);
 		} catch (error) {
 			if (!(error instanceof CliError) || !error.needsUi) throw error;
+			if (opts.current && !opts.current()) throw new CliError(EXIT.denied, undefined, "cancelled: vault session changed", "");
 			const password = await ask();
 			if (!password) throw new CliError(EXIT.denied, undefined, "cancelled: no password entered", "");
-			return this.run([...json, "--password-stdin"], { stdin: `${password}\n`, signal: opts.signal });
+			return this.run([...json, "--password-stdin"], { ...opts, stdin: `${password}\n` });
 		}
 	}
 }

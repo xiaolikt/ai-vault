@@ -145,7 +145,7 @@ ai-vault [--dir DIR] [--json] <命令>
 | `bw-session get\|put\|clear` | Bitwarden 会话密钥的落盘副本（`bitwarden.unlock != session` 时用，加密封存） |
 | `ente-session get\|put\|clear` | Ente 的 `ENTE_CLI_VAULT_KEY`（`ente.unlock != session` 时用，同样加密封存） |
 | `rekey` | 把旧库的 scrypt 参数升到当前默认（要主密码） |
-| `status --token T` | 条目数、过期时间、还活着的读授权 |
+| `status [--token T] [--requester ID]` | 条目数、过期时间、有效的读授权。不传令牌时，指定 `--requester` 可从共享的 `time` 解锁状态创建独立会话；否则只查询，不创建会话 |
 | `lock --token T \| --all` | 丢掉令牌（`--all` 清空本机所有会话） |
 | `list --token T` | 条目元数据（名称/用户名/URI），没有密码 |
 | `get <名字> [--reason R] [--answer-stdin]` | 读一条；没有授权时先弹确认窗 |
@@ -252,7 +252,7 @@ vault_get "github"
 | 模式 | 行为 | 适合 |
 |---|---|---|
 | `time`（**默认**，4 小时） | 问一次，之后机器上任何 pi/omp 进程——另一个 herdr tab、子代理、`/fork`、`--restore`——都用这次解锁，直到 N 小时后（`--hours`，1–2160） | 日常：一段工作只输一次 |
-| `every` | **每次调用**都问；从不写令牌，磁盘上没有任何东西能打开库。密码走子进程环境，绝不进命令行 | 最严的一端：共享的机器，或你希望每次都被问的密码 |
+| `every` | **每次调用**都需要主密码，不写入会话令牌。主密码可以通过提示框、标准输入或 `AI_VAULT_PASSWORD` 提供，不作为命令行参数传递 | 最严的一端：共享的机器，或你希望每次都被问的密码 |
 | `never` | 永远不问。密钥写在 `~/.ai-vault/agent.session.json`（0600），**读取也不再弹确认窗** | 把一批「随便用」的密码交给 agent |
 
 ```bash
@@ -261,7 +261,7 @@ ai-vault mode set every            # 更严：切换不要密码
 ai-vault mode set time --hours 8
 ai-vault mode set never            # 降低保护：要主密码
 ```
-插件里：`/vault mode`、`/vault mode time 8`。从 `every`/`time` 往 `never` 走要主密码；往 `every` 走免费。切到 `every` 会立刻删掉这个库所有活着的令牌。
+插件里：`/vault mode`、`/vault mode time 8`。从 `every`/`time` 往 `never` 走要主密码；往 `every` 走不需要。切到 `every` 会使现有令牌失效，并删除当前可访问的会话文件。即使之后离开 `every`，切换前的令牌也不会恢复有效。
 
 **一个库一次只开一个密码窗口。** 窗口可能开着十分钟等人输密码，所以同一分钟里第二个 agent 会被告诉「已经有一个窗口开着」，而不是再开一个（库旁边的 `prompt.lock`；文件系统没有 advisory lock 时，也只是像以前那样可以开两个）。
 
@@ -355,10 +355,12 @@ export ENTE_CLI_VAULT_KEY=<那个 key> # 之后连钥匙串都不用
 
 ```bash
 ente vault key generate                  # 打印一个 key，拿一次就固定
+/vault settings ente.unlock never        # 允许封存密钥
 /vault ente-key                          # 在弹窗里粘进去，ai-vault 把它加密封存
-/vault settings ente.unlock never        # 之后 ente 子进程自动带上它
 ```
 `ente.unlock` 和 `bitwarden.unlock` 是同一套三档（`never`/`time`/`session`），`ente-session get|put|clear` 是它的 CLI 入口；密钥用库目录的 wrap key 封存（0600），单独拷走 `ente.session.json` 解不开。插件永远不会把你 shell 里导出的 `ENTE_CLI_VAULT_KEY` 传给子进程——只有它自己封存的那把会。
+
+升级后先运行一次 `ai-vault unlock`，让 CLI 按各自的策略检查旧版保存的 Ente 和 Bitwarden 密钥。有效密钥保留原有过期时间。
 
 pi-ai-vault 只是这套 CLI 的客户端，本身不保存 Ente 的任何密钥：
 

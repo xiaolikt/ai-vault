@@ -71,7 +71,7 @@ Bitwarden's own master-password prompts follow their own switch (`bitwarden.unlo
 
 The `ente` CLI logs in once (`ente account login --app auth`); the extension is only its client: `ente_list` is metadata, `ente_code` confirms every time.
 
-To skip the keychain entirely: `ente vault key generate` → `/vault ente-key` → `/vault settings ente.unlock never`. The key is sealed by ai-vault.
+To skip the keychain entirely: `ente vault key generate` → `/vault settings ente.unlock never` → `/vault ente-key`. The key is sealed by ai-vault.
 
 ## Security boundary, in one paragraph
 

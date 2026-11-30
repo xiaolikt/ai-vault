@@ -11,7 +11,7 @@ export type UnlockModeName = "never" | "time" | "session";
 export type ImportPolicy = "ask" | "always" | "never";
 
 export interface Settings {
-	vault: { unlock: UnlockModeName; hours: number; confirm: boolean; auto: boolean };
+	vault: { unlock: "never" | "time" | "every"; hours: number; confirm: boolean; auto: boolean };
 	bitwarden: {
 		unlock: UnlockModeName;
 		hours: number;
@@ -42,63 +42,25 @@ export function settingsCli(): VaultCli {
 	return (cli ??= new VaultCli());
 }
 
-let cache: { at: number; value: Settings } | undefined;
-
-/**
- * The session token the settings are read under. The settings live inside the
- * store's ciphertext, so reading them is a privileged call like any other;
- * the binding that unlocked sets this before asking.
- */
-let sessionToken: string | undefined;
-/** In `every` mode there is no token: the settings are read with the call's password. */
-let everyPassword: string | undefined;
-
-export function setSettingsToken(token: string | undefined): void {
-	if (token !== sessionToken) {
-		sessionToken = token;
-		cache = undefined;
-	}
+export interface SettingsAuth {
+	token?: string;
+	password?: string;
+	current: () => boolean;
 }
 
-/** The password an `every` call was opened with, for reading the settings under it. */
-export function setEveryPassword(password: string | undefined): void {
-	everyPassword = password;
-}
-
-export function settingsToken(): string | undefined {
-	return sessionToken;
-}
-
-/** CLI options for a settings read under whatever this binding holds. */
-export function settingsOpts(): { password?: string } {
-	return everyPassword !== undefined ? { password: everyPassword } : {};
-}
-
-/**
- * Settings change rarely, so a short cache keeps a Bitwarden call from paying
- * for the read. `/vault settings ...` drops it explicitly.
- */
-export async function getSettings(signal?: AbortSignal, options: { fresh?: boolean } = {}): Promise<Settings> {
-	if (!options.fresh && cache && Date.now() - cache.at < 30_000) return cache.value;
-	const value = await settingsCli().json<Settings>(["settings", ...(sessionToken ? ["--token", sessionToken] : [])], { signal, ...settingsOpts() });
-	cache = { at: Date.now(), value };
-	return value;
+/** Read current policy, without retaining the caller's credentials or the result. */
+export async function getSettings(signal?: AbortSignal, auth?: SettingsAuth): Promise<Settings> {
+	return settingsCli().json<Settings>(
+		["settings", ...(auth?.token ? ["--token", auth.token] : [])],
+		{ signal, password: auth?.password, current: auth?.current },
+	);
 }
 
 /** For paths that must keep working when the CLI is missing: defaults instead. */
-export async function getSettingsSafe(signal?: AbortSignal): Promise<Settings> {
+export async function getSettingsSafe(signal?: AbortSignal, auth?: SettingsAuth): Promise<Settings> {
 	try {
-		return await getSettings(signal);
+		return await getSettings(signal, auth);
 	} catch {
 		return DEFAULT_SETTINGS;
 	}
 }
-
-export function forgetSettings(): void {
-	cache = undefined;
-}
-
-/** Tests change the store's settings from outside the process; let them drop the cache. */
-process.on("ai-vault:settings-changed", () => {
-	cache = undefined;
-});

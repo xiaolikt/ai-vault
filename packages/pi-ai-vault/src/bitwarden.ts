@@ -57,7 +57,7 @@ import type { Draft } from "./types.js";
 import { onSessionLeave, sessionLabel, withTier } from "./host.js";
 import { confirmWindow, hasDisplay, promptSecret } from "./prompt.js";
 import { npmShimLaunch, type CliLaunch } from "./cli.js";
-import { getSettingsSafe, settingsCli, settingsOpts, settingsToken } from "./settings.js";
+import { getSettingsSafe, settingsCli, type SettingsAuth } from "./settings.js";
 import { tr } from "./i18n.js";
 import { scrubDeep, scrubText } from "./scrub.js";
 
@@ -646,7 +646,7 @@ async function lock(st: BwState, reason: string): Promise<void> {
 	}
 }
 
-async function ensureUnlocked(st: BwState, ctx: ExtensionContext | undefined, signal?: AbortSignal): Promise<string> {
+async function ensureUnlocked(st: BwState, ctx: ExtensionContext | undefined, signal?: AbortSignal, auth?: SettingsAuth): Promise<string> {
 	touchActivity(st);
 	// Every audit line of this binding names the session or subagent that asked.
 	st.sessionLabel = sessionLabel(ctx);
@@ -671,26 +671,24 @@ async function ensureUnlocked(st: BwState, ctx: ExtensionContext | undefined, si
 
 	const epoch = st.epoch;
 	const pending = (async () => {
-		const policy = (await getSettingsSafe(signal)).bitwarden;
-		// `never` / `time`: the CLI keeps the session key (0600, in the store
-		// directory), so Bitwarden costs no window at all.
-		if (policy.unlock !== "session") {
-			try {
-				const saved = await settingsCli().json<{ key: string }>(["bw-session", "get"], { signal, ...settingsOpts() });
-				if (saved?.key) {
-					const verify = await bwStatus(saved.key, signal);
-					if (verify?.status === "unlocked") {
-						st.key = saved.key;
-						st.verifiedAt = Date.now();
-						acquireSessionKey();
-						startAutoLock(st, ctx);
-						return saved.key;
-					}
+		// A live sealed key can be read without opening the local vault. The
+		// CLI checks expiry and removes the file on a switch to session mode.
+		try {
+			const saved = await settingsCli().json<{ key: string }>(["bw-session", "get"], { signal });
+			if (saved?.key) {
+				const verify = await bwStatus(saved.key, signal);
+				if (verify?.status === "unlocked" && epoch === st.epoch && !signal?.aborted) {
+					st.key = saved.key;
+					st.verifiedAt = Date.now();
+					acquireSessionKey();
+					startAutoLock(st, ctx);
+					return saved.key;
 				}
-			} catch {
-				/* absent or expired: fall through to the password */
 			}
+		} catch {
+			/* absent or expired: fall through to the password */
 		}
+		if (epoch !== st.epoch || signal?.aborted) throw new Error("Cancelled.");
 
 		const status = await bwStatus(undefined, signal); // no session env
 		if (status?.status === "unauthenticated") throw new Error(BW_LOGIN_HINT);
@@ -716,11 +714,14 @@ async function ensureUnlocked(st: BwState, ctx: ExtensionContext | undefined, si
 		st.verifiedAt = Date.now();
 		acquireSessionKey();
 		startAutoLock(st, ctx);
-		if (policy.unlock !== "session") {
+		const policy = (await getSettingsSafe(signal, auth)).bitwarden;
+		if (policy.unlock !== "session" && (!auth || auth.current()) && epoch === st.epoch) {
 			// Keep the key where the CLI can hand it back; the file's expiry comes
 			// from the bitwarden.hours policy.
-			const token = settingsToken();
-			await settingsCli().run(["bw-session", "put", ...(token ? ["--token", token] : [])], { stdin: key, ...settingsOpts() }).catch(() => undefined);
+			await settingsCli().run(
+				["bw-session", "put", ...(auth?.token ? ["--token", auth.token] : [])],
+				{ stdin: key, signal, password: auth?.password },
+			).catch(() => undefined);
 		}
 		await auditEvent("unlock", "ok", st.sessionLabel);
 		// Refresh in the background: a full sync can take seconds on large vaults.
@@ -918,8 +919,9 @@ export async function queryBitwarden(
 	ctx: ExtensionContext | undefined,
 	search: string | undefined,
 	signal?: AbortSignal,
+	auth?: SettingsAuth,
 ): Promise<BitwardenMeta[]> {
-	const session = await ensureUnlocked(st, ctx, signal);
+	const session = await ensureUnlocked(st, ctx, signal, auth);
 	let items = await listItems(st, session, signal);
 	const query = (search ?? "").trim().toLowerCase();
 	if (query) {
@@ -938,8 +940,9 @@ export async function pullBitwardenItems(
 	ctx: ExtensionContext | undefined,
 	search: string | undefined,
 	signal?: AbortSignal,
+	auth?: SettingsAuth,
 ): Promise<Draft[]> {
-	const session = await ensureUnlocked(st, ctx, signal);
+	const session = await ensureUnlocked(st, ctx, signal, auth);
 	const raw: unknown = await runBwJson(["list", "items"], session, signal);
 	return filterItems(bitwardenItems(raw), search);
 }
@@ -957,8 +960,9 @@ export async function lookupBitwardenItem(
 	ctx: ExtensionContext | undefined,
 	ref: string,
 	signal?: AbortSignal,
+	auth?: SettingsAuth,
 ): Promise<BitwardenHit | undefined> {
-	const session = await ensureUnlocked(st, ctx, signal);
+	const session = await ensureUnlocked(st, ctx, signal, auth);
 	let item: LiteItem;
 	try {
 		item = await resolveItem(st, session, ref, signal);

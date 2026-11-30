@@ -1,15 +1,15 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { answers, bind, cleanUpOnExit, dialogTrace, makeCtx, setSetting, subCtx, textOf, useMocks } from "./helpers.mjs";
 
 // The extension is only a client: these drive the real ai-vault binary (built
 // by `npm test`) plus the mock zenity, with a throwaway store.
 const dir = useMocks();
 const { default: aiVault } = await import("../packages/pi-ai-vault/src/index.ts");
-const { forgetSettings } = await import("../packages/pi-ai-vault/src/settings.ts");
 cleanUpOnExit(dir);
 
 const PW = "correct horse battery";
@@ -129,6 +129,29 @@ test("/new drops the binding's own session and grants, not the machine-wide unlo
 	assert.equal(masterPrompts(), before, "the other binding keeps its token");
 });
 
+test("the extension owns its adopted session even when the shell exports a token", async () => {
+	const { settingsCli } = await import("../packages/pi-ai-vault/src/settings.ts");
+	const cli = settingsCli();
+	const original = await cli.open("unlock", ["--requester", "original", "--password-stdin"], { stdin: `${PW}\n` });
+	const saved = process.env.AI_VAULT_TOKEN;
+	try {
+		process.env.AI_VAULT_TOKEN = original.token;
+		const b = bind(aiVault, true);
+		const { ctx, notes } = makeCtx();
+		await b.cmd("unlock", ctx);
+		await b.cmd("status", ctx);
+		assert.match(notes.at(-1).message, /state: unlocked/);
+		assert.doesNotMatch(notes.at(-1).message, /session: original/);
+		await b.cmd("lock", ctx);
+		const status = await cli.json(["status", "--token", original.token]);
+		assert.equal(status.requester, "original");
+	} finally {
+		if (saved === undefined) delete process.env.AI_VAULT_TOKEN;
+		else process.env.AI_VAULT_TOKEN = saved;
+		await cli.run(["lock", "--token", original.token]);
+	}
+});
+
 test("a missing entry names what is available", async () => {
 	const b = bind(aiVault, true);
 	const ctx = makeCtx().ctx;
@@ -193,6 +216,52 @@ test("a denied Bitwarden read is not retried", async () => {
 	assert.match(textOf(result), /do not retry/);
 });
 
+test("a local lock or abort during Bitwarden confirmation discards the fallback result", { timeout: 15_000 }, async () => {
+	const saved = [process.env.DISPLAY, process.env.WAYLAND_DISPLAY];
+	const run = async ({ policy, abort }) => {
+		const change = setSetting("bitwarden.import", policy);
+		assert.equal(change.status, 0, change.stderr);
+		const b = bind(aiVault, true);
+		answers.master(dir, PW);
+		await b.cmd("unlock", makeCtx().ctx);
+		delete process.env.DISPLAY;
+		delete process.env.WAYLAND_DISPLAY;
+		const controller = new AbortController();
+		const { promise: showing, resolve: started } = Promise.withResolvers();
+		const { promise: answer, resolve: finish } = Promise.withResolvers();
+		let confirmations = 0;
+		const { ctx } = makeCtx({
+			input: async () => "testmaster",
+			confirm: async () => {
+				confirmations++;
+				if (policy === "ask" && confirmations === 1) return true;
+				started();
+				return answer;
+			},
+		});
+		const pending = b.tools.get("vault_get").execute("call", { name: "OtherService" }, controller.signal, undefined, ctx);
+		try {
+			await Promise.race([showing, pending.then((r) => assert.fail(`expected fallback confirmation: ${r.details?.via ?? r.isError}`))]);
+			if (abort) controller.abort();
+			else await b.cmd("lock", ctx);
+			finish(policy === "never");
+			const result = await pending;
+			assert.equal(result.isError, true);
+			assert.equal(result.details.denied, true);
+			assert.match(textOf(result), /cancelled/);
+		} finally {
+			finish(false);
+			await pending;
+			for (const [i, key] of ["DISPLAY", "WAYLAND_DISPLAY"].entries()) {
+				if (saved[i] === undefined) delete process.env[key];
+				else process.env[key] = saved[i];
+			}
+		}
+	};
+	await run({ policy: "never", abort: false });
+	await run({ policy: "ask", abort: true });
+});
+
 test("never mode reads without any window, and the switch needs the password", async () => {
 	const bin = process.env.AI_VAULT_BIN;
 	// `mode set` reads and writes the settings inside the store: it needs an
@@ -220,7 +289,6 @@ test("never mode reads without any window, and the switch needs the password", a
 test("bitwarden.import=never reads once with a single window", async () => {
 	const bin = process.env.AI_VAULT_BIN;
 	setSetting("bitwarden.import", "never");
-	forgetSettings();
 	const b = bind(aiVault, true);
 	const ctx = makeCtx().ctx;
 	answers.master(dir, PW);
@@ -236,7 +304,6 @@ test("bitwarden.import=never reads once with a single window", async () => {
 test("bitwarden.import=always pulls the entry in without a window", async () => {
 	const bin = process.env.AI_VAULT_BIN;
 	setSetting("bitwarden.import", "always");
-	forgetSettings();
 	const b = bind(aiVault, true);
 	const ctx = makeCtx().ctx;
 	answers.master(dir, PW);
@@ -254,37 +321,35 @@ test("bitwarden.import=always pulls the entry in without a window", async () => 
 		true,
 	);
 	setSetting("bitwarden.import", "ask");
-	forgetSettings();
 });
 
-test("a persisted Bitwarden session costs no password", async () => {
+test("a fresh binding uses the sealed Bitwarden key in every mode", async () => {
 	const bin = process.env.AI_VAULT_BIN;
 	const set = (key, value) => setSetting(key, value);
 	assert.equal(set("bitwarden.unlock", "never").status, 0);
-	forgetSettings();
 	answers.master(dir, PW);
 	await bind(aiVault, true).cmd("unlock", makeCtx().ctx);
-	const { settingsToken: st, settingsCli: sc } = await import("../packages/pi-ai-vault/src/settings.ts");
-	forgetSettings();
-	const put = spawnSync(bin, ["bw-session", "put", "--token", st() ?? ""], {
+	const { settingsCli } = await import("../packages/pi-ai-vault/src/settings.ts");
+	const put = spawnSync(bin, ["bw-session", "put"], {
 		input: "GOOD_SESSION",
-		env: { ...process.env, AI_VAULT_HOST: "1", AI_VAULT_HOST_SECRET: sc().host.value },
+		env: { ...process.env, AI_VAULT_HOST: "1", AI_VAULT_HOST_SECRET: settingsCli().host.value },
 		encoding: "utf8",
 	});
 	assert.equal(put.status, 0, put.stderr);
 
-	const b = bind(aiVault, true);
-	const ctx = makeCtx().ctx;
-	answers.master(dir, PW);
-	answers.master(dir, PW); // would be consumed only by a Bitwarden prompt
-	const before = prompts("--password");
-	const listed = await b.tool("bw_list", {}, ctx);
-	assert.equal(listed.isError, undefined);
-	assert.equal(prompts("--password"), before, "the stored bw session must be used silently");
+	assert.equal(set("vault.unlock", "every").status, 0);
+	try {
+		answers.master(dir);
+		const before = prompts("--password");
+		const listed = await bind(aiVault, true).tool("bw_list", {}, makeCtx({ hasUI: false }).ctx);
+		assert.equal(listed.isError, undefined, textOf(listed));
+		assert.equal(prompts("--password"), before, "the stored bw session must be used silently");
+	} finally {
+		assert.equal(set("vault.unlock", "time").status, 0);
+	}
 
 	// Restoring the session policy drops the key from disk.
 	assert.equal(set("bitwarden.unlock", "session").status, 0);
-	forgetSettings();
 	const get = spawnSync(bin, ["bw-session", "get"], { env: process.env, encoding: "utf8" });
 	assert.equal(get.status, 5, "switching back to session must remove the stored key");
 });
@@ -430,27 +495,23 @@ test("by default a read after unlock opens no window: the unlock is the approval
 	assert.match(audit, /"reason":"confirm-off"/, "and says the window was off");
 });
 
-test("every mode: each call asks for the master password, nothing that opens the store is kept", async () => {
+test("every mode keeps separate approvals and never opens overlapping desktop prompts", { timeout: 20_000 }, async () => {
 	// Fully isolated: its own mock state (zenity answers), store and runtime,
 	// so the other tests' windows and tokens cannot leak in or be counted.
-	const { mkdtempSync, readdirSync, existsSync, readFileSync } = await import("node:fs");
+	const { mkdtempSync, readdirSync, existsSync, rmSync } = await import("node:fs");
 	const { join } = await import("node:path");
 	const { spawnSync } = await import("node:child_process");
 	const box = mkdtempSync(join(process.env.TMPDIR ?? "/tmp", "ai-vault-every-"));
 	const store = join(box, "store");
 	const runtime = join(box, "runtime");
-	const saved = { AI_VAULT_DIR: process.env.AI_VAULT_DIR, XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR, OMP_VAULT_MOCK: process.env.OMP_VAULT_MOCK };
-	mkdtempSync(join(box, "x")); // no-op keep
+	const saved = Object.fromEntries(["AI_VAULT_DIR", "XDG_RUNTIME_DIR", "OMP_VAULT_MOCK", "DISPLAY", "WAYLAND_DISPLAY"].map((key) => [key, process.env[key]]));
 	process.env.AI_VAULT_DIR = store;
 	process.env.XDG_RUNTIME_DIR = runtime;
 	process.env.OMP_VAULT_MOCK = box;
 	const bin = process.env.AI_VAULT_BIN;
 	const env = { ...process.env, AI_VAULT_HOST: "", AI_VAULT_HOST_SECRET: "", AI_VAULT_PASSWORD: "" };
 	const cli = (args, input) => spawnSync(bin, args, { input, env, encoding: "utf8" });
-	const windows = () => (existsSync(join(box, "zenity.log")) ? readFileSync(join(box, "zenity.log"), "utf8").split("\n").filter((l) => l.includes("--password")) : []);
 	try {
-		const { forgetSettings } = await import("../packages/pi-ai-vault/src/settings.ts");
-		forgetSettings();
 		answers.master(box, PW, PW);
 		const b = bind(aiVault, true);
 		const ctx = makeCtx().ctx;
@@ -467,23 +528,69 @@ test("every mode: each call asks for the master password, nothing that opens the
 		assert.equal(switched.status, 0, switched.stderr);
 		assert.equal(readdirSync(join(runtime, "ai-vault", "sessions")).length, 0, "every token of the store is gone");
 		assert.equal(existsSync(join(store, "agent.session.json")), false, "no machine session either");
-		forgetSettings();
 
-		// Two reads, two master-password windows, no Allow, nothing on disk after.
 		answers.master(box, PW, PW);
-		const before = windows().length;
-		const first = await b.tool("vault_get", { name: "EveryRead" }, ctx);
-		assert.equal(first.isError, undefined, textOf(first));
-		const second = await b.tool("vault_get", { name: "EveryRead" }, ctx);
-		assert.equal(second.isError, undefined, textOf(second));
-		assert.equal(windows().length - before, 2, "one master-password window per call");
-		assert.match(textOf(second), /every-pw/);
+		writeFileSync(join(box, "hold-master"), "");
+		const before = dialogTrace(box).split("\n").filter((line) => line.startsWith("--password")).length;
+		const first = b.tool("vault_list", {}, ctx);
+		try {
+			for (let i = 0; i < 100 && !existsSync(join(box, "master-open")); i++) await delay(20);
+			assert.ok(existsSync(join(box, "master-open")), "the first desktop prompt opened");
+			const other = bind(aiVault, true);
+			const busy = makeCtx();
+			const blocked = await other.tool("vault_list", {}, busy.ctx);
+			assert.equal(blocked.isError, true);
+			assert.match(busy.notes.at(-1).message, /already open/);
+			const native = cli(["prompt-lock"], "");
+			assert.equal(native.status, 1, "a CLI process also sees the store's prompt lock");
+			assert.match(native.stderr, /already open/);
+		} finally {
+			writeFileSync(join(box, "master-release"), "");
+			await first;
+		}
+		assert.equal((await first).isError, undefined);
+		const retry = await b.tool("vault_list", {}, ctx);
+		assert.equal(retry.isError, undefined, textOf(retry));
+		assert.equal(dialogTrace(box).split("\n").filter((line) => line.startsWith("--password")).length, before + 2);
+
+		delete process.env.DISPLAY;
+		delete process.env.WAYLAND_DISPLAY;
+		let prompts = 0;
+		const { ctx: tui, notes } = makeCtx({ input: async () => { prompts++; return PW; } });
+		const reads = await Promise.all(Array.from({ length: 2 }, () => b.tool("vault_get", { name: "EveryRead" }, tui)));
+		for (const read of reads) {
+			assert.equal(read.isError, undefined, textOf(read));
+			assert.match(textOf(read), /every-pw/);
+		}
+		assert.equal(prompts, 2, "one master-password prompt per overlapping call");
+		await b.cmd("settings vault.unlock", tui);
+		assert.equal(prompts, 3, "a settings read gets its own prompt");
+		assert.match(notes.at(-1).message, /vault\.unlock: every/);
+		await b.cmd("status", tui);
+		assert.match(notes.at(-1).message, /state: locked/);
+		assert.equal(prompts, 3, "status doesn't prompt or reuse a previous password");
+
+		let finishPrompt;
+		let startedPrompt;
+		const started = new Promise((resolve) => { startedPrompt = resolve; });
+		const late = makeCtx({
+			input: () => new Promise((resolve) => {
+				finishPrompt = resolve;
+				startedPrompt();
+			}),
+		}).ctx;
+		const pending = b.tool("vault_list", {}, late);
+		await Promise.race([started, pending.then(() => assert.fail("list finished before its password prompt"))]);
+		await b.cmd("lock", tui);
+		finishPrompt(PW);
+		assert.equal((await pending).isError, true, "a password returned after lock is discarded");
 		assert.equal(readdirSync(join(runtime, "ai-vault", "sessions")).length, 0, "still nothing on disk");
 	} finally {
 		for (const [k, v] of Object.entries(saved)) {
 			if (v === undefined) delete process.env[k];
 			else process.env[k] = v;
 		}
+		rmSync(box, { recursive: true, force: true });
 	}
 });
 
@@ -491,7 +598,7 @@ test("time mode: a second process with the store's secret adopts an existing unl
 	// The whole point of `time`: tab A unlocks, tab B (a fresh process, no
 	// token) reads without asking. droid's review found this was never true —
 	// the shared secret only let a token be *verified*, never *found*.
-	const { mkdtempSync, readdirSync } = await import("node:fs");
+	const { mkdtempSync, readdirSync, rmSync } = await import("node:fs");
 	const { join } = await import("node:path");
 	const { spawnSync } = await import("node:child_process");
 	const box = mkdtempSync(join(process.env.TMPDIR ?? "/tmp", "ai-vault-time-"));
@@ -501,45 +608,78 @@ test("time mode: a second process with the store's secret adopts an existing unl
 	const secret = "a".repeat(64);
 	const asHost = (secret) => ({ ...process.env, AI_VAULT_DIR: store, XDG_RUNTIME_DIR: runtime, AI_VAULT_HOST: "1", AI_VAULT_HOST_SECRET: secret });
 	const run = (env, args, input) => spawnSync(bin, args, { input, env, encoding: "utf8" });
-	const { forgetSettings } = await import("../packages/pi-ai-vault/src/settings.ts");
-	forgetSettings();
 	try {
 		assert.equal(run(asHost(secret), ["init", "--password-stdin", "--json"], `${PW}\n`).status, 0);
 		const token = JSON.parse(run(asHost(secret), ["unlock", "--password-stdin", "--json"], `${PW}\n`).stdout).token;
 		assert.equal(run(asHost(secret), ["add", "--name", "Shared", "--username", "u", "--password-stdin", "--yes", "--token", token], "shared-pw\n").status, 0);
-		assert.ok(readdirSync(join(runtime, "ai-vault", "sessions")).length >= 1, "an unlock is on disk");
-		// Tab B: the same store secret, no token, a fresh process.
-		const adopted = run(asHost(secret), ["get", "Shared", "--json"]);
+		const dir = join(runtime, "ai-vault", "sessions");
+		const original = readdirSync(dir).sort();
+		assert.ok(original.includes(`${token}.json`));
+		const passive = run(asHost(secret), ["status", "--json"]);
+		assert.equal(passive.status, 0, passive.stderr);
+		assert.equal(JSON.parse(passive.stdout).token, null);
+		const borrowed = run(asHost(secret), ["get", "Shared", "--json"]);
+		assert.equal(borrowed.status, 0, borrowed.stderr);
+		assert.equal(JSON.parse(borrowed.stdout).password, "shared-pw");
+		assert.deepEqual(readdirSync(dir).sort(), original, "tokenless probes and reads don't create sessions");
+		const adopted = run(asHost(secret), ["status", "--requester", "tab-b", "--json"]);
 		assert.equal(adopted.status, 0, adopted.stderr);
-		assert.equal(JSON.parse(adopted.stdout).password, "shared-pw");
+		const owned = JSON.parse(adopted.stdout);
+		assert.equal(owned.requester, "tab-b");
+		assert.notEqual(owned.token, token);
+		assert.deepEqual(owned.grants, {});
+		assert.ok(owned.token);
+		assert.deepEqual(readdirSync(dir).sort(), [...original, `${owned.token}.json`].sort());
+		assert.equal(run(asHost(secret), ["status", "--token", owned.token, "--json"]).status, 0);
+
+		const idle = run(asHost(secret), ["unlock", "--idle-min", "1", "--password-stdin", "--json"], `${PW}\n`);
+		assert.equal(idle.status, 0, idle.stderr);
+		assert.equal(run(asHost(secret), ["status", "--token", JSON.parse(idle.stdout).token, "--json"]).status, 0);
+		const adoptedIdle = run(asHost(secret), ["status", "--requester", "idle-tab", "--json"]);
+		assert.equal(adoptedIdle.status, 0, adoptedIdle.stderr);
+		const record = JSON.parse(readFileSync(join(dir, `${JSON.parse(adoptedIdle.stdout).token}.json`), "utf8"));
+		assert.equal(record.idleMs, 60_000);
+		assert.equal(record.expiresAt, undefined, "activity must keep moving an adopted idle deadline");
 		// A process without the secret is refused, token or not.
 		assert.equal(run(asHost("0".repeat(64)), ["list", "--json"]).status, 5);
 		assert.equal(run(asHost("0".repeat(64)), ["status", "--token", token, "--json"]).status, 5);
 		// A human (the wrap key) cannot adopt a host's session either.
 		const human = { ...process.env, AI_VAULT_DIR: store, XDG_RUNTIME_DIR: runtime, AI_VAULT_HOST: "", AI_VAULT_HOST_SECRET: "" };
 		assert.equal(run(human, ["list", "--json"]).status, 5);
+
+		if (process.platform === "linux") {
+			const elsewhere = { ...asHost(secret), XDG_RUNTIME_DIR: join(box, "other-runtime") };
+			const unlock = run(elsewhere, ["unlock", "--password-stdin", "--json"], `${PW}\n`);
+			assert.equal(unlock.status, 0, unlock.stderr);
+			const otherToken = JSON.parse(unlock.stdout).token;
+			const status = () => run(elsewhere, ["status", "--token", otherToken, "--json"]);
+			assert.equal(status().status, 0);
+			const toEvery = run(asHost(secret), ["mode", "set", "every", "--token", owned.token, "--json"]);
+			assert.equal(toEvery.status, 0, toEvery.stderr);
+			assert.equal(status().status, 5, "every revokes sessions in other runtime directories");
+			const toTime = run(asHost(secret), ["mode", "set", "time", "--password-stdin", "--json"], `${PW}\n`);
+			assert.equal(toTime.status, 0, toTime.stderr);
+			assert.equal(status().status, 5, "leaving every does not restore revoked sessions");
+		}
 	} finally {
-		forgetSettings();
+		rmSync(box, { recursive: true, force: true });
 	}
 });
 
 test("/vault mode never from a time-mode binding reaches the window, not a 'locked' error", async () => {
 	// 0.14.1's review fix missed the mode-set call: it went out without --token,
 	// the CLI answered "vault is locked", and the user never saw a window.
-	const previous = process.env.AI_VAULT_DIR;
-	const { mkdtempSync, readdirSync } = await import("node:fs");
+	const saved = { AI_VAULT_DIR: process.env.AI_VAULT_DIR, XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR };
+	const { mkdtempSync, rmSync } = await import("node:fs");
 	const { join } = await import("node:path");
 	const box = mkdtempSync(join(process.env.TMPDIR ?? "/tmp", "ai-vault-mode-"));
 	process.env.AI_VAULT_DIR = join(box, "store");
 	process.env.XDG_RUNTIME_DIR = join(box, "runtime");
 	try {
-		const { forgetSettings } = await import("../packages/pi-ai-vault/src/settings.ts");
-		forgetSettings();
 		const b = bind(aiVault, true);
 		const { ctx, notes } = makeCtx();
 		answers.master(dir, PW, PW);
 		await b.cmd("init", ctx);
-		forgetSettings();
 		// The master password for the switch (the unlock is adopted from disk).
 		answers.master(dir, PW);
 		await b.cmd("mode never", ctx);
@@ -556,8 +696,10 @@ test("/vault mode never from a time-mode binding reaches the window, not a 'lock
 		assert.equal(bare.status, 0, bare.stderr);
 		assert.equal(JSON.parse(bare.stdout).mode, "never");
 	} finally {
-		forgetSettings();
-		if (previous === undefined) delete process.env.AI_VAULT_DIR;
-		else process.env.AI_VAULT_DIR = previous;
+		for (const [key, value] of Object.entries(saved)) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+		rmSync(box, { recursive: true, force: true });
 	}
 });

@@ -41,6 +41,9 @@ pub struct Stored {
     pub saved_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "expiresAt")]
     pub expires_at: Option<i64>,
+    /// Legacy files were written even for unsupported provider policies.
+    #[serde(default)]
+    policy_checked: bool,
     /// base64(iv(12) || ciphertext || tag(16)) of the key, under the wrap key.
     pub sealed: String,
 }
@@ -77,13 +80,19 @@ pub fn wrap_key_hex(paths: &Paths) -> Result<String, String> {
     Ok(key.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-fn seal(wrap: &crypto::Key, plain: &str) -> Result<String, String> {
-    use chacha20poly1305::aead::{Aead, KeyInit};
+/// Verification never needs to create or replace a wrap key.
+pub fn existing_wrap_key_hex(paths: &Paths) -> Option<String> {
+    let bytes = zeroize::Zeroizing::new(fs::read(paths.wrap_key()).ok()?);
+    (bytes.len() == 32).then(|| bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn seal(wrap: &crypto::Key, plain: &str, aad: &[u8]) -> Result<String, String> {
+    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
     use chacha20poly1305::{ChaCha20Poly1305, Nonce};
     let iv = crypto::random_bytes::<12>();
     let cipher = ChaCha20Poly1305::new_from_slice(wrap.as_ref()).map_err(|e| format!("wrap key: {e}"))?;
     let body = cipher
-        .encrypt(Nonce::from_slice(&iv), plain.as_bytes())
+        .encrypt(Nonce::from_slice(&iv), Payload { msg: plain.as_bytes(), aad })
         .map_err(|_| "cannot seal session".to_string())?;
     let mut blob = Vec::with_capacity(12 + body.len());
     blob.extend_from_slice(&iv);
@@ -92,9 +101,9 @@ fn seal(wrap: &crypto::Key, plain: &str) -> Result<String, String> {
     Ok(base64::engine::general_purpose::STANDARD.encode(blob))
 }
 
-fn unseal(wrap: &crypto::Key, sealed: &str) -> Result<String, String> {
+fn unseal(wrap: &crypto::Key, sealed: &str, aad: &[u8]) -> Result<String, String> {
     use base64::Engine as _;
-    use chacha20poly1305::aead::{Aead, KeyInit};
+    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
     use chacha20poly1305::{ChaCha20Poly1305, Nonce};
     let blob = base64::engine::general_purpose::STANDARD
         .decode(sealed.as_bytes())
@@ -105,7 +114,7 @@ fn unseal(wrap: &crypto::Key, sealed: &str) -> Result<String, String> {
     let (iv, body) = blob.split_at(12);
     let cipher = ChaCha20Poly1305::new_from_slice(wrap.as_ref()).map_err(|e| format!("wrap key: {e}"))?;
     cipher
-        .decrypt(Nonce::from_slice(iv), body)
+        .decrypt(Nonce::from_slice(iv), Payload { msg: body, aad })
         .map_err(|_| "sealed session does not open under the wrap key".to_string())
         .and_then(|plain| String::from_utf8(plain).map_err(|_| "sealed session is not UTF-8".to_string()))
 }
@@ -114,13 +123,31 @@ impl Stored {
     pub fn expired(&self, now: i64) -> bool {
         self.expires_at.is_some_and(|deadline| now >= deadline)
     }
+
+    pub fn needs_policy_check(&self) -> bool {
+        !self.policy_checked
+    }
+
+    fn aad(&self, kind: Kind) -> String {
+        if self.policy_checked {
+            format!("ai-vault:v1:{}:{}:{:?}", kind.file(), self.saved_at, self.expires_at)
+        } else {
+            String::new()
+        }
+    }
+
+    pub fn key(&self, paths: &Paths, kind: Kind) -> Result<String, String> {
+        let bytes = zeroize::Zeroizing::new(fs::read(paths.wrap_key()).map_err(|e| format!("cannot read wrap key: {e}"))?);
+        let key = bytes.as_slice().try_into().map_err(|_| "invalid wrap key")?;
+        unseal(&crypto::Key::new(key), &self.sealed, self.aad(kind).as_bytes())
+    }
 }
 
 /// Store a key, honouring the current `bitwarden.unlock` policy. `session`
 /// means "do not persist": the caller keeps it in memory instead.
 pub fn save(paths: &Paths, kind: Kind, secret: &str, policy: config::StorePolicy) -> Result<Option<i64>, String> {
-    if policy.unlock == UnlockMode::Session {
-        clear(paths, kind);
+    if matches!(policy.unlock, UnlockMode::Session | UnlockMode::Every) {
+        clear_checked(paths, kind)?;
         return Err(format!(
             "{}.unlock is \"session\": nothing is kept on disk",
             match kind {
@@ -134,16 +161,25 @@ pub fn save(paths: &Paths, kind: Kind, secret: &str, policy: config::StorePolicy
     // session, and "ask on every call" is not a thing a bw session can do.
     let expires_at = match policy.unlock {
         UnlockMode::Never => None,
-        UnlockMode::Time => Some(now + policy.hours.clamp(1, 24 * 90) * 3_600_000),
+        UnlockMode::Time => Some(time_deadline(now, policy)),
         UnlockMode::Session | UnlockMode::Every => None,
     };
-    let wrap = wrap_key(paths)?;
-    let stored = Stored { saved_at: now, expires_at, sealed: seal(&wrap, secret)? };
-    let bytes = serde_json::to_vec(&stored).map_err(|e| format!("cannot serialize session: {e}"))?;
+    let mut stored = Stored { saved_at: now, expires_at, policy_checked: true, sealed: String::new() };
+    write(paths, kind, &mut stored, secret)?;
+    Ok(expires_at)
+}
+
+fn time_deadline(saved_at: i64, policy: config::StorePolicy) -> i64 {
+    saved_at.saturating_add(policy.hours.clamp(1, 24 * 90) * 3_600_000)
+}
+
+fn write(paths: &Paths, kind: Kind, stored: &mut Stored, secret: &str) -> Result<(), String> {
+    stored.sealed = seal(&wrap_key(paths)?, secret, stored.aad(kind).as_bytes())?;
+    let bytes = serde_json::to_vec(stored).map_err(|e| format!("cannot serialize session: {e}"))?;
     let path = paths.dir.join(kind.file());
     crypto::write_atomic(&path, &bytes)?;
     crate::perms::restrict_file(&path);
-    Ok(expires_at)
+    Ok(())
 }
 
 pub fn load(paths: &Paths, kind: Kind) -> Result<Option<Stored>, String> {
@@ -153,31 +189,98 @@ pub fn load(paths: &Paths, kind: Kind) -> Result<Option<Stored>, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
     };
-    let stored: Stored = match serde_json::from_str(&text) {
-        Ok(stored) => stored,
-        Err(_) => {
-            let _ = fs::remove_file(&path);
-            return Ok(None);
-        }
-    };
+    let Ok(stored) = serde_json::from_str::<Stored>(&text) else { return Ok(None) };
     if stored.expired(now_ms()) {
-        let _ = fs::remove_file(&path);
         return Ok(None);
     }
     Ok(Some(stored))
 }
 
-/// The session key itself, or an error naming why it cannot be opened.
-pub fn key(paths: &Paths, kind: Kind) -> Result<Option<String>, String> {
-    match load(paths, kind)? {
-        None => Ok(None),
-        Some(stored) => {
-            let wrap = wrap_key(paths)?;
-            unseal(&wrap, &stored.sealed).map(Some)
-        }
+/// Confirm an old file against the decrypted provider policy. The caller
+/// holds the store lock. Never extend an existing expiry.
+pub fn reconcile_legacy(paths: &Paths, kind: Kind, policy: config::StorePolicy) -> Result<(), String> {
+    let Some(mut stored) = load(paths, kind)?.filter(Stored::needs_policy_check) else {
+        return Ok(());
+    };
+    if !matches!(policy.unlock, UnlockMode::Time | UnlockMode::Never) {
+        clear_checked(paths, kind)?;
+        return Ok(());
+    }
+    let expires_at = if policy.unlock == UnlockMode::Time {
+        let deadline = time_deadline(stored.saved_at, policy);
+        Some(stored.expires_at.map_or(deadline, |existing| existing.min(deadline)))
+    } else {
+        stored.expires_at
+    };
+    if expires_at.is_some_and(|deadline| deadline <= now_ms()) {
+        clear_checked(paths, kind)?;
+        return Ok(());
+    }
+    let key = zeroize::Zeroizing::new(stored.key(paths, kind)?);
+    stored.expires_at = expires_at;
+    stored.policy_checked = true;
+    write(paths, kind, &mut stored, &key)
+}
+
+/// A settings transition must not promise "session" while a saved key remains.
+pub fn clear_checked(paths: &Paths, kind: Kind) -> Result<bool, String> {
+    let path = paths.dir.join(kind.file());
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("cannot clear {}: {e}", path.display())),
     }
 }
 
-pub fn clear(paths: &Paths, kind: Kind) -> bool {
-    fs::remove_file(paths.dir.join(kind.file())).is_ok()
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_provider_keys_are_kept_only_when_the_policy_allows_persistence() {
+        let id = crate::store::random_id();
+        let paths = Paths { dir: std::env::temp_dir().join(format!("ai-vault-providers-{id}")) };
+        let wrap = wrap_key(&paths).unwrap();
+        let old = Stored {
+            saved_at: now_ms(),
+            expires_at: Some(now_ms() + 3_600_000),
+            policy_checked: false,
+            sealed: seal(&wrap, "test key", b"").unwrap(),
+        };
+        let write_legacy = |kind: Kind, stored: &Stored| {
+            let mut raw = serde_json::to_value(stored).unwrap();
+            raw.as_object_mut().unwrap().remove("policy_checked");
+            fs::write(paths.dir.join(kind.file()), serde_json::to_vec(&raw).unwrap()).unwrap();
+        };
+        for kind in [Kind::Bitwarden, Kind::Ente] {
+            write_legacy(kind, &old);
+            assert!(load(&paths, kind).unwrap().unwrap().needs_policy_check());
+        }
+
+        let recovered: config::Config = serde_json::from_str(
+            r#"{"bitwarden":{"unlock":"every"},"ente":{"unlock":"time"}}"#,
+        ).unwrap();
+        reconcile_legacy(&paths, Kind::Bitwarden, recovered.bitwarden.store).unwrap();
+        assert!(load(&paths, Kind::Bitwarden).unwrap().is_none());
+        reconcile_legacy(&paths, Kind::Ente, recovered.ente).unwrap();
+        let upgraded = load(&paths, Kind::Ente).unwrap().unwrap();
+        assert!(!upgraded.needs_policy_check());
+        assert_eq!(upgraded.expires_at, old.expires_at);
+        assert_eq!(upgraded.key(&paths, Kind::Ente).unwrap(), "test key");
+
+        let time = config::StorePolicy { unlock: UnlockMode::Time, hours: 1 };
+        let unlimited = Stored { saved_at: now_ms(), expires_at: None, ..old };
+        write_legacy(Kind::Ente, &unlimited);
+        reconcile_legacy(&paths, Kind::Ente, time).unwrap();
+        let upgraded = load(&paths, Kind::Ente).unwrap().unwrap();
+        assert_eq!(upgraded.expires_at, Some(unlimited.saved_at + 3_600_000));
+        assert_eq!(upgraded.key(&paths, Kind::Ente).unwrap(), "test key");
+
+        let overdue = Stored { saved_at: now_ms() - 7_200_000, ..unlimited };
+        write_legacy(Kind::Ente, &overdue);
+        reconcile_legacy(&paths, Kind::Ente, time).unwrap();
+        assert!(!paths.dir.join(Kind::Ente.file()).exists());
+
+        fs::remove_dir_all(paths.dir).unwrap();
+    }
 }

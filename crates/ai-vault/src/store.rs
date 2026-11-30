@@ -115,7 +115,7 @@ pub struct Source {
 
 /// One entry. The top of the struct is Bitwarden's item envelope; the type's
 /// own fields live in `data`, and `notes` / `fields` are shared by every type.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Item {
     pub id: String,

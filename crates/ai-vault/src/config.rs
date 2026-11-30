@@ -8,7 +8,6 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 
-use crate::crypto;
 use crate::paths::Paths;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,7 +90,7 @@ impl ImportPolicy {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct UnlockPolicy {
     pub mode: UnlockMode,
     /// `Time` mode only: hours between password prompts.
@@ -150,7 +149,7 @@ impl Default for UnlockPolicy {
 }
 
 /// How a third-party CLI's credential is kept on disk.
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct StorePolicy {
     /// `never` keeps the credential in the store directory (sealed), so the
     /// CLI needs no keychain or password; `time` does the same with a
@@ -178,14 +177,15 @@ impl<'de> Deserialize<'de> for StorePolicy {
             hours: i64,
         }
         let raw = Raw::deserialize(deserializer)?;
-        if raw.unlock == UnlockMode::Every {
-            return Err(serde::de::Error::custom("`every` is not a mode for the Bitwarden and Ente keys (never, time or session)"));
-        }
-        Ok(StorePolicy { unlock: raw.unlock, hours: raw.hours })
+        Ok(if raw.unlock == UnlockMode::Every {
+            StorePolicy::default()
+        } else {
+            StorePolicy { unlock: raw.unlock, hours: raw.hours }
+        })
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BitwardenPolicy {
     #[serde(flatten)]
     pub store: StorePolicy,
@@ -207,7 +207,7 @@ impl Default for BitwardenPolicy {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Config {
     #[serde(default)]
     pub unlock: UnlockPolicy,
@@ -217,22 +217,9 @@ pub struct Config {
     /// `never`/`time` keep it sealed next to the store.
     #[serde(default)]
     pub ente: StorePolicy,
-}
-
-/// The settings are inside the store's ciphertext (see `crypto::Payload`), so
-/// they can only be read or changed with the store's key: a password, or a
-/// session that was opened with one. There is no file to edit.
-//
-// Callers hold either a `Session` (its key opens the store) or a freshly
-// derived key. Both go through `read_with` / `write_with`.
-pub fn write_with(
-    store: &crate::crypto::StoreFile,
-    key: &[u8; 32],
-    config: &Config,
-) -> Result<crate::crypto::StoreFile, String> {
-    let payload = crypto::open_with_key(store, key).map_err(|e| e.to_string())?;
-    let salt = crypto::hex_to_bytes(&store.salt).ok_or_else(|| "vault salt is corrupt".to_string())?;
-    crypto::seal(&salt, store.kdf(), key, &payload.items, config)
+    /// Rotated when the vault revokes all cached unlocks. Not a user setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_epoch: Option<u64>,
 }
 
 /// A legacy plaintext config.json from before the settings moved inside the
@@ -245,6 +232,7 @@ pub fn take_legacy(paths: &Paths) -> Option<Config> {
     let _ = fs::remove_file(paths.config());
     let Ok(parsed) = serde_json::from_str::<Config>(&text) else { return None };
     let mut config = parsed;
+    config.session_epoch = None;
     if config.unlock.mode == UnlockMode::Never {
         config.unlock.mode = UnlockMode::Time;
     }
@@ -279,8 +267,13 @@ mod tests {
 
     #[test]
     fn the_keys_refuse_every() {
-        let err = serde_json::from_str::<Config>(r#"{"bitwarden":{"unlock":"every","hours":8}}"#);
-        assert!(err.is_err(), "every for a key must not be read as a mode");
+        let recovered = serde_json::from_str::<Config>(
+            r#"{"unlock":{"mode":"every"},"bitwarden":{"unlock":"every","import":"never"},"ente":{"unlock":"every"}}"#,
+        ).unwrap();
+        assert_eq!(recovered.unlock.mode, UnlockMode::Every);
+        assert_eq!(recovered.bitwarden.store.unlock, UnlockMode::Session);
+        assert_eq!(recovered.bitwarden.import, ImportPolicy::Never);
+        assert_eq!(recovered.ente.unlock, UnlockMode::Session);
         let ok = serde_json::from_str::<Config>(r#"{"ente":{"unlock":"time","hours":2}}"#).unwrap();
         assert_eq!(ok.ente.unlock, UnlockMode::Time);
     }

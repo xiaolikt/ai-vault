@@ -31,6 +31,14 @@ for arg in "$@"; do
 				esac
 			done
 			if [[ "$kind" == "master" ]]; then
+				if [[ -f "$DIR/hold-master" ]]; then
+					: > "$DIR/master-open"
+					for ((i=0; i<500; i++)); do
+						[[ -e "$DIR/master-release" ]] && break
+						sleep 0.02
+					done
+					[[ -e "$DIR/master-release" ]] || exit 5
+				fi
 				if [[ -s "$DIR/passwords" ]]; then take_first "$DIR/passwords"; else echo "testmaster"; fi
 			elif [[ -f "$DIR/entry-passwords" ]]; then
 				take_first "$DIR/entry-passwords"

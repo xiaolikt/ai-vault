@@ -26,7 +26,7 @@ import { Type } from "typebox";
 import { auditEvent } from "./bitwarden.js";
 import { confirmWindow, forDialog } from "./prompt.js";
 import { withTier } from "./host.js";
-import { getSettingsSafe, settingsCli, settingsOpts } from "./settings.js";
+import { settingsCli } from "./settings.js";
 
 export interface EnteCodeMeta {
 	id: string;
@@ -91,10 +91,8 @@ async function enteEnv(signal?: AbortSignal): Promise<Record<string, string | un
 	const env: Record<string, string | undefined> = { ...process.env };
 	// Never let a key the user exported in their shell decide this.
 	delete env.ENTE_CLI_VAULT_KEY;
-	const settings = await getSettingsSafe(signal);
-	if (settings.ente.unlock === "session") return env;
 	try {
-		const sealed = await settingsCli().json<{ key: string }>(["ente-session", "get"], { signal, ...settingsOpts() });
+		const sealed = await settingsCli().json<{ key: string }>(["ente-session", "get"], { signal });
 		if (sealed?.key) env.ENTE_CLI_VAULT_KEY = sealed.key;
 	} catch {
 		// No key saved yet, or it expired: ente will fall back to the keychain,

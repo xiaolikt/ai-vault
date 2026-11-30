@@ -37,10 +37,6 @@ struct Cli {
     /// instead of a window): read from stdin. One line.
     #[arg(long, global = true)]
     password_stdin: bool,
-    /// The master password, for `vault.unlock = every`, passed by a host that
-    /// already asked for it.
-    #[arg(long, global = true, env = "AI_VAULT_PASSWORD", hide_env_values = true)]
-    password: Option<String>,
     /// Machine-readable JSON on stdout
     #[arg(long, global = true)]
     json: bool,
@@ -125,7 +121,13 @@ enum Cmd {
     Status {
         #[arg(long, env = "AI_VAULT_TOKEN")]
         token: Option<String>,
+        /// Adopt a live time unlock as a new session owned by this requester.
+        #[arg(long, value_name = "ID")]
+        requester: Option<String>,
     },
+    /// While a host opens a password window, hold the store's prompt lock until stdin closes.
+    #[command(hide = true)]
+    PromptLock,
     /// Drop one session token, or every session with --all
     Lock {
         #[arg(long, env = "AI_VAULT_TOKEN")]
@@ -286,15 +288,7 @@ pub fn run() -> i32 {
         }
     };
     let paths = Paths::resolve(cli.dir.clone());
-    PASSWORD_SOURCE.get_or_init(|| {
-        if let Some(password) = cli.password.as_deref().filter(|p| !p.is_empty()) {
-            PasswordSource::Env(password.to_string())
-        } else if cli.password_stdin {
-            PasswordSource::Stdin
-        } else {
-            PasswordSource::Window
-        }
-    });
+    let _ = MASTER_PASSWORD_STDIN.set(cli.password_stdin);
     migrate_legacy(&paths);
     // Dead token files (expired, unsigned, from an older store) carry keys
     // that open nothing; drop them on sight rather than after a week.
@@ -357,7 +351,7 @@ fn migrate_legacy(paths: &Paths) {
 }
 
 fn dispatch(cmd: Cmd, paths: &Paths, json: bool) -> Outcome {
-    let out = Out { json, quiet: false };
+    let out = Out { json };
     match cmd {
         Cmd::Path => {
             out.json_value(json!({ "path": paths.store(), "dir": paths.dir, "sessions": paths.sessions() }));
@@ -380,7 +374,8 @@ fn dispatch(cmd: Cmd, paths: &Paths, json: bool) -> Outcome {
         Cmd::Mode { action, value, hours, password_stdin, token } => {
             mode(paths, &out, token.as_deref(), &action, value.as_deref(), hours, password_stdin)
         }
-        Cmd::Status { token } => status(paths, &out, token),
+        Cmd::Status { token, requester } => status(paths, &out, token, requester.as_deref()),
+        Cmd::PromptLock => hold_prompt_lock(paths, &out),
         Cmd::Lock { token, all } => lock(paths, &out, token, all),
         Cmd::List { token } => list(paths, &out, token),
         Cmd::Get { name, token, reason, answer_stdin, approval } => {
@@ -400,29 +395,16 @@ fn dispatch(cmd: Cmd, paths: &Paths, json: bool) -> Outcome {
 
 struct Out {
     json: bool,
-    /// Print nothing: a sub-command that delegates its work to another and
-    /// then prints one answer of its own.
-    quiet: bool,
 }
 
 impl Out {
-    fn silent(json: bool) -> Out {
-        Out { json, quiet: true }
-    }
-
     fn json_value(&self, value: serde_json::Value) {
-        if self.quiet {
-            return;
-        }
         if self.json {
             println!("{}", serde_json::to_string(&value).unwrap_or_else(|_| "{}".into()));
         }
     }
 
     fn text(&self, text: impl AsRef<str>) {
-        if self.quiet {
-            return;
-        }
         if !self.json {
             println!("{}", text.as_ref());
         }
@@ -464,15 +446,10 @@ fn policy(idle_min: Option<i64>, config: &config::Config) -> (i64, Option<i64>, 
 
 // ---------------------------------------------------------------- input
 
-/// Where the master password for an `every` call comes from. The env var and
-/// the flag are for a host that has already asked the user; a human gets the
-/// window. The password lives for the length of one call and is zeroed after.
-static PASSWORD_SOURCE: std::sync::OnceLock<PasswordSource> = std::sync::OnceLock::new();
+static MASTER_PASSWORD_STDIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
-enum PasswordSource {
-    Env(String),
-    Stdin,
-    Window,
+fn password_from_env() -> Option<zeroize::Zeroizing<String>> {
+    std::env::var("AI_VAULT_PASSWORD").ok().filter(|p| !p.is_empty()).map(zeroize::Zeroizing::new)
 }
 
 thread_local! {
@@ -484,22 +461,18 @@ thread_local! {
 
 /// The master password for this call, in `every` mode. Never written anywhere.
 fn master_password_for_call(paths: &Paths) -> Result<zeroize::Zeroizing<String>, Fault> {
-    match PASSWORD_SOURCE.get() {
-        Some(PasswordSource::Env(password)) => Ok(zeroize::Zeroizing::new(password.clone())),
-        Some(PasswordSource::Stdin) => read_password().map(zeroize::Zeroizing::new),
-        // A host asks the user in its own UI: tell it to, rather than opening a
-        // window of our own behind the host's back.
-        _ if is_host() => Err(Fault::NeedsUi("password")),
-        _ => ask_password(paths, tr("ai-vault · unlock", "ai-vault · 解锁"), tr("master password (asked on every call)", "主密码（每次调用都会问）"))
-            .map(zeroize::Zeroizing::new),
-    }
+    master_password_from(
+        paths,
+        tr("master password (asked on every call)", "主密码（每次调用都会问）"),
+        MASTER_PASSWORD_STDIN.get().copied().unwrap_or(false),
+    )
 }
 
 /// The password for a verification: the environment a host passed, then
 /// stdin, then a window. A host that passed nothing is told to ask.
 fn master_password_from(paths: &Paths, why: &str, password_stdin: bool) -> Result<zeroize::Zeroizing<String>, Fault> {
-    if let Some(PasswordSource::Env(password)) = PASSWORD_SOURCE.get() {
-        return Ok(zeroize::Zeroizing::new(password.clone()));
+    if let Some(password) = password_from_env() {
+        return Ok(password);
     }
     if password_stdin {
         return read_password().map(zeroize::Zeroizing::new);
@@ -565,20 +538,25 @@ fn read_approval() -> Result<bool, Fault> {
 /// moment queue up instead of opening two windows. A window may last ten
 /// minutes while a human types, so this does not wait: the second caller is
 /// told that a window is already open.
+fn acquire_prompt_lock(paths: &Paths) -> Result<session::PromptLock, Fault> {
+    session::PromptLock::try_acquire(paths)?.ok_or_else(|| {
+        Fault::Error(tr(
+            "another password window is already open for this store — answer it, or close it, and try again",
+            "这个库已经有一个密码窗口开着——先处理它，再重试",
+        ).into())
+    })
+}
+
+fn hold_prompt_lock(paths: &Paths, out: &Out) -> Outcome {
+    let _window = acquire_prompt_lock(paths)?;
+    out.value(json!({ "ok": true }), || "ready".into());
+    io::copy(&mut io::stdin().lock(), &mut io::sink())
+        .map_err(|e| Fault::Error(format!("cannot read stdin: {e}")))?;
+    Ok(())
+}
+
 fn ask_password(paths: &Paths, title: &str, label: &str) -> Result<String, Fault> {
-    let _window = match session::PromptLock::try_acquire(paths) {
-        Ok(Some(guard)) => Some(guard),
-        Ok(None) => {
-            return Err(Fault::Error(
-                tr(
-                    "another password window is already open for this store — answer it, or close it, and try again",
-                    "这个库已经有一个密码窗口开着——先处理它，再重试",
-                )
-                .into(),
-            ))
-        }
-        Err(e) => return Err(Fault::Error(e)),
-    };
+    let _window = acquire_prompt_lock(paths)?;
     match dialog::prompt_secret(title, label, true) {
         Answer::Value(value) => Ok(value),
         Answer::Cancelled => Err(Fault::Denied("cancelled: no password entered".into())),
@@ -616,20 +594,47 @@ fn payload_with(session: &Session, store: &crypto::StoreFile) -> Result<crypto::
     let key = session
         .key()
         .ok_or_else(|| Fault::Auth("session token has no usable key — unlock again".into()))?;
-    crypto::open_with_key(store, &key).map_err(|e| match e {
+    let payload = crypto::open_with_key(store, &key).map_err(|e| match e {
         crypto::OpenError::WrongPassword => Fault::Auth("the store does not open with this session — unlock again".into()),
         crypto::OpenError::Broken(message) => Fault::Error(message),
-    })
+    })?;
+    let valid_kind = match payload.config.unlock.mode {
+        UnlockMode::Every => session.kind == session::SessionKind::Every,
+        UnlockMode::Never => session.kind != session::SessionKind::Every,
+        _ => session.kind == session::SessionKind::Normal,
+    };
+    if session.store_id != crypto::store_id(store) || session.epoch != payload.config.session_epoch || !valid_kind {
+        return Err(Fault::Auth("the vault unlock policy changed — unlock again".into()));
+    }
+    Ok(payload)
 }
 
 /// Write the settings back into the store under this session's key.
-fn config_write(paths: &Paths, session: &Session, config: &config::Config) -> Result<(), Fault> {
+fn config_write(
+    paths: &Paths,
+    session: &Session,
+    previous: &config::Config,
+    config: &config::Config,
+    clear_key: Option<Kind>,
+) -> Result<(), Fault> {
     let _guard = StoreLock::acquire(paths)?;
     let store = open_store(paths)?;
+    let payload = payload_with(session, &store)?;
+    if payload.config != *previous {
+        return Err(Fault::Error("vault settings changed during this call — try again".into()));
+    }
+    if let Some(kind) = clear_key {
+        sealed::clear_checked(paths, kind)?;
+    }
     let key = session
         .key()
         .ok_or_else(|| Fault::Auth("session token has no usable key — unlock again".into()))?;
-    let sealed = config::write_with(&store, &key, config)?;
+    write_config(paths, &store, &key, &payload.items, config)
+}
+
+fn write_config(paths: &Paths, store: &crypto::StoreFile, key: &[u8; 32], items: &[Item], config: &config::Config) -> Result<(), Fault> {
+    let salt = crypto::hex_to_bytes(&store.salt).ok_or_else(|| Fault::Error("vault salt is corrupt".into()))?;
+    let sealed = crypto::seal(&salt, store.kdf(), key, items, config)?;
     let bytes = serde_json::to_vec(&sealed).map_err(|e| Fault::Error(format!("cannot serialize store: {e}")))?;
     crypto::write_atomic(&paths.store(), &bytes)?;
     Ok(())
@@ -652,8 +657,8 @@ fn signer(paths: &Paths) -> Result<session::Signer, String> {
 }
 
 /// Both keys, for checking a file against whichever one signed it.
-fn signing_keys(paths: &Paths) -> Result<(Option<String>, Option<String>), String> {
-    Ok((host_secret(), Some(sealed::wrap_key_hex(paths)?)))
+fn signing_keys(paths: &Paths) -> (Option<String>, Option<String>) {
+    (host_secret(), sealed::existing_wrap_key_hex(paths))
 }
 
 /// The host integration (the extension) is recognised by the secret it
@@ -674,56 +679,62 @@ fn is_host() -> bool {
 
 /// The auto session is the `never` mode token: no deadline, no password, and
 /// it belongs to the machine rather than to one agent.
-fn auto_session(paths: &Paths) -> Option<Session> {
+fn auto_session(paths: &Paths, store: &crypto::StoreFile) -> Option<Session> {
     let session = session::load_auto(paths).ok().flatten()?;
-    let store = crypto::read_store(&paths.store()).ok().flatten()?;
-    if crypto::store_id(&store) != session.store_id {
-        session::delete_auto(paths);
-        return None;
-    }
-    Some(session)
+    payload_with(&session, store).ok().map(|_| session)
 }
 
-/// An explicit token, else the machine-wide auto session.
 fn load_session(paths: &Paths, token: Option<&str>) -> Result<Session, Fault> {
+    load_session_for(paths, token, None)
+}
+
+/// A tokenless command borrows a time unlock without creating a file. Only
+/// status with an owning requester creates a session that outlives the call.
+fn load_session_for(paths: &Paths, token: Option<&str>, requester: Option<&str>) -> Result<Session, Fault> {
     if let Some(token) = token.filter(|t| !t.is_empty()) {
-        let (host, wrap) = signing_keys(paths)?;
-        return session::load(paths, token, host.as_deref(), wrap.as_deref()).map_err(Fault::Auth);
+        let (host, wrap) = signing_keys(paths);
+        let saved = session::load(paths, token, host.as_deref(), wrap.as_deref()).map_err(Fault::Auth)?;
+        payload_with(&saved, &open_store(paths)?)?;
+        return Ok(saved);
     }
-    if let Some(auto) = auto_session(paths) {
+    let store = open_store(paths)?;
+    if let Some(auto) = auto_session(paths, &store) {
         return Ok(auto);
     }
-    // `time` mode: a token another process opened for this store is as good
-    // as one this process opened. They share the store-wide host secret, so
-    // the newest live one verifies here too — which is the whole point of
-    // `time`: a second herdr tab, a subagent or a --restore picks up the
-    // unlock that already exists instead of asking again.
-    if let Some(existing) = session::find_live(paths, &signing_keys(paths)?) {
-        // What is shared is the *unlock*, not the session: the caller gets a
-        // session of its own under the same key — its own token, no grants.
-        // So a subagent still approves its own reads, and `/vault lock` in one
-        // tab locks that tab only, while nobody is asked for the password a
-        // second time.
-        let store = open_store(paths)?;
-        let Some(key) = existing.key() else { return Ok(existing) };
-        let mut own = Session::new(&existing.requester, existing.idle_ms, existing.expires_at, &store, &key);
-        own.kind = existing.kind;
-        let (host, wrap) = signing_keys(paths)?;
-        let signer = match existing.signed_by.as_deref() {
-            Some("host") => host.map(session::Signer::Host),
-            Some("wrap") => wrap.map(session::Signer::Wrap),
-            _ => None,
-        };
-        if let Some(signer) = signer {
+    let keys = signing_keys(paths);
+    if let Some(existing) = session::find_live(paths, &store, &keys, |candidate| {
+        payload_with(candidate, &store).is_ok_and(|payload| payload.config.unlock.mode == UnlockMode::Time)
+    }) {
+        if let Some(requester) = requester {
+            let _guard = StoreLock::acquire(paths)?;
+            let current = open_store(paths)?;
+            let (host, wrap) = signing_keys(paths);
+            let source = session::load(paths, &existing.token, host.as_deref(), wrap.as_deref())
+                .map_err(Fault::Auth)?;
+            if payload_with(&source, &current)?.config.unlock.mode != UnlockMode::Time {
+                return Err(Fault::Auth("the vault unlock policy changed — unlock again".into()));
+            }
+            let key = source.key().ok_or_else(|| Fault::Auth("session has no usable key".into()))?;
+            let signer = source.resigner(host, wrap)
+                .ok_or_else(|| Fault::Auth("session has no usable signer".into()))?;
+            let mut own = Session::new(requester, source.idle_ms, source.expires_at, &current, &key)
+                .with_epoch(source.epoch);
+            own.sign(&signer);
             own.save(paths, &signer)?;
             return Ok(own);
         }
-        return Ok(existing);
+        let mut borrowed = existing;
+        borrowed.requester = "cli".into();
+        borrowed.expires_at = borrowed.expiry();
+        borrowed.idle_ms = 0;
+        borrowed.grants.clear();
+        borrowed.signed_by = None;
+        borrowed.mac = None;
+        return Ok(borrowed);
     }
     // `vault.unlock = every`: no token exists by design. The password comes
     // with the call, opens the store in memory, and leaves with it. The hint
     // in the file header says to ask; the settings under the key decide.
-    let store = open_store(paths)?;
     if store.ask_every {
         let password = master_password_for_call(paths)?;
         EVERY_PASSWORD.with(|cell| *cell.borrow_mut() = Some(password.clone()));
@@ -742,12 +753,41 @@ fn load_session(paths: &Paths, token: Option<&str>) -> Result<Session, Fault> {
             return Err(Fault::Auth("vault is locked (no session token) — unlock first".into()));
         }
         audit::append(&paths.audit(), "every", "unlock", None, Some("every"));
-        return Ok(Session::new("every", 0, None, &store, &key).with_kind(session::SessionKind::Every));
+        return Ok(Session::new(requester.unwrap_or("every"), 0, None, &store, &key)
+            .with_kind(session::SessionKind::Every).with_epoch(payload.config.session_epoch));
     }
     Err(Fault::Auth("vault is locked (no session token) — unlock first".into()))
 }
 
+/// Recheck the source of an unlock before committing a write under the store lock.
+/// A borrowed time unlock has no grants, but keeps the source's token for this check.
+fn revalidate_session(paths: &Paths, session: &Session, store: &crypto::StoreFile) -> Result<crypto::Payload, Fault> {
+    match session.kind {
+        session::SessionKind::Normal => {
+            let (host, wrap) = signing_keys(paths);
+            let current = session::load(paths, &session.token, host.as_deref(), wrap.as_deref()).map_err(Fault::Auth)?;
+            payload_with(&current, store)
+        }
+        session::SessionKind::Auto => {
+            let current = session::load_auto(paths)?
+                .filter(|current| current.token == session.token)
+                .ok_or_else(|| Fault::Auth("the machine-wide session was locked — unlock again".into()))?;
+            payload_with(&current, store)
+        }
+        session::SessionKind::Every => payload_with(session, store),
+    }
+}
+
 fn persist(paths: &Paths, session: &Session) {
+    if session.kind == session::SessionKind::Every
+        || (session.kind == session::SessionKind::Normal && session.mac.is_none())
+    {
+        return;
+    }
+    let Ok(_guard) = StoreLock::acquire(paths) else { return };
+    if !open_store(paths).is_ok_and(|store| payload_with(session, &store).is_ok()) {
+        return;
+    }
     let auto = session::load_auto(paths)
         .ok()
         .flatten()
@@ -757,10 +797,10 @@ fn persist(paths: &Paths, session: &Session) {
     } else {
         // Write it back under the key it was signed with, never the caller's
         // own: the caller got here only by holding that key, so it has it.
-        let (host, wrap) = match signing_keys(paths) {
-            Ok(keys) => keys,
-            Err(e) => return drop(e),
-        };
+        if !paths.session_file(&session.token).is_file() {
+            return;
+        }
+        let (host, wrap) = signing_keys(paths);
         match session.resigner(host, wrap) {
             Some(signer) => session.save(paths, &signer),
             None => Ok(()), // an unsigned file is not ours to re-sign; leave it
@@ -807,24 +847,26 @@ fn rekey(paths: &Paths, out: &Out, password_stdin: bool) -> Outcome {
     } else {
         ask_password(paths, tr("ai-vault · upgrade key parameters", "ai-vault · 升级密钥参数"), tr("master password", "主密码"))?
     };
-    let (payload, _old_key) = crypto::open_with_passphrase(&store, &password).map_err(|e| match e {
+    let (_, old_key) = crypto::open_with_passphrase(&store, &password).map_err(|e| match e {
         crypto::OpenError::WrongPassword => Fault::Auth("wrong master password".into()),
         crypto::OpenError::Broken(message) => Fault::Error(message),
     })?;
     let salt = crypto::hex_to_bytes(&store.salt).ok_or_else(|| Fault::Error("vault salt is corrupt".into()))?;
     let kdf = Kdf::default();
     let new_key = crypto::derive_key(&password, &salt, kdf).map_err(|e| Fault::Error(e.to_string()))?;
+    let _guard = StoreLock::acquire(paths)?;
+    let current = open_store(paths)?;
+    let payload = crypto::open_with_key(&current, &old_key)
+        .map_err(|_| Fault::Auth("the vault changed during rekey — try again".into()))?;
     let sealed = crypto::seal(&salt, kdf, &new_key, &payload.items, &payload.config)?;
-    {
-        let _guard = StoreLock::acquire(paths)?;
-        let bytes = serde_json::to_vec(&sealed).map_err(|e| Fault::Error(format!("cannot serialize store: {e}")))?;
-        crypto::write_atomic(&paths.store(), &bytes)?;
-    }
+    let bytes = serde_json::to_vec(&sealed).map_err(|e| Fault::Error(format!("cannot serialize store: {e}")))?;
+    crypto::write_atomic(&paths.store(), &bytes)?;
     // Other live sessions hold the old key; they cannot open the new file and
     // will be told to unlock again. The machine session is simply re-minted.
     let _ = session::delete_auto(paths);
     if payload.config.unlock.mode == UnlockMode::Never {
-        let auto = Session::new("rekey", 0, None, &sealed, &new_key).with_kind(session::SessionKind::Auto);
+        let auto = Session::new("rekey", 0, None, &sealed, &new_key)
+            .with_kind(session::SessionKind::Auto).with_epoch(payload.config.session_epoch);
         session::save_auto(paths, &auto)?;
     }
     audit::append(&paths.audit(), "cli", "rekey", None, Some(&format!("N={}", kdf.n)));
@@ -935,17 +977,15 @@ fn init(paths: &Paths, out: &Out, password_stdin: bool, requester: &str, idle_mi
         config = legacy;
     }
     let sealed = crypto::seal(&salt, kdf, &key, &[], &config)?;
-    {
-        let _guard = StoreLock::acquire(paths)?;
-        if paths.store().exists() {
-            return Err(Fault::Error("vault already initialized".into()));
-        }
-        let bytes = serde_json::to_vec(&sealed).map_err(|e| Fault::Error(format!("cannot serialize store: {e}")))?;
-        crypto::write_atomic(&paths.store(), &bytes)?;
+    let _guard = StoreLock::acquire(paths)?;
+    if paths.store().exists() {
+        return Err(Fault::Error("vault already initialized".into()));
     }
+    let bytes = serde_json::to_vec(&sealed).map_err(|e| Fault::Error(format!("cannot serialize store: {e}")))?;
+    crypto::write_atomic(&paths.store(), &bytes)?;
     session::ensure_session_dir(paths)?;
     let (idle, deadline, policy) = policy(idle_min, &config);
-    let session = Session::new(requester, idle, deadline, &sealed, &key);
+    let session = Session::new(requester, idle, deadline, &sealed, &key).with_epoch(config.session_epoch);
     match policy.mode {
         UnlockMode::Never => {
             session::save_auto(paths, &session.clone().with_kind(session::SessionKind::Auto))?;
@@ -981,33 +1021,42 @@ fn unlock(paths: &Paths, out: &Out, password_stdin: bool, requester: &str, idle_
     } else {
         ask_password(paths, tr("ai-vault · unlock", "ai-vault · 解锁"), tr("local store master password", "本地库主密码"))?
     };
-    let (mut payload, key) = crypto::open_with_passphrase(&store, &password).map_err(|e| match e {
+    let (_, key) = crypto::open_with_passphrase(&store, &password).map_err(|e| match e {
         crypto::OpenError::WrongPassword => {
             audit::append(&paths.audit(), requester, "unlock_failed", None, Some("bad-password"));
             Fault::Auth("wrong master password".into())
         }
         crypto::OpenError::Broken(message) => Fault::Error(message),
     })?;
-    let items = payload.items;
+    let _guard = StoreLock::acquire(paths)?;
+    let store = open_store(paths)?;
+    let mut payload = crypto::open_with_key(&store, &key)
+        .map_err(|_| Fault::Auth("the vault changed during unlock — try again".into()))?;
     // A plaintext config.json from an older version is brought inside the
     // store now that the password has been verified — minus anything that
     // lowers protection, which a file edit must never grant.
-    let migrated = config::take_legacy(paths).map(|legacy| {
-        payload.config = legacy;
-        true
-    });
-    if migrated == Some(true) {
-        let salt = crypto::hex_to_bytes(&store.salt).ok_or_else(|| Fault::Error("vault salt is corrupt".into()))?;
-        let sealed = crypto::seal(&salt, store.kdf(), &key, &items, &payload.config)?;
-        let bytes = serde_json::to_vec(&sealed).map_err(|e| Fault::Error(format!("cannot serialize store: {e}")))?;
-        crypto::write_atomic(&paths.store(), &bytes)?;
+    if payload.config.session_epoch.is_none() && payload.config.unlock.mode != UnlockMode::Every {
+        if let Some(mut legacy) = config::take_legacy(paths) {
+            if legacy.unlock.mode == UnlockMode::Every {
+                legacy.session_epoch = Some(u64::from_le_bytes(crypto::random_bytes()));
+            }
+            payload.config = legacy;
+            write_config(paths, &store, &key, &payload.items, &payload.config)?;
+            if legacy.unlock.mode == UnlockMode::Every {
+                session::delete_all_of(paths, &store);
+                session::delete_auto(paths);
+            }
+        }
     }
+    // A damaged provider file must not stop the local vault from unlocking.
+    let _ = sealed::reconcile_legacy(paths, Kind::Bitwarden, payload.config.bitwarden.store);
+    let _ = sealed::reconcile_legacy(paths, Kind::Ente, payload.config.ente);
     session::ensure_session_dir(paths)?;
     session::sweep(paths);
     let (idle, deadline, policy) = policy(idle_min, &payload.config);
     // The host brings its own secret (so the same process can sign later
     // calls); everyone else is signed with the wrap key.
-    let session = Session::new(requester, idle, deadline, &store, &key);
+    let session = Session::new(requester, idle, deadline, &store, &key).with_epoch(payload.config.session_epoch);
     match policy.mode {
         UnlockMode::Never => {
             session::save_auto(paths, &session.clone().with_kind(session::SessionKind::Auto))?;
@@ -1026,13 +1075,13 @@ fn unlock(paths: &Paths, out: &Out, password_stdin: bool, requester: &str, idle_
         "token": if policy.mode == UnlockMode::Every { None } else { Some(session.token.clone()) },
         "hostSecret": if matches!(policy.mode, UnlockMode::Never | UnlockMode::Every) || !is_host() { None } else { host_secret() },
         "expiresAt": session.expiry(),
-        "items": items.len(),
+        "items": payload.items.len(),
         "requester": requester,
         "mode": policy.mode.as_str(),
         "auto": policy.mode == UnlockMode::Never,
         "path": paths.store(),
     });
-    out.value(value, || format!("unlocked {} ({} entries)", paths.store().display(), items.len()));
+    out.value(value, || format!("unlocked {} ({} entries)", paths.store().display(), payload.items.len()));
     Ok(())
 }
 
@@ -1126,7 +1175,8 @@ fn settings(
     // is no file an agent could edit.
     let session = load_session(paths, token)?;
     let store = open_store(paths)?;
-    let mut config = payload_with(&session, &store)?.config;
+    let previous = payload_with(&session, &store)?.config;
+    let mut config = previous;
 
     let Some(raw_key) = key.filter(|k| !k.trim().is_empty()) else {
         let value = settings_value(&config, paths);
@@ -1156,40 +1206,14 @@ fn settings(
 
     match key {
         "vault.unlock" => {
-            let mode = UnlockMode::parse_store(raw_value)
-                .ok_or_else(|| Fault::Usage(format!("unknown mode \"{raw_value}\" — every, time or never")))?;
-            // Moving away from `every` is the lowering direction (something will
-            // be kept that opens the store without a password): verify.
-            let (payload, vault_key) = if mode == UnlockMode::Every {
-                // `every` promises that nothing on disk opens the store: every
-                // live token goes, including the one this call came in on.
-                session::delete_all_of(paths, &store);
-                let payload = payload_with(&session, &store)?;
-                (payload, crypto::Key::new([0u8; 32]))
-            } else {
-                verify_master_with(paths, &store, password_stdin, tr("switching the unlock policy", "切换解锁模式"))?
-            };
-            config.unlock.mode = mode;
-            if let Some(hours) = hours {
-                config.unlock.hours = hours.clamp(1, 24 * 90);
-            }
-            config_write(paths, &session, &config)?;
-            session::ensure_session_dir(paths)?;
-            if mode == UnlockMode::Never {
-                let auto = Session::new("mode", 0, None, &store, &vault_key).with_kind(session::SessionKind::Auto);
-                session::save_auto(paths, &auto)?;
-            } else {
-                session::delete_auto(paths);
-            }
-            let _ = payload;
-            audit::append(&paths.audit(), "cli", "mode", None, Some(mode.as_str()));
+            config = set_unlock_policy(paths, &session, &store, raw_value, hours, password_stdin)?;
         }
         "vault.hours" => {
             let hours: i64 = raw_value
                 .parse()
                 .map_err(|_| Fault::Usage(format!("\"{raw_value}\" is not a number of hours")))?;
             config.unlock.hours = hours.clamp(1, 24 * 90);
-            config_write(paths, &session, &config)?;
+            config_write(paths, &session, &previous, &config, None)?;
         }
         "vault.confirm" => {
             // Turning the per-read window off is a security decision, priced
@@ -1204,7 +1228,7 @@ fn settings(
                 verify_master(paths, &store, password_stdin, tr("turn off the per-read confirmation", "关闭每次读取的确认窗"))?;
             }
             config.unlock.confirm = on;
-            config_write(paths, &session, &config)?;
+            config_write(paths, &session, &previous, &config, None)?;
             audit::append(&paths.audit(), "cli", "settings", None, Some(if on { "confirm=on" } else { "confirm=off" }));
         }
         "bitwarden.unlock" => {
@@ -1219,18 +1243,15 @@ fn settings(
             if let Some(hours) = hours {
                 config.bitwarden.store.hours = hours.clamp(1, 24 * 90);
             }
-            config_write(paths, &session, &config)?;
-            // Going back to per-session must not leave a key on disk.
-            if mode == UnlockMode::Session {
-                sealed::clear(paths, Kind::Bitwarden);
-            }
+            config_write(paths, &session, &previous, &config,
+                (mode == UnlockMode::Session).then_some(Kind::Bitwarden))?;
         }
         "bitwarden.hours" => {
             let hours: i64 = raw_value
                 .parse()
                 .map_err(|_| Fault::Usage(format!("\"{raw_value}\" is not a number of hours")))?;
             config.bitwarden.store.hours = hours.clamp(1, 24 * 90);
-            config_write(paths, &session, &config)?;
+            config_write(paths, &session, &previous, &config, None)?;
         }
         "ente.unlock" => {
             let mode = UnlockMode::parse(raw_value)
@@ -1243,17 +1264,15 @@ fn settings(
             if let Some(hours) = hours {
                 config.ente.hours = hours.clamp(1, 24 * 90);
             }
-            config_write(paths, &session, &config)?;
-            if mode == UnlockMode::Session {
-                sealed::clear(paths, Kind::Ente);
-            }
+            config_write(paths, &session, &previous, &config,
+                (mode == UnlockMode::Session).then_some(Kind::Ente))?;
         }
         "ente.hours" => {
             let hours: i64 = raw_value
                 .parse()
                 .map_err(|_| Fault::Usage(format!("\"{raw_value}\" is not a number of hours")))?;
             config.ente.hours = hours.clamp(1, 24 * 90);
-            config_write(paths, &session, &config)?;
+            config_write(paths, &session, &previous, &config, None)?;
         }
         _ => {
             let import = ImportPolicy::parse(raw_value).ok_or_else(|| {
@@ -1264,7 +1283,7 @@ fn settings(
                 verify_master(paths, &store, password_stdin, tr("importing Bitwarden hits without asking", "不询问就导入 Bitwarden 条目"))?;
             }
             config.bitwarden.import = import;
-            config_write(paths, &session, &config)?;
+            config_write(paths, &session, &previous, &config, None)?;
         }
     }
 
@@ -1308,6 +1327,49 @@ fn verify_master_with(
     })
 }
 
+fn set_unlock_policy(
+    paths: &Paths,
+    session: &Session,
+    store: &crypto::StoreFile,
+    value: &str,
+    hours: Option<i64>,
+    password_stdin: bool,
+) -> Result<config::Config, Fault> {
+    let mode = UnlockMode::parse_store(value)
+        .ok_or_else(|| Fault::Usage(format!("unknown mode \"{value}\" — every, time or never")))?;
+    if mode != UnlockMode::Every && session.kind != session::SessionKind::Every {
+        verify_master(paths, store, password_stdin, tr("switching the unlock policy", "切换解锁模式"))?;
+    }
+    let _guard = StoreLock::acquire(paths)?;
+    let store = open_store(paths)?;
+    let payload = payload_with(session, &store)?;
+    let key = session.key().ok_or_else(|| Fault::Auth("session has no usable key".into()))?;
+    let mut config = payload.config;
+    let old_mode = config.unlock.mode;
+    config.unlock.mode = mode;
+    if let Some(hours) = hours {
+        config.unlock.hours = hours.clamp(1, 24 * 90);
+    }
+    if mode == UnlockMode::Every || (old_mode == UnlockMode::Every && config.session_epoch.is_none()) {
+        // Invalidate credentials even if their files live in another runtime
+        // directory, including tokens from before epochs were introduced.
+        config.session_epoch = Some(u64::from_le_bytes(crypto::random_bytes()));
+    }
+    write_config(paths, &store, &key, &payload.items, &config)?;
+    if mode == UnlockMode::Every {
+        session::delete_all_of(paths, &store);
+    }
+    if mode == UnlockMode::Never {
+        let auto = Session::new("mode", 0, None, &store, &key)
+            .with_kind(session::SessionKind::Auto).with_epoch(config.session_epoch);
+        session::save_auto(paths, &auto)?;
+    } else {
+        session::delete_auto(paths);
+    }
+    audit::append(&paths.audit(), "cli", "mode", None, Some(mode.as_str()));
+    Ok(config)
+}
+
 /// `/vault mode` is a shortcut for the `vault.unlock` setting.
 fn mode(
     paths: &Paths,
@@ -1318,22 +1380,18 @@ fn mode(
     hours: Option<i64>,
     password_stdin: bool,
 ) -> Outcome {
-    // `mode` prints its own small answer (mode, hours, machine-wide session):
-    // the work is delegated, the printing is not, so a caller reads one shape
-    // for both actions.
-    let quiet = Out::silent(out.json);
-    // The session is taken *before* the change: switching to `every` deletes
-    // every token of the store, including the one this call came in on, and a
-    // re-read afterwards would find nothing. The in-memory session keeps its
-    // key, which is all reading the answer back needs.
-    let session = load_session(paths, token)?;
-    match action.trim() {
-        "" | "get" | "status" => settings(paths, &quiet, token, Some("vault.unlock"), None, None, password_stdin)?,
-        "set" => settings(paths, &quiet, token, Some("vault.unlock"), value, hours, password_stdin)?,
+    let value = match action.trim() {
+        "" | "get" | "status" => None,
+        "set" => Some(value.filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| Fault::Usage("mode set expects every, time or never".into()))?),
         other => return Err(Fault::Usage(format!("unknown mode action \"{other}\""))),
     };
+    let session = load_session(paths, token)?;
     let store = open_store(paths)?;
-    let policy = payload_with(&session, &store)?.config.unlock;
+    let policy = match value {
+        Some(value) => set_unlock_policy(paths, &session, &store, value, hours, password_stdin)?.unlock,
+        None => payload_with(&session, &store)?.config.unlock,
+    };
     let auto = paths.auto_session().exists();
     out.value(
         json!({ "ok": true, "mode": policy.mode.as_str(), "hours": policy.hours, "auto": auto }),
@@ -1349,14 +1407,34 @@ fn mode(
     Ok(())
 }
 
+fn provider_policy(config: &config::Config, kind: Kind) -> config::StorePolicy {
+    match kind {
+        Kind::Bitwarden => config.bitwarden.store,
+        Kind::Ente => config.ente,
+    }
+}
 
 fn sealed_session(paths: &Paths, out: &Out, kind: Kind, action: &str, token: Option<&str>) -> Outcome {
     match action.trim() {
         "" | "get" => {
-            let stored = sealed::load(paths, kind)?
-                .ok_or_else(|| Fault::Auth(format!("no persisted {} secret — save one first", secret_kind_label(kind))))?;
-            let key = sealed::key(paths, kind)?
-                .ok_or_else(|| Fault::Auth(format!("no persisted {} secret", secret_kind_label(kind))))?;
+            let missing = || Fault::Auth(format!("no persisted {} secret — save one first", secret_kind_label(kind)));
+            let mut stored = sealed::load(paths, kind)?.ok_or_else(missing)?;
+            if stored.needs_policy_check() {
+                // Before this format, the sealed file did not prove that its
+                // provider policy allowed persistence. Never prompt as a
+                // side effect of a standalone provider probe.
+                if open_store(paths)?.ask_every && token.is_none() && password_from_env().is_none()
+                    && !MASTER_PASSWORD_STDIN.get().copied().unwrap_or(false)
+                {
+                    return Err(Fault::Auth("unlock the local vault once to check the saved provider key".into()));
+                }
+                let session = load_session(paths, token)?;
+                let _guard = StoreLock::acquire(paths)?;
+                let payload = payload_with(&session, &open_store(paths)?)?;
+                sealed::reconcile_legacy(paths, kind, provider_policy(&payload.config, kind))?;
+                stored = sealed::load(paths, kind)?.filter(|s| !s.needs_policy_check()).ok_or_else(missing)?;
+            }
+            let key = stored.key(paths, kind)?;
             out.value(
                 json!({ "ok": true, "key": key, "savedAt": stored.saved_at, "expiresAt": stored.expires_at }),
                 || key,
@@ -1364,17 +1442,15 @@ fn sealed_session(paths: &Paths, out: &Out, kind: Kind, action: &str, token: Opt
             Ok(())
         }
         "put" | "save" => {
+            let session = load_session(paths, token)?;
             let key = read_stdin_text()?.trim().to_string();
             if key.is_empty() {
-                return Err(Fault::Usage("bw-session put expects the session key on stdin".into()));
+                return Err(Fault::Usage("put expects the provider key on stdin".into()));
             }
-            let session = load_session(paths, token)?;
+            let _guard = StoreLock::acquire(paths)?;
             let store = open_store(paths)?;
-            let payload = payload_with(&session, &store)?;
-            let policy = match kind {
-                Kind::Bitwarden => payload.config.bitwarden.store,
-                Kind::Ente => payload.config.ente,
-            };
+            let payload = revalidate_session(paths, &session, &store)?;
+            let policy = provider_policy(&payload.config, kind);
             let expires_at = sealed::save(paths, kind, &key, policy)?;
             audit::append(&paths.audit(), "cli", "sealed", None, Some(secret_kind_label(kind)));
             out.value(json!({ "ok": true, "expiresAt": expires_at }), || {
@@ -1386,7 +1462,8 @@ fn sealed_session(paths: &Paths, out: &Out, kind: Kind, action: &str, token: Opt
             Ok(())
         }
         "clear" | "delete" => {
-            let removed = sealed::clear(paths, kind);
+            let _guard = StoreLock::acquire(paths)?;
+            let removed = sealed::clear_checked(paths, kind)?;
             audit::append(&paths.audit(), "cli", "sealed", None, Some(secret_kind_label(kind)));
             out.value(json!({ "ok": true, "removed": removed }), || {
                 if removed { "cleared".to_string() } else { "nothing stored".to_string() }
@@ -1397,8 +1474,8 @@ fn sealed_session(paths: &Paths, out: &Out, kind: Kind, action: &str, token: Opt
     }
 }
 
-fn status(paths: &Paths, out: &Out, token: Option<String>) -> Outcome {
-    let mut session = load_session(paths, token.as_deref())?;
+fn status(paths: &Paths, out: &Out, token: Option<String>, requester: Option<&str>) -> Outcome {
+    let mut session = load_session_for(paths, token.as_deref(), requester)?;
     let store = open_store(paths)?;
     let items = items_with(&session, &store)?;
     let now = session::now_ms();
@@ -1411,17 +1488,14 @@ fn status(paths: &Paths, out: &Out, token: Option<String>) -> Outcome {
         .map(|(name, until)| (name.clone(), json!({ "expiresAt": until, "leftMs": until - now })))
         .collect();
     let policy = payload_with(&session, &store)?.config.unlock;
-    let auto = session::load_auto(paths)
-        .ok()
-        .flatten()
-        .is_some_and(|saved| saved.token == session.token);
+    let auto = session.kind == session::SessionKind::Auto;
     let value = json!({
         "ok": true,
         "unlocked": true,
         // The session this call ran under: when the caller came without a
         // token and adopted (or was given) one, this is how it learns the
         // token to sign its relayed approvals with.
-        "token": if session.kind == session::SessionKind::Auto { None } else { Some(session.token.clone()) },
+        "token": if session.kind == session::SessionKind::Normal && session.mac.is_some() { Some(session.token.clone()) } else { None },
         "items": items.len(),
         "requester": session.requester,
         "idleMs": session.idle_ms,
@@ -1455,6 +1529,7 @@ fn status(paths: &Paths, out: &Out, token: Option<String>) -> Outcome {
 }
 
 fn lock(paths: &Paths, out: &Out, token: Option<String>, all: bool) -> Outcome {
+    let _guard = StoreLock::acquire(paths)?;
     let mut count = 0;
     let mut auto = false;
     if all {
@@ -1538,7 +1613,7 @@ fn get(
     // opened can only exist because the user typed the password (a token the
     // model finds on disk is useless without the host secret). Every read is
     // still written to the audit log, entry by entry.
-    let no_confirm = payload.config.unlock.confirm == false;
+    let no_confirm = !payload.config.unlock.confirm;
     let via = if auto {
         "no-password"
     } else if every {
@@ -1566,6 +1641,9 @@ fn get(
             )
         );
         let approved = if answer_stdin {
+            if session.mac.is_none() {
+                return Err(Fault::Usage("--answer-stdin requires an explicit session token".into()));
+            }
             // Relaying an answer is a host privilege: it must be signed with the
             // host secret, so the model's own bash cannot answer "y" for the user.
             let Some(secret) = host_secret().filter(|_| is_host()) else {
@@ -1598,15 +1676,20 @@ fn get(
             return Err(Fault::Denied(format!("user denied access to \"{}\" — do not retry, ask the user instead", item.name)));
         }
         // The window may have outlived the idle lock or overlapped a write.
-        session = load_session(paths, token.as_deref())?;
+        let original = load_session(paths, Some(&session.token))?;
         let store = open_store(paths)?;
-        let items = items_with(&session, &store)?;
-        if store::find(&items, &item.name).is_none() {
-            return Err(Fault::Error(format!("\"{}\" was removed while the window was open", item.name)));
+        let items = items_with(&original, &store)?;
+        if store::find(&items, &item.name) != Some(&item) {
+            return Err(Fault::Error(format!("\"{}\" changed while the window was open — try again", item.name)));
         }
-        session.grants.insert(item.name.to_lowercase(), session::now_ms() + GRANT_MS_DEFAULT);
-        audit::append(&paths.audit(), &session.requester, "grant", Some(&item.name), Some("interactive"));
-        "interactive-grant"
+        if session.mac.is_some() {
+            session = original;
+            session.grants.insert(item.name.to_lowercase(), session::now_ms() + GRANT_MS_DEFAULT);
+            audit::append(&paths.audit(), &session.requester, "grant", Some(&item.name), Some("interactive"));
+            "interactive-grant"
+        } else {
+            "interactive-once"
+        }
     };
 
     session.last_active = session::now_ms();
@@ -1945,6 +2028,11 @@ fn remove(paths: &Paths, out: &Out, token: Option<String>, name: &str, yes: bool
 /// without the password cannot mint one.
 fn grant(paths: &Paths, out: &Out, token: Option<String>, name: &str, minutes: Option<i64>, password_stdin: bool) -> Outcome {
     let mut session = load_session(paths, token.as_deref())?;
+    if session.kind == session::SessionKind::Every
+        || (session.kind == session::SessionKind::Normal && session.mac.is_none())
+    {
+        return Err(Fault::Usage("a standing grant requires a reusable session".into()));
+    }
     let store = open_store(paths)?;
     {
         // The same chooser every other password check uses: this call's proof,
@@ -2058,6 +2146,77 @@ fn import_file(paths: &Paths, out: &Out, token: Option<String>, file: &PathBuf, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entering_every_invalidates_sessions_even_after_returning_to_time() {
+        let mut config = config::Config::default();
+        let key = [1; 32];
+        let salt = [2; 16];
+        let original = crypto::seal(&salt, Kdf::default(), &key, &[], &config).unwrap();
+        let session = Session::new("test", 0, None, &original, &key);
+        assert!(payload_with(&session, &original).is_ok());
+
+        config.unlock.mode = UnlockMode::Every;
+        config.session_epoch = Some(17);
+        let every = crypto::seal(&salt, Kdf::default(), &key, &[], &config).unwrap();
+        assert!(matches!(payload_with(&session, &every), Err(Fault::Auth(_))));
+
+        config.unlock.mode = UnlockMode::Time;
+        let time = crypto::seal(&salt, Kdf::default(), &key, &[], &config).unwrap();
+        assert!(matches!(payload_with(&session, &time), Err(Fault::Auth(_))));
+        assert!(payload_with(&session.with_epoch(config.session_epoch), &time).is_ok());
+    }
+
+    fn test_paths() -> Paths {
+        Paths { dir: std::env::temp_dir().join(format!("ai-vault-cli-{}", crate::store::random_id())) }
+    }
+
+    #[test]
+    fn leaving_a_pre_epoch_every_store_invalidates_old_time_sessions() {
+        let paths = test_paths();
+        let key = [1; 32];
+        let salt = [2; 16];
+        let mut config = config::Config::default();
+        let original = crypto::seal(&salt, Kdf::default(), &key, &[], &config).unwrap();
+        let old = Session::new("old time", 0, None, &original, &key);
+        config.unlock.mode = UnlockMode::Every;
+        let legacy = crypto::seal(&salt, Kdf::default(), &key, &[], &config).unwrap();
+        let every = Session::new("every call", 0, None, &legacy, &key)
+            .with_kind(session::SessionKind::Every);
+        session::ensure_session_dir(&paths).unwrap();
+        crypto::write_atomic(&paths.store(), &serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+        let updated = set_unlock_policy(&paths, &every, &legacy, "time", None, false).unwrap();
+        let current = open_store(&paths).unwrap();
+        assert!(updated.session_epoch.is_some());
+        assert!(matches!(payload_with(&old, &current), Err(Fault::Auth(_))));
+        let fresh = Session::new("new time", 0, None, &current, &key).with_epoch(updated.session_epoch);
+        assert!(payload_with(&fresh, &current).is_ok());
+        std::fs::remove_dir_all(paths.dir).unwrap();
+    }
+
+    #[test]
+    fn committing_a_provider_write_requires_the_session_to_still_be_live() {
+        let paths = test_paths();
+        let key = [1; 32];
+        let store = crypto::seal(&[2; 16], Kdf::default(), &key, &[], &config::Config::default()).unwrap();
+        session::ensure_session_dir(&paths).unwrap();
+        crypto::write_atomic(&paths.store(), &serde_json::to_vec(&store).unwrap()).unwrap();
+        let signer = session::Signer::Wrap(sealed::wrap_key_hex(&paths).unwrap());
+        let token = Session::new("test", 0, None, &store, &key);
+        token.save(&paths, &signer).unwrap();
+        let loaded = load_session(&paths, Some(&token.token)).unwrap();
+        {
+            let _guard = StoreLock::acquire(&paths).unwrap();
+            assert!(revalidate_session(&paths, &loaded, &store).is_ok());
+        }
+        lock(&paths, &Out { json: true }, Some(token.token), false).unwrap();
+        {
+            let _guard = StoreLock::acquire(&paths).unwrap();
+            assert!(matches!(revalidate_session(&paths, &loaded, &store), Err(Fault::Auth(_))));
+        }
+        std::fs::remove_dir_all(paths.dir).unwrap();
+    }
 
     #[test]
     fn exit_codes_are_stable() {

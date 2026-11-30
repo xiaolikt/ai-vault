@@ -4,11 +4,9 @@ import { readFileSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { answers, bind, cleanUpOnExit, dialogTrace, makeCtx, setSetting, textOf, useMocks } from "./helpers.mjs";
-const { settingsToken, settingsCli } = await import("../packages/pi-ai-vault/src/settings.ts");
+const { settingsCli } = await import("../packages/pi-ai-vault/src/settings.ts");
 /** The extension's one HostSecret, as env for a CLI call made on its behalf. */
 const hostSecretFor = () => settingsCli().host.value;
-
-const { forgetSettings } = await import("../packages/pi-ai-vault/src/settings.ts");
 
 const dir = useMocks();
 const { default: aiVault } = await import("../packages/pi-ai-vault/src/index.ts");
@@ -110,39 +108,38 @@ const enteEnv = () => {
 test("session mode passes no vault key: the OS keychain stays in charge", async () => {
 	const bin = process.env.AI_VAULT_BIN;
 	setSetting("ente.unlock", "session");
-	forgetSettings();
 	const b = bind(aiVault, true);
 	await b.tool("ente_list", {}, makeCtx().ctx);
 	assert.match(enteEnv(), /^key=$/m);
 });
 
-test("ente.unlock=never feeds the sealed key to the ente child", async () => {
+test("a fresh binding uses the sealed Ente key in every mode", async () => {
 	const bin = process.env.AI_VAULT_BIN;
 	const set = setSetting("ente.unlock", "never");
 	assert.equal(set.status, 0, set.stderr);
-	// Unlock through the extension so the token is a host session (the put
-	// below is then made under the same secret).
+	// Make a host unlock that the tokenless put can borrow.
 	answers.master(dir, "correct horse battery");
 	await bind(aiVault, true).cmd("unlock", makeCtx().ctx);
-	const put = spawnSync(bin, ["ente-session", "put", "--token", settingsToken() ?? ""], {
+	const put = spawnSync(bin, ["ente-session", "put"], {
 		input: "MY_SECRET_VAULT_KEY",
 		env: { ...process.env, AI_VAULT_HOST: "1", AI_VAULT_HOST_SECRET: hostSecretFor() },
 		encoding: "utf8",
 	});
 	assert.equal(put.status, 0, put.stderr);
-	forgetSettings();
-
-	const b = bind(aiVault, true);
-	const result = await b.tool("ente_list", {}, makeCtx().ctx);
-	assert.equal(result.isError, undefined, textOf(result));
-	assert.match(enteEnv(), /^key=MY_SECRET_VAULT_KEY$/m);
+	assert.equal(setSetting("vault.unlock", "every").status, 0);
+	try {
+		const result = await bind(aiVault, true).tool("ente_list", {}, makeCtx({ hasUI: false }).ctx);
+		assert.equal(result.isError, undefined, textOf(result));
+		assert.match(enteEnv(), /^key=MY_SECRET_VAULT_KEY$/m);
+	} finally {
+		assert.equal(setSetting("vault.unlock", "time").status, 0);
+	}
 });
 
 test("an inherited ENTE_CLI_VAULT_KEY is not trusted in session mode", async () => {
 	const bin = process.env.AI_VAULT_BIN;
 	setSetting("ente.unlock", "session");
 	spawnSync(bin, ["ente-session", "clear"], { env: process.env });
-	forgetSettings();
 	const previous = process.env.ENTE_CLI_VAULT_KEY;
 	process.env.ENTE_CLI_VAULT_KEY = "LEAKED_FROM_SHELL";
 	try {
