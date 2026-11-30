@@ -362,9 +362,22 @@ pub fn delete_all(paths: &Paths) -> usize {
 /// several stores may share the sessions directory (two agents, two `--dir`s),
 /// and one store's housekeeping must not lock the other's agents out.
 pub fn sweep(paths: &Paths) -> usize {
-    let Some(current) = crypto::read_store(&paths.store()).ok().flatten().map(|store| crypto::store_id(&store)) else {
-        return 0;
-    };
+    let current = crypto::read_store(&paths.store()).ok().flatten().map(|store| crypto::store_id(&store));
+    sweep_sessions(paths, current.as_deref())
+}
+
+/// The work of [`sweep`], taking what was read once as a parameter.
+///
+/// An *expired* token goes whatever store it names: it opens nothing, and the
+/// key in it should not wait in a directory several stores may share. A live
+/// token of another store is left alone — one store's housekeeping must not
+/// lock the other's agents out.
+///
+/// With no store here, only expired tokens go. "No store" is not proof that a
+/// token is dead: `init` runs before its store exists, and a caller with a
+/// mistyped `--dir` must not wipe every unlock on the machine.
+fn sweep_sessions(paths: &Paths, current: Option<&str>) -> usize {
+    let now = now_ms();
     let dir = paths.sessions();
     let mut removed = 0;
     if let Ok(entries) = fs::read_dir(&dir) {
@@ -378,9 +391,10 @@ pub fn sweep(paths: &Paths) -> usize {
                 None => true,
                 // Only this store's files are ours to judge. Another store's
                 // live token is none of our business.
-                Some(session) => {
-                    session.store_id == current && (session.expired(now_ms()) || session.mac.is_none())
-                }
+                Some(session) => match current {
+                    None => session.expired(now),
+                    Some(current) => session.expired(now) || (session.store_id == current && session.mac.is_none()),
+                },
             };
             if dead && fs::remove_file(&path).is_ok() {
                 removed += 1;
@@ -474,8 +488,124 @@ impl Drop for StoreLock {
     }
 }
 
+/// Held while a password window is open, so two agents asking at the same time
+/// queue up instead of opening two windows for the same store.
+///
+/// Unlike [`StoreLock`] this is taken *before* the window and only for as long
+/// as the window lasts, and it does not wait: the second caller is told that a
+/// window is already open, rather than left looking at a window it did not ask
+/// for. A window may last ten minutes while a human types.
+pub struct PromptLock {
+    file: fs::File,
+}
+
+impl PromptLock {
+    /// `Ok(None)` when somebody else holds it: there is already a window.
+    pub fn try_acquire(paths: &Paths) -> Result<Option<Self>, String> {
+        ensure_session_dir(paths)?;
+        let path = paths.dir.join("prompt.lock");
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+        crate::perms::restrict_file(&path);
+        match <fs::File as fs4::fs_std::FileExt>::try_lock_exclusive(&file) {
+            Ok(true) => Ok(Some(PromptLock { file })),
+            Ok(false) => Ok(None),
+            // A filesystem without advisory locks still works: the window is
+            // then merely possible to open twice, as it was before.
+            Err(_) => Ok(Some(PromptLock { file })),
+        }
+    }
+}
+
+impl Drop for PromptLock {
+    fn drop(&mut self) {
+        let _ = <fs::File as fs4::fs_std::FileExt>::unlock(&self.file);
+    }
+}
+
 impl std::fmt::Debug for StoreLock {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "StoreLock({})", self.path.display())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A private directory per test: two may start in the same millisecond.
+    fn temp_paths() -> Paths {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("ai-vault-session-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sessions")).unwrap();
+        Paths { dir }
+    }
+
+    /// A token file with just what `sweep` looks at.
+    fn write_token(paths: &Paths, token: &str, store_id: &str, expired: bool, mac: bool) {
+        let now = now_ms();
+        let session = serde_json::json!({
+            "token": token,
+            "requester": "t",
+            "createdAt": now,
+            "lastActive": now,
+            "idleMs": if expired { 1_000 } else { 0 },
+            "expiresAt": if expired { now - 30_000 } else { now + 3_600_000 },
+            "storeId": store_id,
+            "salt": "0011",
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "signedBy": if mac { serde_json::Value::String("wrap".into()) } else { serde_json::Value::Null },
+            "mac": if mac { serde_json::Value::String("00".into()) } else { serde_json::Value::Null },
+        });
+        fs::write(paths.session_file(token), serde_json::to_vec(&session).unwrap()).unwrap();
+    }
+
+    fn count(paths: &Paths) -> usize {
+        fs::read_dir(paths.sessions())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+            .count()
+    }
+
+    #[test]
+    fn an_expired_token_of_another_store_is_swept() {
+        // It opens nothing, and on Windows this directory is an ordinary folder
+        // in %TEMP% that survives a reboot.
+        let paths = temp_paths();
+        write_token(&paths, "live-here", "aaaa", false, true);
+        write_token(&paths, "live-elsewhere", "bbbb", false, true);
+        write_token(&paths, "expired-elsewhere", "bbbb", true, true);
+        assert_eq!(sweep_sessions(&paths, Some("aaaa")), 1, "only the expired one goes");
+        assert_eq!(count(&paths), 2, "live tokens of both stores stay");
+        let _ = fs::remove_dir_all(&paths.dir);
+    }
+
+    #[test]
+    fn with_no_store_only_expired_tokens_go() {
+        // `init` runs before its store exists, and a mistyped --dir must not
+        // wipe every unlock on the machine.
+        let paths = temp_paths();
+        write_token(&paths, "live", "aaaa", false, true);
+        write_token(&paths, "expired", "bbbb", true, true);
+        assert_eq!(sweep_sessions(&paths, None), 1);
+        assert!(paths.session_file("live").exists(), "a live token stays");
+        let _ = fs::remove_dir_all(&paths.dir);
+    }
+
+    #[test]
+    fn one_password_window_at_a_time() {
+        let paths = temp_paths();
+        let first = PromptLock::try_acquire(&paths).expect("a lock").expect("free");
+        assert!(matches!(PromptLock::try_acquire(&paths), Ok(None)), "the second caller is told, not queued");
+        drop(first);
+        assert!(matches!(PromptLock::try_acquire(&paths), Ok(Some(_))), "free once the window closed");
+        let _ = fs::remove_dir_all(&paths.dir);
     }
 }

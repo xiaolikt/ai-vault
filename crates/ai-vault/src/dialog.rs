@@ -255,18 +255,20 @@ mod win {
         out
     }
 
-    fn request(kind: Kind, w: &Words, mask: bool) -> String {
+    fn request(kind: Kind, w: &Words, mask: bool, reveal: bool) -> String {
         format!(
-            "{{\"kind\":{},\"title\":{},\"label\":{},\"mask\":{},\"ok\":{},\"cancel\":{},\"show\":{},\"allow\":{},\"deny\":{}}}",
+            "{{\"kind\":{},\"title\":{},\"label\":{},\"mask\":{},\"reveal\":{},\"ok\":{},\"cancel\":{},\"show\":{},\"allow\":{},\"deny\":{},\"parent\":{}}}",
             json_string(kind.name()),
             json_string(&w.title),
             json_string(&w.label),
             mask,
+            reveal,
             json_string(w.ok),
             json_string(w.cancel),
             json_string(w.show),
             json_string(w.allow),
             json_string(w.deny),
+            std::process::id(),
         )
     }
 
@@ -336,7 +338,7 @@ mod win {
 
     /// Ask the dialog program. `Ok(None)` means it could not run or reported no
     /// screen: the caller decides what to do instead.
-    fn ask(kind: Kind, w: &Words, mask: bool) -> Option<super::Answer<String>> {
+    fn ask(kind: Kind, w: &Words, mask: bool, reveal: bool) -> Option<super::Answer<String>> {
         use std::io::{Read, Write};
         use std::process::{Command, Stdio};
         use super::Answer;
@@ -347,7 +349,7 @@ mod win {
             .stderr(Stdio::piped())
             .spawn()
             .ok()?;
-        let body = request(kind, w, mask);
+        let body = request(kind, w, mask, reveal);
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(body.as_bytes());
         }
@@ -366,15 +368,59 @@ mod win {
     }
 
     pub fn prompt_secret(title: &str, label: &str, revealable: bool) -> super::Answer<String> {
-        ask(Kind::Secret, &words(title, label), revealable).unwrap_or(super::Answer::NoUi)
+        // `mask` is what hides the text; `reveal` is the link that shows it on
+        // request. They are different things, and passing `revealable` as `mask`
+        // (as this did) typed an entry's password — revealable false — into a
+        // plain, visible box: the program treats a password field it is not
+        // told to mask as ordinary text.
+        ask(Kind::Secret, &words(title, label), true, revealable).unwrap_or(super::Answer::NoUi)
     }
 
     pub fn prompt_text(title: &str, label: &str) -> super::Answer<String> {
-        ask(Kind::Text, &words(title, label), false).unwrap_or(super::Answer::NoUi)
+        ask(Kind::Text, &words(title, label), false, false).unwrap_or(super::Answer::NoUi)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn w() -> Words {
+            words("a title", "a label")
+        }
+
+        #[test]
+        fn a_password_window_is_always_masked() {
+            // An entry's password is not revealable, and that must not make it
+            // unmasked: the program types an unmasked password field as plain text.
+            let entry = request(Kind::Secret, &w(), true, false);
+            assert!(entry.contains("\"mask\":true"), "{entry}");
+            assert!(entry.contains("\"reveal\":false"), "{entry}");
+        }
+
+        #[test]
+        fn a_master_password_may_be_revealed() {
+            let master = request(Kind::Secret, &w(), true, true);
+            assert!(master.contains("\"mask\":true"), "{master}");
+            assert!(master.contains("\"reveal\":true"), "{master}");
+        }
+
+        #[test]
+        fn the_request_names_the_caller() {
+            // The window closes when this process is gone.
+            let body = request(Kind::Secret, &w(), true, true);
+            assert!(body.contains(&format!("\"parent\":{}", std::process::id())), "{body}");
+        }
+
+        #[test]
+        fn a_plain_text_window_is_neither_masked_nor_revealable() {
+            let body = request(Kind::Text, &w(), false, false);
+            assert!(body.contains("\"mask\":false"), "{body}");
+            assert!(body.contains("\"reveal\":false"), "{body}");
+        }
     }
 
     pub fn confirm(title: &str, message: &str) -> super::Answer<bool> {
-        match ask(Kind::Confirm, &words(title, message), false) {
+        match ask(Kind::Confirm, &words(title, message), false, false) {
             Some(super::Answer::Value(_)) => super::Answer::Value(true),
             Some(super::Answer::Cancelled) => super::Answer::Cancelled,
             Some(super::Answer::NoUi) | None => super::Answer::NoUi,

@@ -263,6 +263,8 @@ ai-vault mode set never            # 降低保护：要主密码
 ```
 插件里：`/vault mode`、`/vault mode time 8`。从 `every`/`time` 往 `never` 走要主密码；往 `every` 走免费。切到 `every` 会立刻删掉这个库所有活着的令牌。
 
+**一个库一次只开一个密码窗口。** 窗口可能开着十分钟等人输密码，所以同一分钟里第二个 agent 会被告诉「已经有一个窗口开着」，而不是再开一个（库旁边的 `prompt.lock`；文件系统没有 advisory lock 时，也只是像以前那样可以开两个）。
+
 **为什么一次解锁所有 tab 都能用。** 机器上所有 pi/omp 进程共用一个库级 host secret（`~/.ai-vault/.host`，0600）。一个不带令牌的调用会去找这个库**活着的、它用这个 secret 能验证的**会话，在 `time` 模式下**接管这次解锁**：它拿到一个自己的会话（同一把 key，自己的令牌，没有授权）——所以只要还有任何 tab 处于解锁，就不会再要密码；而子代理读自己的条目仍要自己点允许，`/vault lock` 仍只锁运行它的那个 tab。没有 secret 的进程——捡到的令牌、别的用户——被拒；终端里的人（wrap key）也接管不了 host 的会话。这个 secret 和库、和 wrap key 受同一种保护（你的 home 目录）。
 
 `every` 模式下没有可接管的：每次调用自带密码。
@@ -391,6 +393,7 @@ pi-ai-vault 只是这套 CLI 的客户端，本身不保存 Ente 的任何密钥
 - **Bitwarden 会话密钥加密封存。** `bitwarden.unlock = never|time` 时，`bw` 的会话密钥用 ChaCha20-Poly1305 封在 `~/.ai-vault/bitwarden.session.json` 下，密钥是 `~/.ai-vault/.wrap`（0600）。单独拷走那个文件什么都打不开。`bw unlock --raw` 的会话密钥等价于**整个** Bitwarden 保险库的读权限，所以这个文件的敏感度 ≥ 库本身。
 - **确认窗里的字不是模型写的。** 条目名、原因、用户名、URI 进窗口前都压成一行、去掉控制字符、截到 80–120 字符，模型没法在名字里塞换行伪造第二条「已授权」。
 - **KDF。** 新库 scrypt `N=2^17`（128 MiB）；文件头记着参数，旧库（`N=2^15`）照常打开，`ai-vault rekey` 升级。低于 `2^15` 的参数一律拒收（防降级）。
+- **会话解锁期间，密钥就在会话文件里**，位于 `$XDG_RUNTIME_DIR`（Linux）、`$TMPDIR`（macOS）或 `%TEMP%`（Windows）。Linux 上是 tmpfs，登出即消失；Windows 上是普通文件夹，**没过期的密钥可能跨重启还在**。每次调用都会清扫过期令牌（不管它指向哪个库），库不存在时全部清掉。
 - **主密码**只经过弹窗或宿主输入框；`unlock` 派生的 key 只写进令牌文件（0600，优先 tmpfs；Windows 上是 `%TEMP%` 下的普通文件，靠用户目录的 ACL 保护，重启后仍在，过期后由下一次 `ai-vault` 运行删除）。`BW_*` 在所有子进程环境里剔除。
 - **审计**：`~/.ai-vault/audit.log` 记录会话、条目、允许/拒绝/原因、以及 `unsigned-relay`、`bad-approval`、`modified-outside` 这类尝试，从不记值；1 MiB 轮转。
 - **原子写 + flock**：临时文件（0600）→ fsync → rename → 目录 fsync；多进程读改写有文件锁。失效/被改/旧库的令牌文件每次调用都会被清掉。

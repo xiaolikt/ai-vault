@@ -159,6 +159,9 @@ namespace AiVault
         internal string Label = "";
         internal bool Mask;
         internal bool Reveal;
+        /// The process that asked. The window closes when it is gone: nobody is
+        /// left to receive the answer.
+        internal int Parent;
         internal string Ok = "OK", Cancel = "Cancel", Show = "Show", Allow = "Allow", Deny = "Deny";
 
         internal static Request Parse(string json)
@@ -170,6 +173,7 @@ namespace AiVault
             r.Label = Json.Str(values, "label", r.Label);
             r.Mask = Json.Bool(values, "mask", r.Mask);
             r.Reveal = Json.Bool(values, "reveal", r.Mask);
+            r.Parent = (int)Json.Num(values, "parent", 0);
             r.Ok = Json.Str(values, "ok", r.Ok);
             r.Cancel = Json.Str(values, "cancel", r.Cancel);
             r.Show = Json.Str(values, "show", r.Show);
@@ -247,6 +251,13 @@ namespace AiVault
             return values.TryGetValue(key, out value) && value is string ? (string)value : fallback;
         }
 
+        internal static double Num(Dictionary<string, object> values, string key, double fallback)
+        {
+            object value;
+            double parsed;
+            return values.TryGetValue(key, out value) && value is string && double.TryParse((string)value, out parsed) ? parsed : fallback;
+        }
+
         internal static bool Bool(Dictionary<string, object> values, string key, bool fallback)
         {
             object value;
@@ -314,6 +325,19 @@ namespace AiVault
             }
             Build();
             ResumeLayout();
+            // The window belongs to the process that asked. If that process is
+            // killed while the window is up, nobody is left to receive the
+            // answer: close it rather than leave it on the desktop.
+            if (request.Parent > 0)
+            {
+                var watchdog = new Timer { Interval = 1500 };
+                watchdog.Tick += delegate
+                {
+                    try { System.Diagnostics.Process.GetProcessById(request.Parent); }
+                    catch (ArgumentException) { watchdog.Stop(); Close(); }
+                };
+                watchdog.Start();
+            }
         }
 
         private Label AddText()

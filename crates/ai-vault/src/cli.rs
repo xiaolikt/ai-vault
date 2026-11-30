@@ -483,21 +483,21 @@ thread_local! {
 }
 
 /// The master password for this call, in `every` mode. Never written anywhere.
-fn master_password_for_call() -> Result<zeroize::Zeroizing<String>, Fault> {
+fn master_password_for_call(paths: &Paths) -> Result<zeroize::Zeroizing<String>, Fault> {
     match PASSWORD_SOURCE.get() {
         Some(PasswordSource::Env(password)) => Ok(zeroize::Zeroizing::new(password.clone())),
         Some(PasswordSource::Stdin) => read_password().map(zeroize::Zeroizing::new),
         // A host asks the user in its own UI: tell it to, rather than opening a
         // window of our own behind the host's back.
         _ if is_host() => Err(Fault::NeedsUi("password")),
-        _ => ask_password(tr("ai-vault · unlock", "ai-vault · 解锁"), tr("master password (asked on every call)", "主密码（每次调用都会问）"))
+        _ => ask_password(paths, tr("ai-vault · unlock", "ai-vault · 解锁"), tr("master password (asked on every call)", "主密码（每次调用都会问）"))
             .map(zeroize::Zeroizing::new),
     }
 }
 
 /// The password for a verification: the environment a host passed, then
 /// stdin, then a window. A host that passed nothing is told to ask.
-fn master_password_from(why: &str, password_stdin: bool) -> Result<zeroize::Zeroizing<String>, Fault> {
+fn master_password_from(paths: &Paths, why: &str, password_stdin: bool) -> Result<zeroize::Zeroizing<String>, Fault> {
     if let Some(PasswordSource::Env(password)) = PASSWORD_SOURCE.get() {
         return Ok(zeroize::Zeroizing::new(password.clone()));
     }
@@ -507,7 +507,7 @@ fn master_password_from(why: &str, password_stdin: bool) -> Result<zeroize::Zero
     if is_host() {
         return Err(Fault::NeedsUi("password"));
     }
-    ask_password(tr("ai-vault · master password", "ai-vault · 主密码"), why).map(zeroize::Zeroizing::new)
+    ask_password(paths, tr("ai-vault · master password", "ai-vault · 主密码"), why).map(zeroize::Zeroizing::new)
 }
 
 fn read_password() -> Result<String, Fault> {
@@ -559,7 +559,26 @@ fn read_approval() -> Result<bool, Fault> {
 
 /// The master password, in a window that can show what was typed: a typo in it
 /// is expensive.
-fn ask_password(title: &str, label: &str) -> Result<String, Fault> {
+/// Ask for a master password in a window.
+///
+/// Takes the store's prompt lock first, so two agents asking at the same
+/// moment queue up instead of opening two windows. A window may last ten
+/// minutes while a human types, so this does not wait: the second caller is
+/// told that a window is already open.
+fn ask_password(paths: &Paths, title: &str, label: &str) -> Result<String, Fault> {
+    let _window = match session::PromptLock::try_acquire(paths) {
+        Ok(Some(guard)) => Some(guard),
+        Ok(None) => {
+            return Err(Fault::Error(
+                tr(
+                    "another password window is already open for this store — answer it, or close it, and try again",
+                    "这个库已经有一个密码窗口开着——先处理它，再重试",
+                )
+                .into(),
+            ))
+        }
+        Err(e) => return Err(Fault::Error(e)),
+    };
     match dialog::prompt_secret(title, label, true) {
         Answer::Value(value) => Ok(value),
         Answer::Cancelled => Err(Fault::Denied("cancelled: no password entered".into())),
@@ -706,7 +725,7 @@ fn load_session(paths: &Paths, token: Option<&str>) -> Result<Session, Fault> {
     // in the file header says to ask; the settings under the key decide.
     let store = open_store(paths)?;
     if store.ask_every {
-        let password = master_password_for_call()?;
+        let password = master_password_for_call(paths)?;
         EVERY_PASSWORD.with(|cell| *cell.borrow_mut() = Some(password.clone()));
         let (payload, key) = crypto::open_with_passphrase(&store, &password).map_err(|e| match e {
             crypto::OpenError::WrongPassword => {
@@ -786,7 +805,7 @@ fn rekey(paths: &Paths, out: &Out, password_stdin: bool) -> Outcome {
     let password = if password_stdin {
         read_password()?
     } else {
-        ask_password(tr("ai-vault · upgrade key parameters", "ai-vault · 升级密钥参数"), tr("master password", "主密码"))?
+        ask_password(paths, tr("ai-vault · upgrade key parameters", "ai-vault · 升级密钥参数"), tr("master password", "主密码"))?
     };
     let (payload, _old_key) = crypto::open_with_passphrase(&store, &password).map_err(|e| match e {
         crypto::OpenError::WrongPassword => Fault::Auth("wrong master password".into()),
@@ -888,6 +907,7 @@ fn init(paths: &Paths, out: &Out, password_stdin: bool, requester: &str, idle_mi
         read_password()?
     } else {
         let first = ask_password(
+            paths,
             tr("ai-vault · set master password", "ai-vault · 创建主密码"),
             tr(
                 "Choose a long passphrase, not a word: this one key protects every secret in the store.",
@@ -897,7 +917,7 @@ fn init(paths: &Paths, out: &Out, password_stdin: bool, requester: &str, idle_mi
         if let Err(fault) = check_master_password(&first) {
             return Err(fault);
         }
-        let again = ask_password(tr("ai-vault · confirm master password", "ai-vault · 确认主密码"), tr("type it again", "再输入一次"))?;
+        let again = ask_password(paths, tr("ai-vault · confirm master password", "ai-vault · 确认主密码"), tr("type it again", "再输入一次"))?;
         if again != first {
             return Err(Fault::Denied("the two passwords do not match".into()));
         }
@@ -959,7 +979,7 @@ fn unlock(paths: &Paths, out: &Out, password_stdin: bool, requester: &str, idle_
     let password = if password_stdin {
         read_password()?
     } else {
-        ask_password(tr("ai-vault · unlock", "ai-vault · 解锁"), tr("local store master password", "本地库主密码"))?
+        ask_password(paths, tr("ai-vault · unlock", "ai-vault · 解锁"), tr("local store master password", "本地库主密码"))?
     };
     let (mut payload, key) = crypto::open_with_passphrase(&store, &password).map_err(|e| match e {
         crypto::OpenError::WrongPassword => {
@@ -1277,7 +1297,7 @@ fn verify_master_with(
     let every = EVERY_PASSWORD.with(|cell| cell.borrow().clone());
     let password = match every {
         Some(password) => password,
-        None => master_password_from(why, password_stdin)?,
+        None => master_password_from(paths, why, password_stdin)?,
     };
     crypto::open_with_passphrase(store, &password).map_err(|e| match e {
         crypto::OpenError::WrongPassword => {

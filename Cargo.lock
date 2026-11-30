@@ -14,7 +14,7 @@ dependencies = [
 
 [[package]]
 name = "ai-vault"
-version = "0.14.4"
+version = "0.15.0"
 dependencies = [
  "base64",
  "chacha20poly1305",

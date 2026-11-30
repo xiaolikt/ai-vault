@@ -329,6 +329,12 @@ In the extension: `/vault mode`, `/vault mode time 8`. Moving **away** from `eve
 or `time` towards `never` costs the master password; moving towards `every`
 is free. Switching to `every` deletes every live token of the store at once.
 
+**One store opens one password window at a time.** A window may stay up for ten
+minutes while a human types, so a second agent asking in the same minute is told
+that a window is already open rather than opening a second one (`prompt.lock`
+beside the store; a filesystem without advisory locks just allows the second
+window, as before).
+
 **Why one unlock serves every tab.** Every pi/omp process on the machine
 shares one store-wide host secret (`~/.ai-vault/.host`, 0600). A call that
 comes without a token looks for a live session of this store that it can
@@ -533,6 +539,11 @@ may *use* passwords but cannot *get around you* to take them.
 - **KDF.** New stores use scrypt `N=2^17` (128 MiB); the parameters travel in the
   file header, so an old store (`N=2^15`) opens unchanged and `ai-vault rekey`
   upgrades it. Anything below `2^15` is refused as a downgrade.
+- **While a session is unlocked, its key is in the session file** under
+  `$XDG_RUNTIME_DIR` (Linux), `$TMPDIR` (macOS) or `%TEMP%` (Windows). On Linux
+  that is a tmpfs, which is gone at logout; on Windows it is an ordinary folder,
+  so an unexpired key can outlive a reboot. Expired tokens are swept on every
+  call — whatever store they name — and every token goes when its store is gone.
 - **The master password** only passes through a dialog or the host prompt; the
   key `unlock` derives only goes into the token file (0600, tmpfs when there is
   one; on Windows a regular file under `%TEMP%`, protected by the profile's ACL,

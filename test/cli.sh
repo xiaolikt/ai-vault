@@ -9,6 +9,17 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="${AI_VAULT_BIN:-$ROOT/target/release/ai-vault}"
 [[ -x "$BIN" ]] || { echo "no binary at $BIN — run: cargo build --release" >&2; exit 2; }
+# A stale binary answers for code that is not in it — this suite once reported
+# 47 failures that were one unbuilt `ai-vault`. Rust changes must be built first.
+stale=""
+for src in "$ROOT"/crates/ai-vault/src/*.rs "$ROOT"/crates/ai-vault/build.rs; do
+	[[ -f "$src" && "$src" -nt "$BIN" ]] && stale="$src"
+done
+if [[ -n "$stale" ]]; then
+	echo "the binary is older than $stale — run: cargo build --release" >&2
+	exit 2
+fi
+
 
 TMP="$(mktemp -d "/tmp/ai-vault-cli.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
