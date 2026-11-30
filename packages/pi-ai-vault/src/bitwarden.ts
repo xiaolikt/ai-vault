@@ -57,7 +57,7 @@ import type { Draft } from "./types.js";
 import { onSessionLeave, sessionLabel, withTier } from "./host.js";
 import { confirmWindow, hasDisplay, promptSecret } from "./prompt.js";
 import { npmShimLaunch, type CliLaunch } from "./cli.js";
-import { getSettingsSafe, settingsCli, settingsToken } from "./settings.js";
+import { getSettingsSafe, settingsCli, settingsOpts, settingsToken } from "./settings.js";
 import { tr } from "./i18n.js";
 import { scrubDeep, scrubText } from "./scrub.js";
 
@@ -676,7 +676,7 @@ async function ensureUnlocked(st: BwState, ctx: ExtensionContext | undefined, si
 		// directory), so Bitwarden costs no window at all.
 		if (policy.unlock !== "session") {
 			try {
-				const saved = await settingsCli().json<{ key: string }>(["bw-session", "get"], { signal });
+				const saved = await settingsCli().json<{ key: string }>(["bw-session", "get"], { signal, ...settingsOpts() });
 				if (saved?.key) {
 					const verify = await bwStatus(saved.key, signal);
 					if (verify?.status === "unlocked") {
@@ -720,7 +720,7 @@ async function ensureUnlocked(st: BwState, ctx: ExtensionContext | undefined, si
 			// Keep the key where the CLI can hand it back; the file's expiry comes
 			// from the bitwarden.hours policy.
 			const token = settingsToken();
-			await settingsCli().run(["bw-session", "put", ...(token ? ["--token", token] : [])], { stdin: key }).catch(() => undefined);
+			await settingsCli().run(["bw-session", "put", ...(token ? ["--token", token] : [])], { stdin: key, ...settingsOpts() }).catch(() => undefined);
 		}
 		await auditEvent("unlock", "ok", st.sessionLabel);
 		// Refresh in the background: a full sync can take seconds on large vaults.

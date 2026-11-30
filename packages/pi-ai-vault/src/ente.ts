@@ -26,7 +26,7 @@ import { Type } from "typebox";
 import { auditEvent } from "./bitwarden.js";
 import { confirmWindow, forDialog } from "./prompt.js";
 import { withTier } from "./host.js";
-import { getSettingsSafe, settingsCli } from "./settings.js";
+import { getSettingsSafe, settingsCli, settingsOpts } from "./settings.js";
 
 export interface EnteCodeMeta {
 	id: string;
@@ -94,7 +94,7 @@ async function enteEnv(signal?: AbortSignal): Promise<Record<string, string | un
 	const settings = await getSettingsSafe(signal);
 	if (settings.ente.unlock === "session") return env;
 	try {
-		const sealed = await settingsCli().json<{ key: string }>(["ente-session", "get"], { signal });
+		const sealed = await settingsCli().json<{ key: string }>(["ente-session", "get"], { signal, ...settingsOpts() });
 		if (sealed?.key) env.ENTE_CLI_VAULT_KEY = sealed.key;
 	} catch {
 		// No key saved yet, or it expired: ente will fall back to the keychain,

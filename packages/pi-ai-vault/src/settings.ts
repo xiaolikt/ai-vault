@@ -50,6 +50,8 @@ let cache: { at: number; value: Settings } | undefined;
  * the binding that unlocked sets this before asking.
  */
 let sessionToken: string | undefined;
+/** In `every` mode there is no token: the settings are read with the call's password. */
+let everyPassword: string | undefined;
 
 export function setSettingsToken(token: string | undefined): void {
 	if (token !== sessionToken) {
@@ -58,8 +60,18 @@ export function setSettingsToken(token: string | undefined): void {
 	}
 }
 
+/** The password an `every` call was opened with, for reading the settings under it. */
+export function setEveryPassword(password: string | undefined): void {
+	everyPassword = password;
+}
+
 export function settingsToken(): string | undefined {
 	return sessionToken;
+}
+
+/** CLI options for a settings read under whatever this binding holds. */
+export function settingsOpts(): { password?: string } {
+	return everyPassword !== undefined ? { password: everyPassword } : {};
 }
 
 /**
@@ -68,7 +80,7 @@ export function settingsToken(): string | undefined {
  */
 export async function getSettings(signal?: AbortSignal, options: { fresh?: boolean } = {}): Promise<Settings> {
 	if (!options.fresh && cache && Date.now() - cache.at < 30_000) return cache.value;
-	const value = await settingsCli().json<Settings>(["settings", ...(sessionToken ? ["--token", sessionToken] : [])], { signal });
+	const value = await settingsCli().json<Settings>(["settings", ...(sessionToken ? ["--token", sessionToken] : [])], { signal, ...settingsOpts() });
 	cache = { at: Date.now(), value };
 	return value;
 }

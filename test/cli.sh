@@ -253,8 +253,11 @@ grep -q '"confirm"' "$AI_VAULT_DIR/store.json" && bad "settings are readable in 
 # protection, so the attack gains nothing.
 echo '{"vault":{"unlock":"session","hours":8,"confirm":false}}' >"$AI_VAULT_DIR/config.json"
 TKH=$(printf 'correct horse' | env -u AI_VAULT_HOST -u AI_VAULT_HOST_SECRET "$BIN" unlock --password-stdin --json | json token)
+[[ -n "$TKH" ]] && ok "the unlock after a legacy file still mints a token (mode read as time, not session)" || bad "no token: the legacy session mode came through as per-process"
 setting vault.confirm --token "$TKH" >"$TMP/c2"
 [[ "$(setting_value "$TMP/c2")" == "true" ]] && ok "the legacy file's confirm=false did not make it in" || bad "confirm=false was migrated from the file"
+setting vault.unlock --token "$TKH" >"$TMP/c2s"
+[[ "$(setting_value "$TMP/c2s")" == "time" ]] && ok "the legacy file's session is read as time" || bad "session was carried into the store"
 [[ -f "$AI_VAULT_DIR/config.json" ]] && bad "config.json still there" || ok "the legacy file was removed after migration"
 echo '{"vault":{"unlock":"never","hours":8,"confirm":true}}' >"$AI_VAULT_DIR/config.json"
 TKH=$(printf 'correct horse' | env -u AI_VAULT_HOST -u AI_VAULT_HOST_SECRET "$BIN" unlock --password-stdin --json | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["token"] if not d.get("auto") else "")')
@@ -314,10 +317,25 @@ printf 'wrong\n' | env -u AI_VAULT_HOST -u AI_VAULT_HOST_SECRET "$BIN" settings 
 printf 'correct horse\n' | env -u AI_VAULT_HOST -u AI_VAULT_HOST_SECRET "$BIN" settings vault.unlock time --password-stdin --json >"$TMP/e4"
 [[ "$(grep -o '"unlock":"time"' "$TMP/e4" | head -1)" ]] && ok "leaving every with the right password, asked once" || bad "could not leave every"
 printf 'correct horse' | env -u AI_VAULT_HOST -u AI_VAULT_HOST_SECRET "$BIN" unlock --password-stdin --json | python3 -c 'import json,sys;d=json.load(sys.stdin);print("  back to time: token minted:", bool(d.get("token")))'
-# tamper: the plaintext hint only says "ask"; clearing it must not open anything
-printf 'correct horse\n' | env -u AI_VAULT_HOST -u AI_VAULT_HOST_SECRET "$BIN" settings vault.unlock every --password-stdin --json >/dev/null
+# tamper: the plaintext hint only says "ask"; clearing it must not open anything.
+# Enter `every` for real, and prove it took before tampering.
+TKH=$(printf 'correct horse' | env -u AI_VAULT_HOST -u AI_VAULT_HOST_SECRET "$BIN" unlock --password-stdin --json | json token)
+setting vault.unlock every --token "$TKH" >"$TMP/ev"
+grep -q '"unlock": *"every"' "$TMP/ev" && ok "entered every" || bad "could not enter every for the hint test"
+grep -q '"askEvery": *true' "$AI_VAULT_DIR/store.json" && ok "the hint is set" || bad "hint missing in every mode"
+# and back, through the real path (every -> time needs the password once) —
+# BEFORE tampering, since a cleared hint leaves the CLI unable to ask.
+printf 'correct horse\n' | env -u AI_VAULT_HOST -u AI_VAULT_HOST_SECRET "$BIN" settings vault.unlock time --password-stdin --json >"$TMP/back" 2>"$TMP/backerr"
+grep -q '"unlock": *"time"' "$TMP/back" && ok "left every with one password" || bad "could not leave every: $(head -c 160 "$TMP/backerr")"
+# Now the tamper, on a throwaway copy of the store: enter every, clear the hint.
+TKH=$(printf 'correct horse' | env -u AI_VAULT_HOST -u AI_VAULT_HOST_SECRET "$BIN" unlock --password-stdin --json | json token)
+setting vault.unlock every --token "$TKH" >/dev/null
+cp "$AI_VAULT_DIR/store.json" "$TMP/store.bak2"
 python3 -c "import json;p='$AI_VAULT_DIR/store.json';d=json.load(open(p));d.pop('askEvery',None);json.dump(d,open(p,'w'))"
 check "hint cleared: the CLI stops asking and finds no token (nothing lowered)" 5 bash -c "printf 'correct horse\n' | env -u AI_VAULT_HOST -u AI_VAULT_HOST_SECRET '$BIN' list --password-stdin"
+check "hint cleared: a bare call is locked too" 5 bash -c "env -u AI_VAULT_HOST -u AI_VAULT_HOST_SECRET '$BIN' list --json"
+cp "$TMP/store.bak2" "$AI_VAULT_DIR/store.json"
+printf 'correct horse\n' | env -u AI_VAULT_HOST -u AI_VAULT_HOST_SECRET "$BIN" settings vault.unlock time --password-stdin --json >/dev/null
 export AI_VAULT_DIR="$MAIN_DIR" XDG_RUNTIME_DIR="$MAIN_RT"
 
 echo "== rekey (L2) =="
@@ -353,7 +371,10 @@ d = json.load(open(sys.argv[1]))
 assert d["mode"] == "never" and d["auto"] is True, d
 PY
 check "back to session mode" 0 bash -c "printf 'correct horse\n' | env -u AI_VAULT_HOST -u AI_VAULT_HOST_SECRET '$BIN' mode set session --password-stdin --token '$TOKEN_HUMAN' --json"
-check "session mode needs a token again" 5 "$BIN" status
+# No `session` mode any more. Back in `time`, a bare call adopts the unlock
+# that is still on disk (that is what `time` means) — not a lock, not a prompt.
+TKH2=$(printf 'correct horse' | env -u AI_VAULT_HOST -u AI_VAULT_HOST_SECRET "$BIN" unlock --password-stdin --json | json token)
+check "back in time: a bare call adopts the existing unlock" 0 bash -c "env -u AI_VAULT_HOST -u AI_VAULT_HOST_SECRET '$BIN' status --json"
 
 echo "== settings =="
 check "settings prints everything" 0 bash -c "printf 'correct horse\n' | env -u AI_VAULT_HOST -u AI_VAULT_HOST_SECRET '$BIN' settings --password-stdin --token '$TOKEN_HUMAN' --json"

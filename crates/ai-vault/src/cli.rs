@@ -479,6 +479,21 @@ fn master_password_for_call() -> Result<zeroize::Zeroizing<String>, Fault> {
     }
 }
 
+/// The password for a verification: the environment a host passed, then
+/// stdin, then a window. A host that passed nothing is told to ask.
+fn master_password_from(why: &str, password_stdin: bool) -> Result<zeroize::Zeroizing<String>, Fault> {
+    if let Some(PasswordSource::Env(password)) = PASSWORD_SOURCE.get() {
+        return Ok(zeroize::Zeroizing::new(password.clone()));
+    }
+    if password_stdin {
+        return read_password().map(zeroize::Zeroizing::new);
+    }
+    if is_host() {
+        return Err(Fault::NeedsUi("password"));
+    }
+    ask_password(tr("ai-vault · master password", "ai-vault · 主密码"), why).map(zeroize::Zeroizing::new)
+}
+
 fn read_password() -> Result<String, Fault> {
     let line = read_line()?;
     let password = line.trim_end_matches(['\r', '\n']).to_string();
@@ -642,6 +657,33 @@ fn load_session(paths: &Paths, token: Option<&str>) -> Result<Session, Fault> {
     }
     if let Some(auto) = auto_session(paths) {
         return Ok(auto);
+    }
+    // `time` mode: a token another process opened for this store is as good
+    // as one this process opened. They share the store-wide host secret, so
+    // the newest live one verifies here too — which is the whole point of
+    // `time`: a second herdr tab, a subagent or a --restore picks up the
+    // unlock that already exists instead of asking again.
+    if let Some(existing) = session::find_live(paths, &signing_keys(paths)?) {
+        // What is shared is the *unlock*, not the session: the caller gets a
+        // session of its own under the same key — its own token, no grants.
+        // So a subagent still approves its own reads, and `/vault lock` in one
+        // tab locks that tab only, while nobody is asked for the password a
+        // second time.
+        let store = open_store(paths)?;
+        let Some(key) = existing.key() else { return Ok(existing) };
+        let mut own = Session::new(&existing.requester, existing.idle_ms, existing.expires_at, &store, &key);
+        own.kind = existing.kind;
+        let (host, wrap) = signing_keys(paths)?;
+        let signer = match existing.signed_by.as_deref() {
+            Some("host") => host.map(session::Signer::Host),
+            Some("wrap") => wrap.map(session::Signer::Wrap),
+            _ => None,
+        };
+        if let Some(signer) = signer {
+            own.save(paths, &signer)?;
+            return Ok(own);
+        }
+        return Ok(existing);
     }
     // `vault.unlock = every`: no token exists by design. The password comes
     // with the call, opens the store in memory, and leaves with it. The hint
@@ -1046,14 +1088,9 @@ fn settings(
     // The settings live inside the store's ciphertext: reading them needs the
     // store's key, i.e. an unlocked session. That is the whole point — there
     // is no file an agent could edit.
-    // In `every` mode the call brings its own password: it opens the store
-    // for this call and is remembered, so a change that must verify the
-    // master password does not ask for it a second time.
-    let mut every_password: Option<zeroize::Zeroizing<String>> = None;
     let session = load_session(paths, token)?;
     let store = open_store(paths)?;
     let mut config = payload_with(&session, &store)?.config;
-    EVERY_PASSWORD.with(|cell| every_password = cell.borrow().clone());
 
     let Some(raw_key) = key.filter(|k| !k.trim().is_empty()) else {
         let value = settings_value(&config, paths);
@@ -1094,7 +1131,7 @@ fn settings(
                 let payload = payload_with(&session, &store)?;
                 (payload, crypto::Key::new([0u8; 32]))
             } else {
-                verify_master_with(paths, &store, password_stdin, tr("switching the unlock policy", "切换解锁模式"), every_password.as_ref())?
+                verify_master_with(paths, &store, password_stdin, tr("switching the unlock policy", "切换解锁模式"))?
             };
             config.unlock.mode = mode;
             if let Some(hours) = hours {
@@ -1209,22 +1246,22 @@ fn verify_master(
     password_stdin: bool,
     why: &str,
 ) -> Result<(crypto::Payload, crypto::Key), Fault> {
-    verify_master_with(paths, store, password_stdin, why, None)
+    verify_master_with(paths, store, password_stdin, why)
 }
 
-/// The same, able to reuse a password this call already proved (an `every`
-/// session was opened with it moments ago): the user is not asked twice.
+/// Prove the master password. The sources, in order: the password an `every`
+/// call was opened with (already proven, never asked twice), `AI_VAULT_PASSWORD`
+/// from a host that asked in its own UI, `--password-stdin`, then a window.
 fn verify_master_with(
     paths: &Paths,
     store: &crypto::StoreFile,
     password_stdin: bool,
     why: &str,
-    proven: Option<&zeroize::Zeroizing<String>>,
 ) -> Result<(crypto::Payload, crypto::Key), Fault> {
-    let password = match proven {
-        Some(password) => password.clone(),
-        None if password_stdin => zeroize::Zeroizing::new(read_password()?),
-        None => zeroize::Zeroizing::new(ask_password(tr("ai-vault · master password", "ai-vault · 主密码"), why)?),
+    let every = EVERY_PASSWORD.with(|cell| cell.borrow().clone());
+    let password = match every {
+        Some(password) => password,
+        None => master_password_from(why, password_stdin)?,
     };
     crypto::open_with_passphrase(store, &password).map_err(|e| match e {
         crypto::OpenError::WrongPassword => {
@@ -1320,6 +1357,10 @@ fn status(paths: &Paths, out: &Out, token: Option<String>) -> Outcome {
     let value = json!({
         "ok": true,
         "unlocked": true,
+        // The session this call ran under: when the caller came without a
+        // token and adopted (or was given) one, this is how it learns the
+        // token to sign its relayed approvals with.
+        "token": if session.kind == session::SessionKind::Auto { None } else { Some(session.token.clone()) },
         "items": items.len(),
         "requester": session.requester,
         "idleMs": session.idle_ms,

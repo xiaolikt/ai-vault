@@ -1,6 +1,6 @@
 {
 	"name": "@xiaolikt/ai-vault",
-	"version": "0.14.0",
+	"version": "0.14.1",
 	"description": "One machine-wide encrypted secret store for AI coding agents: the ai-vault Rust CLI (npm-installable, Linux/macOS/Windows) plus the pi-ai-vault extension for pi and omp.",
 	"repository": {
 		"type": "git",
@@ -33,11 +33,11 @@
 		"access": "public"
 	},
 	"optionalDependencies": {
-		"@xiaolikt/ai-vault-linux-x64": "0.14.0",
-		"@xiaolikt/ai-vault-linux-arm64": "0.14.0",
-		"@xiaolikt/ai-vault-win32-x64": "0.14.0",
-		"@xiaolikt/ai-vault-darwin-arm64": "0.14.0",
-		"@xiaolikt/ai-vault-darwin-x64": "0.14.0"
+		"@xiaolikt/ai-vault-linux-x64": "0.14.1",
+		"@xiaolikt/ai-vault-linux-arm64": "0.14.1",
+		"@xiaolikt/ai-vault-win32-x64": "0.14.1",
+		"@xiaolikt/ai-vault-darwin-arm64": "0.14.1",
+		"@xiaolikt/ai-vault-darwin-x64": "0.14.1"
 	},
 	"files": [
 		"bin",

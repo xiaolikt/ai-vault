@@ -105,7 +105,7 @@ test("a subagent has its own session: the parent's grant is not inherited", asyn
 	assert.equal(prompts("--question"), before + 1, "the subagent needs its own approval");
 });
 
-test("/new drops only the binding that switched", async () => {
+test("/new drops the binding's own session and grants, not the machine-wide unlock", async () => {
 	const a = bind(aiVault, true);
 	const b = bind(aiVault, true);
 	const ac = makeCtx({ sessionId: "11111111-0000-4000-8000-000000000001" }).ctx;
@@ -119,12 +119,14 @@ test("/new drops only the binding that switched", async () => {
 
 	answers.master(dir, PW);
 	const before = masterPrompts();
+	// `time` mode: the unlock is the machine's, so the switched binding picks
+	// it back up without a password — only its own session and grants are gone.
 	assert.equal((await a.tool("vault_list", {}, ac)).isError, undefined);
-	assert.equal(masterPrompts(), before + 1, "the switched binding unlocks again");
+	assert.equal(masterPrompts(), before, "/new does not ask for the password again");
 
 	const untouched = await b.tool("vault_list", {}, bc);
 	assert.equal(untouched.isError, undefined);
-	assert.equal(masterPrompts(), before + 1, "the other binding keeps its token");
+	assert.equal(masterPrompts(), before, "the other binding keeps its token");
 });
 
 test("a missing entry names what is available", async () => {
@@ -482,5 +484,41 @@ test("every mode: each call asks for the master password, nothing that opens the
 			if (v === undefined) delete process.env[k];
 			else process.env[k] = v;
 		}
+	}
+});
+
+test("time mode: a second process with the store's secret adopts an existing unlock; one without it does not", async () => {
+	// The whole point of `time`: tab A unlocks, tab B (a fresh process, no
+	// token) reads without asking. droid's review found this was never true —
+	// the shared secret only let a token be *verified*, never *found*.
+	const { mkdtempSync, readdirSync } = await import("node:fs");
+	const { join } = await import("node:path");
+	const { spawnSync } = await import("node:child_process");
+	const box = mkdtempSync(join(process.env.TMPDIR ?? "/tmp", "ai-vault-time-"));
+	const store = join(box, "store");
+	const runtime = join(box, "runtime");
+	const bin = process.env.AI_VAULT_BIN;
+	const secret = "a".repeat(64);
+	const asHost = (secret) => ({ ...process.env, AI_VAULT_DIR: store, XDG_RUNTIME_DIR: runtime, AI_VAULT_HOST: "1", AI_VAULT_HOST_SECRET: secret });
+	const run = (env, args, input) => spawnSync(bin, args, { input, env, encoding: "utf8" });
+	const { forgetSettings } = await import("../packages/pi-ai-vault/src/settings.ts");
+	forgetSettings();
+	try {
+		assert.equal(run(asHost(secret), ["init", "--password-stdin", "--json"], `${PW}\n`).status, 0);
+		const token = JSON.parse(run(asHost(secret), ["unlock", "--password-stdin", "--json"], `${PW}\n`).stdout).token;
+		assert.equal(run(asHost(secret), ["add", "--name", "Shared", "--username", "u", "--password-stdin", "--yes", "--token", token], "shared-pw\n").status, 0);
+		assert.ok(readdirSync(join(runtime, "ai-vault", "sessions")).length >= 1, "an unlock is on disk");
+		// Tab B: the same store secret, no token, a fresh process.
+		const adopted = run(asHost(secret), ["get", "Shared", "--json"]);
+		assert.equal(adopted.status, 0, adopted.stderr);
+		assert.equal(JSON.parse(adopted.stdout).password, "shared-pw");
+		// A process without the secret is refused, token or not.
+		assert.equal(run(asHost("0".repeat(64)), ["list", "--json"]).status, 5);
+		assert.equal(run(asHost("0".repeat(64)), ["status", "--token", token, "--json"]).status, 5);
+		// A human (the wrap key) cannot adopt a host's session either.
+		const human = { ...process.env, AI_VAULT_DIR: store, XDG_RUNTIME_DIR: runtime, AI_VAULT_HOST: "", AI_VAULT_HOST_SECRET: "" };
+		assert.equal(run(human, ["list", "--json"]).status, 5);
+	} finally {
+		forgetSettings();
 	}
 });

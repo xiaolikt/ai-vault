@@ -287,6 +287,38 @@ pub fn load(paths: &Paths, token: &str, host_secret: Option<&str>, wrap_key: Opt
     Ok(session)
 }
 
+/// The newest live token of this store that the caller can verify — one
+/// opened by any process, since they all sign under the store-wide host
+/// secret (or, for a human at a terminal, the wrap key). `time` mode's
+/// cross-process unlock rests on this: a call without a token adopts an
+/// existing one rather than asking for the password again.
+pub fn find_live(paths: &Paths, keys: &(Option<String>, Option<String>)) -> Option<Session> {
+    let current = crypto::read_store(&paths.store()).ok().flatten().map(|store| crypto::store_id(&store))?;
+    let now = now_ms();
+    let mut best: Option<Session> = None;
+    if let Ok(entries) = fs::read_dir(paths.sessions()) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(&path) else { continue };
+            let Ok(session) = serde_json::from_str::<Session>(&text) else { continue };
+            if session.store_id != current || session.expired(now) || session.kind == SessionKind::Every {
+                continue;
+            }
+            if !session.verifies(keys.0.as_deref(), keys.1.as_deref()) {
+                continue;
+            }
+            let newer = best.as_ref().map_or(true, |b| session.last_active > b.last_active);
+            if newer {
+                best = Some(session);
+            }
+        }
+    }
+    best
+}
+
 pub fn delete(paths: &Paths, token: &str) -> bool {
     fs::remove_file(paths.session_file(token)).is_ok()
 }

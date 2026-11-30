@@ -330,10 +330,18 @@ or `time` towards `never` costs the master password; moving towards `every`
 is free. Switching to `every` deletes every live token of the store at once.
 
 **Why one unlock serves every tab.** Every pi/omp process on the machine
-shares one store-wide host secret (`~/.ai-vault/.host`, 0600), so a session
-opened in one process is usable in the next. The secret is protected by
-exactly what protects the store and its wrap key, the user's home directory;
-a token found on disk is still refused without it.
+shares one store-wide host secret (`~/.ai-vault/.host`, 0600). A call that
+comes without a token looks for a live session of this store that it can
+verify under that secret, and — in `time` mode — **adopts the unlock**: it
+gets a session of its own under the same key (its own token, no grants), so
+the password is not asked again while any tab still holds an unlock, yet a
+subagent still approves its own reads and `/vault lock` still locks only the
+tab that ran it. A process without the secret — a stolen token, another
+user — is refused; a human at a terminal (the wrap key) cannot adopt a
+host's session either. The secret is protected by exactly what protects the
+store and its wrap key, the user's home directory.
+
+In `every` mode there is nothing to adopt: every call brings its password.
 
 **`every` and the plaintext hint.** The settings live inside the ciphertext,
 but the CLI must know to *ask* before it can read them. So the file header

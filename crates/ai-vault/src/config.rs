@@ -91,7 +91,7 @@ impl ImportPolicy {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize)]
 pub struct UnlockPolicy {
     pub mode: UnlockMode,
     /// `Time` mode only: hours between password prompts.
@@ -108,6 +108,29 @@ pub struct UnlockPolicy {
 
 fn default_confirm() -> bool {
     false
+}
+
+/// The store's own policy reads its mode the way the settings command does:
+/// `session` — the mode that was removed — is `time`, so a legacy file or an
+/// older ciphertext cannot carry a per-process policy back to life.
+impl<'de> Deserialize<'de> for UnlockPolicy {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            #[serde(default)]
+            mode: Option<UnlockMode>,
+            #[serde(default = "default_hours")]
+            hours: i64,
+            #[serde(default = "default_confirm")]
+            confirm: bool,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        let mode = raw
+            .mode
+            .map(|m| if m == UnlockMode::Session { UnlockMode::Time } else { m })
+            .unwrap_or(UnlockMode::Time);
+        Ok(UnlockPolicy { mode, hours: raw.hours, confirm: raw.confirm })
+    }
 }
 
 /// The store's own default: an afternoon's work without asking again.
@@ -127,20 +150,38 @@ impl Default for UnlockPolicy {
 }
 
 /// How a third-party CLI's credential is kept on disk.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize)]
 pub struct StorePolicy {
     /// `never` keeps the credential in the store directory (sealed), so the
     /// CLI needs no keychain or password; `time` does the same with a
     /// deadline; `session` (default) leaves it in the CLI's own keychain.
-    #[serde(default = "default_bw_mode")]
     pub unlock: UnlockMode,
-    #[serde(default = "default_key_hours")]
     pub hours: i64,
 }
 
 impl Default for StorePolicy {
     fn default() -> Self {
         StorePolicy { unlock: default_bw_mode(), hours: default_key_hours() }
+    }
+}
+
+/// The Bitwarden and Ente keys have no `every`. A file that says otherwise is
+/// not accepted as "keep it forever", which is what a plain `UnlockMode`
+/// would have made of it: the whole entry falls back to the default.
+impl<'de> Deserialize<'de> for StorePolicy {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            #[serde(default = "default_bw_mode")]
+            unlock: UnlockMode,
+            #[serde(default = "default_key_hours")]
+            hours: i64,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        if raw.unlock == UnlockMode::Every {
+            return Err(serde::de::Error::custom("`every` is not a mode for the Bitwarden and Ente keys (never, time or session)"));
+        }
+        Ok(StorePolicy { unlock: raw.unlock, hours: raw.hours })
     }
 }
 
@@ -234,6 +275,14 @@ mod tests {
         assert_eq!(config.bitwarden.store.unlock, UnlockMode::Session);
         assert_eq!(config.ente.unlock, UnlockMode::Session);
         assert_eq!(config.bitwarden.import, ImportPolicy::Ask);
+    }
+
+    #[test]
+    fn the_keys_refuse_every() {
+        let err = serde_json::from_str::<Config>(r#"{"bitwarden":{"unlock":"every","hours":8}}"#);
+        assert!(err.is_err(), "every for a key must not be read as a mode");
+        let ok = serde_json::from_str::<Config>(r#"{"ente":{"unlock":"time","hours":2}}"#).unwrap();
+        assert_eq!(ok.ente.unlock, UnlockMode::Time);
     }
 
     #[test]
