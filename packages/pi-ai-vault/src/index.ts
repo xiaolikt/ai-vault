@@ -954,7 +954,7 @@ function commandHandler(scope: Scope, bw: BwState) {
 					const run = await cli.withPassword(["settings", "vault.confirm", turnOff ? "false" : "true", ...tokenArgs(scope)], () =>
 						promptSecret(dialogs(ctx), tr("ai-vault · master password", "ai-vault · 主密码"), tr("turn off the per-read confirmation", "关闭每次读取的确认窗")),
 					callOpts(scope));
-					
+
 					forgetSettings();
 					const updated = JSON.parse(run.stdout) as Settings;
 					note(
@@ -992,7 +992,7 @@ function commandHandler(scope: Scope, bw: BwState) {
 					const run = await cli.withPassword(["settings", key, value, ...tokenArgs(scope)], () =>
 						promptSecret(dialogs(ctx), tr("ai-vault · master password", "ai-vault · 主密码"), tr("changing the unlock policy needs verification", "改变解锁模式需要验证")),
 					callOpts(scope));
-					
+
 					forgetSettings();
 					const updated = JSON.parse(run.stdout) as Settings;
 					if (key.startsWith("vault.")) await lockNow(scope);
