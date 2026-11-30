@@ -58,6 +58,15 @@ jobs:
           npm install --no-audit --no-fund
           node --import tsx --test tests/windows.test.mjs
 
+      # The --json contract on Linux: every subcommand answers one JSON object.
+      # Three bugs in a row came from that seam and were found by a person, not
+      # by the tests.
+      - name: json contract (linux)
+        if: matrix.pkg == 'linux-x64'
+        env:
+          AI_VAULT_BIN: target/${{ matrix.target }}/release/ai-vault
+        run: bash test/json-contract.sh
+
       - name: stage the npm platform package
         shell: bash
         run: |

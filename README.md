@@ -579,6 +579,7 @@ may *use* passwords but cannot *get around you* to take them.
 
 ```bash
 cargo test                  # Rust unit tests (store, crypto format, import mapping)
+npm run test:json           # the --json contract: every subcommand answers one JSON object
 npm test                    # builds the CLI, then runs the extension tests (real CLI + mock zenity/ente)
 npm run test:npm            # pack tarballs, install into a throwaway prefix, run the shim and exit codes
 npm run test:cli            # the binary alone: headless exit-code contract, encryption at rest, audit
@@ -596,6 +597,7 @@ packages/pi-ai-vault/  the npm package pi-ai-vault: src/ = index.ts (tools/comma
                        settings.ts ente.ts bitwarden.ts prompt.ts host.ts import-map.ts scrub.ts
 test/cli.sh            binary-level integration tests
 test/npm.sh            npm pack/install/forwarding tests
+test/json-contract.sh 每型
 ```
 
 ## License

@@ -209,6 +209,9 @@ enum Cmd {
         name: String,
         #[arg(long, value_name = "MIN")]
         minutes: Option<i64>,
+        /// Read the master password from stdin (it is a standing approval)
+        #[arg(long)]
+        password_stdin: bool,
         #[arg(long, env = "AI_VAULT_TOKEN")]
         token: Option<String>,
     },
@@ -388,7 +391,7 @@ fn dispatch(cmd: Cmd, paths: &Paths, json: bool) -> Outcome {
         }
         Cmd::Save { token, file, yes } => save(paths, &out, token, file, yes),
         Cmd::Remove { name, yes, token } => remove(paths, &out, token, &name, yes),
-        Cmd::Grant { name, minutes, token } => grant(paths, &out, token, &name, minutes),
+        Cmd::Grant { name, minutes, password_stdin, token } => grant(paths, &out, token, &name, minutes, password_stdin),
         Cmd::Revoke { name, all, token } => revoke(paths, &out, token, name.as_deref(), all),
         Cmd::Audit { n } => audit_entries(paths, &out, n),
         Cmd::Import { file, yes, token } => import_file(paths, &out, token, &file, yes),
@@ -1299,21 +1302,18 @@ fn mode(
     // the work is delegated, the printing is not, so a caller reads one shape
     // for both actions.
     let quiet = Out::silent(out.json);
-    let policy = match action.trim() {
-        "" | "get" | "status" => {
-            settings(paths, &quiet, token, Some("vault.unlock"), None, None, password_stdin)?;
-            let session = load_session(paths, token)?;
-            let store = open_store(paths)?;
-            payload_with(&session, &store)?.config.unlock
-        }
-        "set" => {
-            settings(paths, &quiet, token, Some("vault.unlock"), value, hours, password_stdin)?;
-            let session = load_session(paths, token)?;
-            let store = open_store(paths)?;
-            payload_with(&session, &store)?.config.unlock
-        }
+    // The session is taken *before* the change: switching to `every` deletes
+    // every token of the store, including the one this call came in on, and a
+    // re-read afterwards would find nothing. The in-memory session keeps its
+    // key, which is all reading the answer back needs.
+    let session = load_session(paths, token)?;
+    match action.trim() {
+        "" | "get" | "status" => settings(paths, &quiet, token, Some("vault.unlock"), None, None, password_stdin)?,
+        "set" => settings(paths, &quiet, token, Some("vault.unlock"), value, hours, password_stdin)?,
         other => return Err(Fault::Usage(format!("unknown mode action \"{other}\""))),
     };
+    let store = open_store(paths)?;
+    let policy = payload_with(&session, &store)?.config.unlock;
     let auto = paths.auto_session().exists();
     out.value(
         json!({ "ok": true, "mode": policy.mode.as_str(), "hours": policy.hours, "auto": auto }),
@@ -1923,23 +1923,14 @@ fn remove(paths: &Paths, out: &Out, token: Option<String>, name: &str, yes: bool
 /// costs the master password — the same as changing the unlock mode. The
 /// interactive `/vault grant` asks through the window; a non-host caller
 /// without the password cannot mint one.
-fn grant(paths: &Paths, out: &Out, token: Option<String>, name: &str, minutes: Option<i64>) -> Outcome {
+fn grant(paths: &Paths, out: &Out, token: Option<String>, name: &str, minutes: Option<i64>, password_stdin: bool) -> Outcome {
     let mut session = load_session(paths, token.as_deref())?;
     let store = open_store(paths)?;
     {
-        // Only the host may use --password-stdin here (it just asked the user);
-        // anyone else gets the window.
-        let password = if is_host() {
-            read_password()?
-        } else {
-            ask_password(tr("ai-vault · grant read", "ai-vault · 授权读取"), tr("master password (lets one entry be read without confirmation)", "主密码（给一条条目免确认读取）"))?
-        };
-        if let Err(e) = crypto::open_with_passphrase(&store, &password) {
-            return Err(match e {
-                crypto::OpenError::WrongPassword => Fault::Auth("wrong master password".into()),
-                crypto::OpenError::Broken(message) => Fault::Error(message),
-            });
-        }
+        // The same chooser every other password check uses: this call's proof,
+        // AI_VAULT_PASSWORD, --password-stdin, then the window. (It used to be
+        // its own: --password-stdin was ignored unless a host was asking.)
+        verify_master(paths, &store, password_stdin, tr("master password (lets one entry be read without confirmation)", "主密码（给一条条目免确认读取）"))?;
     }
     let items = items_with(&session, &store)?;
     let item = store::find(&items, name).ok_or_else(|| Fault::Error(format!("no such entry: \"{name}\"")))?;

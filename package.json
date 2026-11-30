@@ -1,6 +1,6 @@
 {
 	"name": "@xiaolikt/ai-vault",
-	"version": "0.14.3",
+	"version": "0.14.4",
 	"description": "One machine-wide encrypted secret store for AI coding agents: the ai-vault Rust CLI (npm-installable, Linux/macOS/Windows) plus the pi-ai-vault extension for pi and omp.",
 	"repository": {
 		"type": "git",
@@ -33,11 +33,11 @@
 		"access": "public"
 	},
 	"optionalDependencies": {
-		"@xiaolikt/ai-vault-linux-x64": "0.14.3",
-		"@xiaolikt/ai-vault-linux-arm64": "0.14.3",
-		"@xiaolikt/ai-vault-win32-x64": "0.14.3",
-		"@xiaolikt/ai-vault-darwin-arm64": "0.14.3",
-		"@xiaolikt/ai-vault-darwin-x64": "0.14.3"
+		"@xiaolikt/ai-vault-linux-x64": "0.14.4",
+		"@xiaolikt/ai-vault-linux-arm64": "0.14.4",
+		"@xiaolikt/ai-vault-win32-x64": "0.14.4",
+		"@xiaolikt/ai-vault-darwin-arm64": "0.14.4",
+		"@xiaolikt/ai-vault-darwin-x64": "0.14.4"
 	},
 	"files": [
 		"bin",
@@ -60,7 +60,8 @@
 		"test:npm": "bash test/npm.sh",
 		"test:cargo": "cargo test",
 		"test:smoke": "bash test/smoke.sh",
-		"typecheck": "tsc --noEmit"
+		"typecheck": "tsc --noEmit",
+		"test:json": "bash test/json-contract.sh"
 	},
 	"peerDependencies": {
 		"@earendil-works/pi-coding-agent": "^1.5.0",

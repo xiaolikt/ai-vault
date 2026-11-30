@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+# The --json contract, one command at a time.
+#
+# Every subcommand of ai-vault is called by something that parses its output:
+# the pi/omp extension, a script, the tests. Three bugs in a row came from that
+# seam — a token left out, `--json` left out (so the answer was human text),
+# and a command answering in two shapes. Each was found by a person in a real
+# session, not by the tests.
+#
+# So: for every subcommand, with --json, stdout must be exactly one JSON
+# object and nothing else. Not two objects (a command printing twice), not
+# human text, not empty. Failures may write to stderr; stdout stays clean.
+#
+#   bash test/json-contract.sh
+set -uo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+BIN="${AI_VAULT_BIN:-$ROOT/target/release/ai-vault}"
+[[ -x "$BIN" ]] || { echo "no binary at $BIN — run: cargo build --release" >&2; exit 2; }
+
+TMP="$(mktemp -d "/tmp/ai-vault-json.XXXXXX")"
+trap 'rm -rf "$TMP"' EXIT
+export AI_VAULT_DIR="$TMP/store"
+export XDG_RUNTIME_DIR="$TMP/runtime"
+mkdir -p "$XDG_RUNTIME_DIR"
+unset DISPLAY WAYLAND_DISPLAY AI_VAULT_HOST AI_VAULT_HOST_SECRET AI_VAULT_PASSWORD
+PW='correct horse'
+TOKEN=""
+
+# The validator: exactly one JSON object, nothing after it.
+cat >"$TMP/validate.py" <<'PY'
+import json, sys
+text = open(sys.argv[1], "rb").read().decode("utf-8")
+obj, end = json.JSONDecoder().raw_decode(text)
+assert isinstance(obj, dict), f"not an object: {type(obj).__name__}"
+rest = text[end:].strip()
+assert rest == "", f"a second value after the object: {rest[:60]!r}"
+PY
+
+PASS=0
+FAIL=0
+ok() { printf '  PASS %s\n' "$*"; PASS=$((PASS + 1)); }
+bad() { printf '  FAIL %s\n' "$*"; FAIL=$((FAIL + 1)); }
+
+# The whole point: one object, nothing after it.
+check_json() {
+	local what="$1"
+	shift
+	"$@" >"$TMP/out" 2>"$TMP/err"
+	local code=$?
+	if [[ $code -ne 0 ]]; then
+		# 3 = needs-ui, 4 = user denied, 5 = locked: all legitimate answers
+		# when no window can open. stdout must still be empty, not half an object.
+		if [[ -s "$TMP/out" ]]; then
+			bad "$what: exited $code but wrote to stdout: $(head -c 120 "$TMP/out")"
+			return
+		fi
+		ok "$what (exit $code, stdout clean)"
+		return
+	fi
+	if python3 "$TMP/validate.py" "$TMP/out" 2>"$TMP/verr"; then
+		ok "$what"
+	else
+		bad "$what: $(head -c 120 "$TMP/verr") — stdout: $(head -c 120 "$TMP/out")"
+	fi
+}
+
+with_pw() { printf '%s\n' "$PW"; }
+
+echo "== a fresh store =="
+check_json "init --json" bash -c "printf '%s\n' '$PW' | '$BIN' init --password-stdin --json"
+TOKEN=$(with_pw | "$BIN" unlock --password-stdin --json | python3 -c 'import json,sys;print(json.load(sys.stdin)["token"])')
+check_json "unlock --json" bash -c "with_pw() { printf '%s\n' '$PW'; }; with_pw | '$BIN' unlock --password-stdin --json"
+check_json "path --json" "$BIN" path --json
+check_json "doctor --json" "$BIN" doctor --json
+check_json "status --json" "$BIN" status --token "$TOKEN" --json
+check_json "list --json (empty)" "$BIN" list --token "$TOKEN" --json
+
+echo "== entries =="
+# `get` needs no window with the per-read confirmation off (which costs a password).
+check_json "settings vault.confirm false --json" bash -c "printf '%s\n' '$PW' | '$BIN' settings vault.confirm false --password-stdin --token '$TOKEN' --json"
+check_json "add --json" bash -c "printf 'S3CRET\n' | '$BIN' add --name GitHub --username u --password-stdin --yes --token '$TOKEN' --json"
+check_json "list --json" "$BIN" list --token "$TOKEN" --json
+check_json "get --json" "$BIN" get GitHub --token "$TOKEN" --json
+check_json "save --json" bash -c "printf '[{\"name\":\"Saved\",\"password\":\"p\"}]' | '$BIN' save --yes --token '$TOKEN' --json"
+check_json "grant --json" bash -c "printf '%s\n' '$PW' | '$BIN' grant Saved --token '$TOKEN' --password-stdin --json"
+check_json "revoke --json" "$BIN" revoke Saved --token "$TOKEN" --json
+check_json "remove --json" "$BIN" remove Saved --yes --token "$TOKEN" --json
+check_json "audit --json" "$BIN" audit --json
+
+echo "== settings and mode (the shapes that broke) =="
+check_json "settings --json (all)" "$BIN" settings --token "$TOKEN" --json
+check_json "settings KEY --json" "$BIN" settings vault.unlock --token "$TOKEN" --json
+check_json "settings KEY VAL --json" bash -c "printf '%s\n' '$PW' | '$BIN' settings bitwarden.import never --password-stdin --token '$TOKEN' --json"
+check_json "mode --json (get)" "$BIN" mode --token "$TOKEN" --json
+check_json "mode set --json" bash -c "printf '%s\n' '$PW' | '$BIN' mode set time --hours 6 --password-stdin --token '$TOKEN' --json"
+# Both must carry the same keys: the extension reads one shape for either.
+python3 - "$BIN" "$TOKEN" "$TMP" <<'PY' && ok "mode get and mode set answer with the same keys" || bad "mode answers differ between get and set"
+import json, subprocess, sys
+bin_, token, tmp = sys.argv[1:4]
+get = json.loads(subprocess.run([bin_, "mode", "--token", token, "--json"], capture_output=True, text=True).stdout)
+set_ = json.loads(subprocess.run([bin_, "mode", "set", "time", "--password-stdin", "--token", token, "--json"],
+                                 input="correct horse\n", capture_output=True, text=True).stdout)
+assert set(get) == set(set_), f"get {sorted(get)} vs set {sorted(set_)}"
+for k in ("mode", "hours", "auto"):
+    assert k in get and k in set_, k
+PY
+
+echo "== the sealed session keys =="
+check_json "settings bitwarden.unlock never --json" bash -c "printf '%s\n' '$PW' | '$BIN' settings bitwarden.unlock never --password-stdin --token '$TOKEN' --json"
+check_json "bw-session put --json" bash -c "printf 'GOOD' | '$BIN' bw-session put --token '$TOKEN' --json"
+check_json "bw-session get --json" "$BIN" bw-session get --json
+check_json "bw-session clear --json" "$BIN" bw-session clear --json
+check_json "settings ente.unlock never --json" bash -c "printf '%s\n' '$PW' | '$BIN' settings ente.unlock never --password-stdin --token '$TOKEN' --json"
+check_json "ente-session put --json" bash -c "printf 'EK' | '$BIN' ente-session put --token '$TOKEN' --json"
+check_json "ente-session get --json" "$BIN" ente-session get --json
+check_json "ente-session clear --json" "$BIN" ente-session clear --json
+printf '%s\n' "$PW" | "$BIN" settings bitwarden.unlock session --password-stdin --token "$TOKEN" --json >/dev/null
+printf '%s\n' "$PW" | "$BIN" settings ente.unlock session --password-stdin --token "$TOKEN" --json >/dev/null
+
+echo "== import, rekey, lock =="
+cat >"$TMP/export.json" <<'JSON'
+{ "items": [ { "id": "x", "name": "Imported", "login": { "password": "p" } } ] }
+JSON
+check_json "import --json" "$BIN" import "$TMP/export.json" --yes --token "$TOKEN" --json
+check_json "rekey --json" bash -c "printf '%s\n' '$PW' | '$BIN' rekey --password-stdin --json"
+TOKEN=$(with_pw | "$BIN" unlock --password-stdin --json | python3 -c 'import json,sys;print(json.load(sys.stdin)["token"])')
+check_json "lock --json" "$BIN" lock --token "$TOKEN" --json
+
+echo "== the failures stay JSON-clean =="
+# A wrong password, a missing entry, a locked vault: stderr may say it, stdout
+# must not carry half an object.
+check_json "unlock with a wrong password" bash -c "printf 'nope-nope-nope\n' | '$BIN' unlock --password-stdin --json"
+TOKEN=$(with_pw | "$BIN" unlock --password-stdin --json | python3 -c 'import json,sys;print(json.load(sys.stdin)["token"])')
+check_json "get a missing entry" "$BIN" get NoSuchEntry --token "$TOKEN" --json
+check_json "list while locked" "$BIN" list --token "0000000000000000000000000000000" --json
+
+echo "== every mode: no token, a password per call =="
+TOKEN=$(with_pw | "$BIN" unlock --password-stdin --json | python3 -c 'import json,sys;print(json.load(sys.stdin)["token"])')
+check_json "mode set every --json" bash -c "printf '%s\n' '$PW' | '$BIN' mode set every --password-stdin --token '$TOKEN' --json"
+check_json "status --json (password on the call)" bash -c "AI_VAULT_PASSWORD='$PW' '$BIN' status --json"
+check_json "list --json (password on the call)" bash -c "AI_VAULT_PASSWORD='$PW' '$BIN' list --json"
+check_json "status --json (no password -> needs-ui)" "$BIN" status --json
+
+printf '\nRESULT: %d passed, %d failed\n' "$PASS" "$FAIL"
+[[ "$FAIL" -eq 0 ]]
