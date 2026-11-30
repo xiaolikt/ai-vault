@@ -427,3 +427,60 @@ test("by default a read after unlock opens no window: the unlock is the approval
 	assert.match(audit, /"event":"read_allow","item":"DefaultRead"/, "the read is still audited");
 	assert.match(audit, /"reason":"confirm-off"/, "and says the window was off");
 });
+
+test("every mode: each call asks for the master password, nothing that opens the store is kept", async () => {
+	// Fully isolated: its own mock state (zenity answers), store and runtime,
+	// so the other tests' windows and tokens cannot leak in or be counted.
+	const { mkdtempSync, readdirSync, existsSync, readFileSync } = await import("node:fs");
+	const { join } = await import("node:path");
+	const { spawnSync } = await import("node:child_process");
+	const box = mkdtempSync(join(process.env.TMPDIR ?? "/tmp", "ai-vault-every-"));
+	const store = join(box, "store");
+	const runtime = join(box, "runtime");
+	const saved = { AI_VAULT_DIR: process.env.AI_VAULT_DIR, XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR, OMP_VAULT_MOCK: process.env.OMP_VAULT_MOCK };
+	mkdtempSync(join(box, "x")); // no-op keep
+	process.env.AI_VAULT_DIR = store;
+	process.env.XDG_RUNTIME_DIR = runtime;
+	process.env.OMP_VAULT_MOCK = box;
+	const bin = process.env.AI_VAULT_BIN;
+	const env = { ...process.env, AI_VAULT_HOST: "", AI_VAULT_HOST_SECRET: "", AI_VAULT_PASSWORD: "" };
+	const cli = (args, input) => spawnSync(bin, args, { input, env, encoding: "utf8" });
+	const windows = () => (existsSync(join(box, "zenity.log")) ? readFileSync(join(box, "zenity.log"), "utf8").split("\n").filter((l) => l.includes("--password")) : []);
+	try {
+		const { forgetSettings } = await import("../packages/pi-ai-vault/src/settings.ts");
+		forgetSettings();
+		answers.master(box, PW, PW);
+		const b = bind(aiVault, true);
+		const ctx = makeCtx().ctx;
+		await b.cmd("init", ctx);
+		answers.questions(box, "y");
+		answers.entries(box, "u");
+		answers.entryPassword(box, "every-pw");
+		await b.cmd("add EveryRead", ctx);
+		assert.equal(readdirSync(join(runtime, "ai-vault", "sessions")).length, 1, "time mode: one token on disk");
+
+		// Switch the store to `every` (the strict direction: no password needed).
+		const token = JSON.parse(cli(["unlock", "--password-stdin", "--json"], `${PW}\n`).stdout).token;
+		const switched = cli(["settings", "vault.unlock", "every", "--token", token, "--json"]);
+		assert.equal(switched.status, 0, switched.stderr);
+		assert.equal(readdirSync(join(runtime, "ai-vault", "sessions")).length, 0, "every token of the store is gone");
+		assert.equal(existsSync(join(store, "agent.session.json")), false, "no machine session either");
+		forgetSettings();
+
+		// Two reads, two master-password windows, no Allow, nothing on disk after.
+		answers.master(box, PW, PW);
+		const before = windows().length;
+		const first = await b.tool("vault_get", { name: "EveryRead" }, ctx);
+		assert.equal(first.isError, undefined, textOf(first));
+		const second = await b.tool("vault_get", { name: "EveryRead" }, ctx);
+		assert.equal(second.isError, undefined, textOf(second));
+		assert.equal(windows().length - before, 2, "one master-password window per call");
+		assert.match(textOf(second), /every-pw/);
+		assert.equal(readdirSync(join(runtime, "ai-vault", "sessions")).length, 0, "still nothing on disk");
+	} finally {
+		for (const [k, v] of Object.entries(saved)) {
+			if (v === undefined) delete process.env[k];
+			else process.env[k] = v;
+		}
+	}
+});

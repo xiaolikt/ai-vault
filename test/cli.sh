@@ -259,7 +259,7 @@ setting vault.confirm --token "$TKH" >"$TMP/c2"
 echo '{"vault":{"unlock":"never","hours":8,"confirm":true}}' >"$AI_VAULT_DIR/config.json"
 TKH=$(printf 'correct horse' | env -u AI_VAULT_HOST -u AI_VAULT_HOST_SECRET "$BIN" unlock --password-stdin --json | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["token"] if not d.get("auto") else "")')
 setting vault.unlock --token "$TKH" >"$TMP/c2b"
-[[ "$(setting_value "$TMP/c2b")" == "session" ]] && ok "the legacy file's unlock=never did not make it in either" || bad "unlock=never was migrated from the file"
+[[ "$(setting_value "$TMP/c2b")" == "time" ]] && ok "the legacy file's unlock=never did not make it in either (read as time)" || bad "unlock=never was migrated from the file"
 # Flipping one byte of the store (where the settings now live) is a tamper.
 cp "$AI_VAULT_DIR/store.json" "$TMP/store.bak"
 python3 -c "
@@ -275,6 +275,50 @@ setting vault.confirm --token "$TKH" >"$TMP/c3v"
 setting vault.confirm true --token "$TKH" >"$TMP/c4"
 setting vault.confirm --token "$TKH" >"$TMP/c4v"
 [[ "$(setting_value "$TMP/c4v")" == "true" ]] && ok "turning it back on needs no password" || bad "confirm could not be turned back on"
+
+echo "== every mode =="
+# On its own store, so the main one stays in the mode the later sections expect.
+MAIN_DIR="$AI_VAULT_DIR"; MAIN_RT="$XDG_RUNTIME_DIR"
+export AI_VAULT_DIR="$TMP/store-every" XDG_RUNTIME_DIR="$TMP/runtime-every"
+mkdir -p "$XDG_RUNTIME_DIR"
+printf 'correct horse\n' | env -u AI_VAULT_HOST -u AI_VAULT_HOST_SECRET "$BIN" init --password-stdin --json >/dev/null
+# Still in time mode here: a token opens the store, stdin carries the entry's password.
+TE=$(printf 'correct horse' | env -u AI_VAULT_HOST -u AI_VAULT_HOST_SECRET "$BIN" unlock --password-stdin --json | json token)
+printf 'SECR3T\n' | env -u AI_VAULT_HOST -u AI_VAULT_HOST_SECRET "$BIN" add --name Login --username u --password-stdin --yes --token "$TE" --json >/dev/null
+# The strict end: nothing that opens the store is kept; each call brings the password.
+TH=$(printf 'correct horse' | env -u AI_VAULT_HOST -u AI_VAULT_HOST_SECRET "$BIN" unlock --password-stdin --json | json token)
+setting vault.unlock every --token "$TH" >"$TMP/e0"
+grep -q '"unlock": *"every"' "$TMP/e0" && ok "switched to every" || bad "could not switch to every: $(head -c 120 "$TMP/e0")"
+count_ours() { python3 - "$AI_VAULT_DIR/store.json" "$XDG_RUNTIME_DIR/ai-vault/sessions" <<'PY'
+import json,hashlib,sys,glob,os
+sid=hashlib.sha256(json.load(open(sys.argv[1]))["salt"].encode()).hexdigest()[:24]
+print(sum(1 for f in glob.glob(sys.argv[2]+"/*.json") if (lambda d: d and d.get("storeId")==sid)(json.load(open(f)))))
+PY
+}
+[[ "$(count_ours)" == "0" ]] && ok "every live token of this store is gone" || bad "tokens survived the switch"
+check "the old token is dead" 5 "$BIN" status --token "$TH"
+check "no password -> needs-ui (exit 3)" 3 "$BIN" list
+printf 'correct horse\n' | env -u AI_VAULT_HOST -u AI_VAULT_HOST_SECRET "$BIN" list --password-stdin --json >"$TMP/e1"
+[[ $? -eq 0 ]] && ok "the password with the call opens it" || bad "list with password failed"
+AI_VAULT_PASSWORD='correct horse' env -u AI_VAULT_HOST -u AI_VAULT_HOST_SECRET "$BIN" status --json >"$TMP/e2"
+[[ $? -eq 0 ]] && ok "a host may pass it as AI_VAULT_PASSWORD" || bad "env password failed"
+grep -q '"mode":"every"' "$TMP/e2" && ok "status reports the mode" || bad "mode not reported"
+[[ "$(count_ours)" == "0" ]] && ok "still nothing on disk after two calls" || bad "a call wrote a token"
+printf 'correct horse\n' | env -u AI_VAULT_HOST -u AI_VAULT_HOST_SECRET "$BIN" get Login --password-stdin --json >"$TMP/e3" 2>"$TMP/e3err"
+[[ $? -eq 0 ]] && ok "a read goes through on the call's password" || bad "get failed: $(head -1 "$TMP/e3err")"
+grep -q '"via": *"every"' "$TMP/e3" && ok "labelled via: every" || bad "via is not every"
+printf 'wrong\n' | env -u AI_VAULT_HOST -u AI_VAULT_HOST_SECRET "$BIN" list --password-stdin >/dev/null 2>&1
+[[ $? -eq 5 ]] && ok "a wrong password is an auth error" || bad "wrong password not refused"
+printf 'wrong\n' | env -u AI_VAULT_HOST -u AI_VAULT_HOST_SECRET "$BIN" settings vault.unlock time --password-stdin >/dev/null 2>&1
+[[ $? -eq 5 ]] && ok "leaving every with a wrong password is refused" || bad "left every with a wrong password"
+printf 'correct horse\n' | env -u AI_VAULT_HOST -u AI_VAULT_HOST_SECRET "$BIN" settings vault.unlock time --password-stdin --json >"$TMP/e4"
+[[ "$(grep -o '"unlock":"time"' "$TMP/e4" | head -1)" ]] && ok "leaving every with the right password, asked once" || bad "could not leave every"
+printf 'correct horse' | env -u AI_VAULT_HOST -u AI_VAULT_HOST_SECRET "$BIN" unlock --password-stdin --json | python3 -c 'import json,sys;d=json.load(sys.stdin);print("  back to time: token minted:", bool(d.get("token")))'
+# tamper: the plaintext hint only says "ask"; clearing it must not open anything
+printf 'correct horse\n' | env -u AI_VAULT_HOST -u AI_VAULT_HOST_SECRET "$BIN" settings vault.unlock every --password-stdin --json >/dev/null
+python3 -c "import json;p='$AI_VAULT_DIR/store.json';d=json.load(open(p));d.pop('askEvery',None);json.dump(d,open(p,'w'))"
+check "hint cleared: the CLI stops asking and finds no token (nothing lowered)" 5 bash -c "printf 'correct horse\n' | env -u AI_VAULT_HOST -u AI_VAULT_HOST_SECRET '$BIN' list --password-stdin"
+export AI_VAULT_DIR="$MAIN_DIR" XDG_RUNTIME_DIR="$MAIN_RT"
 
 echo "== rekey (L2) =="
 OLD_N=$(python3 -c "import json;print(json.load(open('$AI_VAULT_DIR/store.json'))['kdf']['N'])")

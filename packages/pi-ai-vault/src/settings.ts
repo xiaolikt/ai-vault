@@ -24,7 +24,7 @@ export interface Settings {
 }
 
 export const DEFAULT_SETTINGS: Settings = {
-	vault: { unlock: "session", hours: 8, confirm: false, auto: false },
+	vault: { unlock: "time", hours: 4, confirm: false, auto: false },
 	bitwarden: { unlock: "session", hours: 8, import: "ask", persisted: false, expiresAt: null },
 	ente: { unlock: "session", hours: 8, persisted: false, expiresAt: null },
 };

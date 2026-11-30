@@ -33,6 +33,14 @@ struct Cli {
     /// Store directory (default: $AI_VAULT_DIR or ~/.ai-vault)
     #[arg(long, global = true, env = "AI_VAULT_DIR", value_name = "DIR")]
     dir: Option<PathBuf>,
+    /// The master password, for `vault.unlock = every` (and for any mode
+    /// instead of a window): read from stdin. One line.
+    #[arg(long, global = true)]
+    password_stdin: bool,
+    /// The master password, for `vault.unlock = every`, passed by a host that
+    /// already asked for it.
+    #[arg(long, global = true, env = "AI_VAULT_PASSWORD", hide_env_values = true)]
+    password: Option<String>,
     /// Machine-readable JSON on stdout
     #[arg(long, global = true)]
     json: bool,
@@ -275,6 +283,15 @@ pub fn run() -> i32 {
         }
     };
     let paths = Paths::resolve(cli.dir.clone());
+    PASSWORD_SOURCE.get_or_init(|| {
+        if let Some(password) = cli.password.as_deref().filter(|p| !p.is_empty()) {
+            PasswordSource::Env(password.to_string())
+        } else if cli.password_stdin {
+            PasswordSource::Stdin
+        } else {
+            PasswordSource::Window
+        }
+    });
     migrate_legacy(&paths);
     // Dead token files (expired, unsigned, from an older store) carry keys
     // that open nothing; drop them on sight rather than after a week.
@@ -423,11 +440,44 @@ fn policy(idle_min: Option<i64>, config: &config::Config) -> (i64, Option<i64>, 
     match policy.mode {
         UnlockMode::Never => (0, None, policy),
         UnlockMode::Time => (0, Some(now + policy.hours.clamp(1, 24 * 90) * 3_600_000), policy),
-        UnlockMode::Session => (0, Some(now + 7 * 24 * 3_600_000), policy),
+        UnlockMode::Session => (0, Some(now + 24 * 3_600_000), policy),
+        // Every: no token is minted at all (see load_session / unlock).
+        UnlockMode::Every => (0, None, policy),
     }
 }
 
 // ---------------------------------------------------------------- input
+
+/// Where the master password for an `every` call comes from. The env var and
+/// the flag are for a host that has already asked the user; a human gets the
+/// window. The password lives for the length of one call and is zeroed after.
+static PASSWORD_SOURCE: std::sync::OnceLock<PasswordSource> = std::sync::OnceLock::new();
+
+enum PasswordSource {
+    Env(String),
+    Stdin,
+    Window,
+}
+
+thread_local! {
+    /// The password an `every` call was opened with, for the one call only:
+    /// a settings change that must verify the master password reuses it
+    /// instead of asking for the same password twice.
+    static EVERY_PASSWORD: std::cell::RefCell<Option<zeroize::Zeroizing<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The master password for this call, in `every` mode. Never written anywhere.
+fn master_password_for_call() -> Result<zeroize::Zeroizing<String>, Fault> {
+    match PASSWORD_SOURCE.get() {
+        Some(PasswordSource::Env(password)) => Ok(zeroize::Zeroizing::new(password.clone())),
+        Some(PasswordSource::Stdin) => read_password().map(zeroize::Zeroizing::new),
+        // A host asks the user in its own UI: tell it to, rather than opening a
+        // window of our own behind the host's back.
+        _ if is_host() => Err(Fault::NeedsUi("password")),
+        _ => ask_password(tr("ai-vault · unlock", "ai-vault · 解锁"), tr("master password (asked on every call)", "主密码（每次调用都会问）"))
+            .map(zeroize::Zeroizing::new),
+    }
+}
 
 fn read_password() -> Result<String, Fault> {
     let line = read_line()?;
@@ -590,13 +640,36 @@ fn load_session(paths: &Paths, token: Option<&str>) -> Result<Session, Fault> {
         let (host, wrap) = signing_keys(paths)?;
         return session::load(paths, token, host.as_deref(), wrap.as_deref()).map_err(Fault::Auth);
     }
-    auto_session(paths).ok_or_else(|| {
-        Fault::Auth("vault is locked (no session token) — unlock first".into())
-    })
+    if let Some(auto) = auto_session(paths) {
+        return Ok(auto);
+    }
+    // `vault.unlock = every`: no token exists by design. The password comes
+    // with the call, opens the store in memory, and leaves with it. The hint
+    // in the file header says to ask; the settings under the key decide.
+    let store = open_store(paths)?;
+    if store.ask_every {
+        let password = master_password_for_call()?;
+        EVERY_PASSWORD.with(|cell| *cell.borrow_mut() = Some(password.clone()));
+        let (payload, key) = crypto::open_with_passphrase(&store, &password).map_err(|e| match e {
+            crypto::OpenError::WrongPassword => {
+                audit::append(&paths.audit(), "every", "unlock_failed", None, Some("bad-password"));
+                Fault::Auth("wrong master password".into())
+            }
+            crypto::OpenError::Broken(message) => Fault::Error(message),
+        })?;
+        // The hint only said "ask"; the settings under the key decide whether
+        // this call is allowed to proceed without a token. A hint set on a
+        // store whose real policy is not `every` is ignored (it asked for
+        // nothing the policy did not already require).
+        if payload.config.unlock.mode != UnlockMode::Every {
+            return Err(Fault::Auth("vault is locked (no session token) — unlock first".into()));
+        }
+        audit::append(&paths.audit(), "every", "unlock", None, Some("every"));
+        return Ok(Session::new("every", 0, None, &store, &key).with_kind(session::SessionKind::Every));
+    }
+    Err(Fault::Auth("vault is locked (no session token) — unlock first".into()))
 }
 
-/// Write a session back where it came from: auto sessions stay machine-wide,
-/// the others stay in the per-agent token file.
 fn persist(paths: &Paths, session: &Session) {
     let auto = session::load_auto(paths)
         .ok()
@@ -674,7 +747,7 @@ fn rekey(paths: &Paths, out: &Out, password_stdin: bool) -> Outcome {
     // will be told to unlock again. The machine session is simply re-minted.
     let _ = session::delete_auto(paths);
     if payload.config.unlock.mode == UnlockMode::Never {
-        let auto = Session::new("rekey", 0, None, &sealed, &new_key);
+        let auto = Session::new("rekey", 0, None, &sealed, &new_key).with_kind(session::SessionKind::Auto);
         session::save_auto(paths, &auto)?;
     }
     audit::append(&paths.audit(), "cli", "rekey", None, Some(&format!("N={}", kdf.n)));
@@ -795,18 +868,25 @@ fn init(paths: &Paths, out: &Out, password_stdin: bool, requester: &str, idle_mi
     session::ensure_session_dir(paths)?;
     let (idle, deadline, policy) = policy(idle_min, &config);
     let session = Session::new(requester, idle, deadline, &sealed, &key);
-    if policy.mode == UnlockMode::Never {
-        session::save_auto(paths, &session)?;
-    } else {
-        let signer = signer(paths)?;
-        session.save(paths, &signer)?;
+    match policy.mode {
+        UnlockMode::Never => {
+            session::save_auto(paths, &session.clone().with_kind(session::SessionKind::Auto))?;
+        }
+        UnlockMode::Every => {
+            // Nothing is kept: every later call brings its own password.
+        }
+        _ => {
+            let signer = signer(paths)?;
+            session.save(paths, &signer)?;
+        }
     }
     audit::append(&paths.audit(), requester, "init", None, None);
     let value = json!({
         "ok": true,
         "path": paths.store(),
-        "token": session.token,
-        "hostSecret": if policy.mode == UnlockMode::Never || !is_host() { None } else { host_secret() },
+        // In `every` there is no token to hand back; the host asks per call.
+        "token": if policy.mode == UnlockMode::Every { None } else { Some(session.token.clone()) },
+        "hostSecret": if matches!(policy.mode, UnlockMode::Never | UnlockMode::Every) || !is_host() { None } else { host_secret() },
         "expiresAt": session.expiry(),
         "items": 0,
         "mode": policy.mode.as_str(),
@@ -850,17 +930,23 @@ fn unlock(paths: &Paths, out: &Out, password_stdin: bool, requester: &str, idle_
     // The host brings its own secret (so the same process can sign later
     // calls); everyone else is signed with the wrap key.
     let session = Session::new(requester, idle, deadline, &store, &key);
-    if policy.mode == UnlockMode::Never {
-        session::save_auto(paths, &session)?;
-    } else {
-        let signer = signer(paths)?;
-        session.save(paths, &signer)?;
+    match policy.mode {
+        UnlockMode::Never => {
+            session::save_auto(paths, &session.clone().with_kind(session::SessionKind::Auto))?;
+        }
+        UnlockMode::Every => {
+            // Nothing is kept: every later call brings its own password.
+        }
+        _ => {
+            let signer = signer(paths)?;
+            session.save(paths, &signer)?;
+        }
     }
     audit::append(&paths.audit(), requester, "unlock", None, Some(policy.mode.as_str()));
     let value = json!({
         "ok": true,
-        "token": session.token,
-        "hostSecret": if policy.mode == UnlockMode::Never || !is_host() { None } else { host_secret() },
+        "token": if policy.mode == UnlockMode::Every { None } else { Some(session.token.clone()) },
+        "hostSecret": if matches!(policy.mode, UnlockMode::Never | UnlockMode::Every) || !is_host() { None } else { host_secret() },
         "expiresAt": session.expiry(),
         "items": items.len(),
         "requester": requester,
@@ -917,7 +1003,7 @@ fn settings_value(config: &config::Config, paths: &Paths) -> serde_json::Value {
 fn settings_human(config: &config::Config, paths: &Paths) -> String {
     let yes_no = |yes: bool| tr(if yes { "yes" } else { "no" }, if yes { "有" } else { "无" });
     [
-        format!("vault.unlock: {}   (never | time | session)", config.unlock.mode.as_str()),
+        format!("vault.unlock: {}   (every | time | never)", config.unlock.mode.as_str()),
         format!("vault.hours: {}{}", config.unlock.hours, tr("   (time mode)", "   (time 模式)")),
         format!(
             "vault.confirm: {}{}",
@@ -960,9 +1046,14 @@ fn settings(
     // The settings live inside the store's ciphertext: reading them needs the
     // store's key, i.e. an unlocked session. That is the whole point — there
     // is no file an agent could edit.
+    // In `every` mode the call brings its own password: it opens the store
+    // for this call and is remembered, so a change that must verify the
+    // master password does not ask for it a second time.
+    let mut every_password: Option<zeroize::Zeroizing<String>> = None;
     let session = load_session(paths, token)?;
     let store = open_store(paths)?;
     let mut config = payload_with(&session, &store)?.config;
+    EVERY_PASSWORD.with(|cell| every_password = cell.borrow().clone());
 
     let Some(raw_key) = key.filter(|k| !k.trim().is_empty()) else {
         let value = settings_value(&config, paths);
@@ -992,10 +1083,19 @@ fn settings(
 
     match key {
         "vault.unlock" => {
-            let mode = UnlockMode::parse(raw_value)
-                .ok_or_else(|| Fault::Usage(format!("unknown mode \"{raw_value}\" — never, time or session")))?;
-            // Changing when the vault opens is a security decision: always verify.
-            let (payload, vault_key) = verify_master(paths, &store, password_stdin, tr("switching the unlock policy", "切换解锁模式"))?;
+            let mode = UnlockMode::parse_store(raw_value)
+                .ok_or_else(|| Fault::Usage(format!("unknown mode \"{raw_value}\" — every, time or never")))?;
+            // Moving away from `every` is the lowering direction (something will
+            // be kept that opens the store without a password): verify.
+            let (payload, vault_key) = if mode == UnlockMode::Every {
+                // `every` promises that nothing on disk opens the store: every
+                // live token goes, including the one this call came in on.
+                session::delete_all_of(paths, &store);
+                let payload = payload_with(&session, &store)?;
+                (payload, crypto::Key::new([0u8; 32]))
+            } else {
+                verify_master_with(paths, &store, password_stdin, tr("switching the unlock policy", "切换解锁模式"), every_password.as_ref())?
+            };
             config.unlock.mode = mode;
             if let Some(hours) = hours {
                 config.unlock.hours = hours.clamp(1, 24 * 90);
@@ -1003,7 +1103,7 @@ fn settings(
             config_write(paths, &session, &config)?;
             session::ensure_session_dir(paths)?;
             if mode == UnlockMode::Never {
-                let auto = Session::new("mode", 0, None, &store, &vault_key);
+                let auto = Session::new("mode", 0, None, &store, &vault_key).with_kind(session::SessionKind::Auto);
                 session::save_auto(paths, &auto)?;
             } else {
                 session::delete_auto(paths);
@@ -1036,7 +1136,8 @@ fn settings(
         }
         "bitwarden.unlock" => {
             let mode = UnlockMode::parse(raw_value)
-                .ok_or_else(|| Fault::Usage(format!("unknown mode \"{raw_value}\" — never, time or session")))?;
+                .filter(|m| *m != UnlockMode::Every)
+                .ok_or_else(|| Fault::Usage(format!("unknown mode \"{raw_value}\" — never, time or session (the Bitwarden and Ente keys have no `every`: their CLI keeps its own session)")))?;
             // Keeping the bw session key on disk is a downgrade of its own.
             if mode != UnlockMode::Session {
                 verify_master(paths, &store, password_stdin, tr("keeping the Bitwarden session on disk", "把 Bitwarden 会话落盘"))?;
@@ -1060,7 +1161,8 @@ fn settings(
         }
         "ente.unlock" => {
             let mode = UnlockMode::parse(raw_value)
-                .ok_or_else(|| Fault::Usage(format!("unknown mode \"{raw_value}\" — never, time or session")))?;
+                .filter(|m| *m != UnlockMode::Every)
+                .ok_or_else(|| Fault::Usage(format!("unknown mode \"{raw_value}\" — never, time or session (the Bitwarden and Ente keys have no `every`: their CLI keeps its own session)")))?;
             if mode != UnlockMode::Session {
                 verify_master(paths, &store, password_stdin, tr("keeping the Ente key on disk", "把 Ente 密钥落盘"))?;
             }
@@ -1107,10 +1209,22 @@ fn verify_master(
     password_stdin: bool,
     why: &str,
 ) -> Result<(crypto::Payload, crypto::Key), Fault> {
-    let password = if password_stdin {
-        read_password()?
-    } else {
-        ask_password(tr("ai-vault · master password", "ai-vault · 主密码"), why)?
+    verify_master_with(paths, store, password_stdin, why, None)
+}
+
+/// The same, able to reuse a password this call already proved (an `every`
+/// session was opened with it moments ago): the user is not asked twice.
+fn verify_master_with(
+    paths: &Paths,
+    store: &crypto::StoreFile,
+    password_stdin: bool,
+    why: &str,
+    proven: Option<&zeroize::Zeroizing<String>>,
+) -> Result<(crypto::Payload, crypto::Key), Fault> {
+    let password = match proven {
+        Some(password) => password.clone(),
+        None if password_stdin => zeroize::Zeroizing::new(read_password()?),
+        None => zeroize::Zeroizing::new(ask_password(tr("ai-vault · master password", "ai-vault · 主密码"), why)?),
     };
     crypto::open_with_passphrase(store, &password).map_err(|e| match e {
         crypto::OpenError::WrongPassword => {
@@ -1312,7 +1426,11 @@ fn get(
     let now = session::now_ms();
     // `never` mode is the "the agent may use these freely" mode: the machine-wide
     // session is the authorization, so no window opens on each read.
-    let auto = token.as_deref().map_or(true, |t| t.trim().is_empty());
+    // Only the `never`-mode machine session *is* the approval. An `every`
+    // session was opened by the password that came with this call, which is
+    // the approval too — but it is a different thing, and is labelled so.
+    let auto = session.kind == session::SessionKind::Auto;
+    let every = session.kind == session::SessionKind::Every;
     // `vault.confirm = false`: the master password that opened this session is
     // the approval. Safe for exactly that reason — a session the extension
     // opened can only exist because the user typed the password (a token the
@@ -1321,6 +1439,9 @@ fn get(
     let no_confirm = payload.config.unlock.confirm == false;
     let via = if auto {
         "no-password"
+    } else if every {
+        audit::append(&paths.audit(), &session.requester, "read_allow", Some(&item.name), Some("every"));
+        "every"
     } else if no_confirm {
         audit::append(&paths.audit(), &session.requester, "read_allow", Some(&item.name), Some("confirm-off"));
         "unlocked-no-confirm"

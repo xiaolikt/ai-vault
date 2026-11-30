@@ -61,6 +61,22 @@ pub struct Session {
     /// the other way.
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "signedBy")]
     pub signed_by: Option<String>,
+    /// How this session may be used. `auto` is the `never`-mode machine
+    /// session: it *is* the approval. `every` was opened by the password that
+    /// came with this call: approved for this call, never written. A token
+    /// session is `normal`. The distinction matters where a read decides
+    /// whether the session itself is the authorization.
+    #[serde(default, rename = "kind")]
+    pub kind: SessionKind,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionKind {
+    #[default]
+    Normal,
+    Auto,
+    Every,
 }
 
 
@@ -117,7 +133,13 @@ impl Session {
             grants: BTreeMap::new(),
             mac: None,
             signed_by: None,
+            kind: SessionKind::Normal,
         }
+    }
+
+    pub fn with_kind(mut self, kind: SessionKind) -> Self {
+        self.kind = kind;
+        self
     }
 
     /// The signer this session was signed with, for writing it back unchanged.
@@ -267,6 +289,26 @@ pub fn load(paths: &Paths, token: &str, host_secret: Option<&str>, wrap_key: Opt
 
 pub fn delete(paths: &Paths, token: &str) -> bool {
     fs::remove_file(paths.session_file(token)).is_ok()
+}
+
+/// Remove every token file of one store (the sessions directory is shared
+/// across stores); the machine-wide session is not touched.
+pub fn delete_all_of(paths: &Paths, store: &crate::crypto::StoreFile) -> usize {
+    let current = crate::crypto::store_id(store);
+    let mut removed = 0;
+    if let Ok(entries) = fs::read_dir(paths.sessions()) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let mine = fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<Session>(&text).ok())
+                .is_some_and(|s| s.store_id == current);
+            if mine && fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
 }
 
 pub fn delete_all(paths: &Paths) -> usize {

@@ -130,10 +130,12 @@ pub fn save(paths: &Paths, kind: Kind, secret: &str, policy: config::StorePolicy
         ));
     }
     let now = now_ms();
+    // The Bitwarden and Ente keys have no `every`: their CLI keeps its own
+    // session, and "ask on every call" is not a thing a bw session can do.
     let expires_at = match policy.unlock {
         UnlockMode::Never => None,
         UnlockMode::Time => Some(now + policy.hours.clamp(1, 24 * 90) * 3_600_000),
-        UnlockMode::Session => None,
+        UnlockMode::Session | UnlockMode::Every => None,
     };
     let wrap = wrap_key(paths)?;
     let stored = Stored { saved_at: now, expires_at, sealed: seal(&wrap, secret)? };

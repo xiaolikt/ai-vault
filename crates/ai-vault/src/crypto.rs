@@ -53,6 +53,14 @@ pub struct StoreFile {
     pub salt: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kdf: Option<Kdf>,
+    /// A plaintext hint that the store's unlock policy is `every`: the CLI
+    /// must ask for the password *before* it can read the policy, which lives
+    /// inside the ciphertext. It is only a prompt to ask — whether a call is
+    /// allowed is still decided by the settings under the key — so editing it
+    /// cannot lower protection: cleared, the CLI finds no token and refuses;
+    /// set, the CLI asks for a password it would not otherwise have asked for.
+    #[serde(default, rename = "askEvery", skip_serializing_if = "std::ops::Not::not")]
+    pub ask_every: bool,
     pub ct: String,
 }
 
@@ -141,6 +149,7 @@ pub fn seal(salt: &[u8], kdf: Kdf, key: &[u8; 32], items: &[Item], config: &crat
         v: 1,
         salt: salt.iter().map(|b| format!("{b:02x}")).collect(),
         kdf: Some(kdf),
+        ask_every: config.unlock.mode == crate::config::UnlockMode::Every,
         ct: B64.encode(blob),
     })
 }
@@ -309,7 +318,7 @@ mod tests {
         let body = cipher.encrypt(Nonce::from_slice(&iv), plain.as_slice()).unwrap();
         let mut blob = iv.to_vec();
         blob.extend_from_slice(&body);
-        let v1 = StoreFile { v: 1, salt: salt.iter().map(|b| format!("{b:02x}")).collect(), kdf: Some(kdf), ct: base64::engine::general_purpose::STANDARD.encode(blob) };
+        let v1 = StoreFile { v: 1, salt: salt.iter().map(|b| format!("{b:02x}")).collect(), kdf: Some(kdf), ask_every: false, ct: base64::engine::general_purpose::STANDARD.encode(blob) };
         let (payload, _) = open_with_passphrase(&v1, "pw").unwrap();
         assert_eq!(payload.items[0].name, "GitHub");
         // A store from before the switch carries no `confirm`; it reads as the

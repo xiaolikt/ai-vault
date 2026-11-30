@@ -326,7 +326,7 @@ export class VaultCli {
 		return process.env.AI_VAULT_DIR ?? join(homedir(), ".ai-vault");
 	}
 
-	async run(args: string[], opts: { stdin?: string; signal?: AbortSignal } = {}): Promise<CliRun> {
+	async run(args: string[], opts: { stdin?: string; signal?: AbortSignal; password?: string } = {}): Promise<CliRun> {
 		const launch = this.launch;
 		if (!launch) {
 			throw new CliError(EXIT.error, undefined, "ai-vault CLI not found", "");
@@ -337,7 +337,10 @@ export class VaultCli {
 		const run = await new Promise<CliRun>((resolve, reject) => {
 			// A program Node will not start fails here like any other CLI failure,
 			// not as a bare exception from inside the promise.
-			const child = startCli(launch, args, { ...process.env, ...this.host.env() }, () => {
+			// `every` mode: the master password travels in the child's environment,
+			// never on the command line, and lives for exactly this call.
+			const passwordEnv = opts.password !== undefined ? { AI_VAULT_PASSWORD: opts.password } : {};
+			const child = startCli(launch, args, { ...process.env, ...this.host.env(), ...passwordEnv }, () => {
 				opts.signal?.removeEventListener("abort", onAbort);
 				reject(new CliError(EXIT.error, undefined, `cannot run ${launch.program}: ${lastStartError}`, ""));
 			});
@@ -376,14 +379,14 @@ export class VaultCli {
 	 * `init` or `unlock`: returns the parsed result with the token, and keeps
 	 * the host secret the CLI minted (or used ours) for later signing.
 	 */
-	async open<T extends { hostSecret?: string }>(subcommand: "init" | "unlock", args: string[], opts: { stdin?: string; signal?: AbortSignal } = {}): Promise<T> {
+	async open<T extends { hostSecret?: string }>(subcommand: "init" | "unlock", args: string[], opts: { stdin?: string; signal?: AbortSignal; password?: string } = {}): Promise<T> {
 		const result = await this.json<T>([subcommand, ...args], opts);
 		this.host.adopt(result.hostSecret);
 		return result;
 	}
 
 	/** One CLI call whose output is a JSON object. */
-	async json<T>(args: string[], opts: { stdin?: string; signal?: AbortSignal } = {}): Promise<T> {
+	async json<T>(args: string[], opts: { stdin?: string; signal?: AbortSignal; password?: string } = {}): Promise<T> {
 		const run = await this.run([...args, "--json"], opts);
 		try {
 			return JSON.parse(run.stdout) as T;
@@ -396,8 +399,11 @@ export class VaultCli {
 	async withPassword(
 		args: string[],
 		ask: () => Promise<string | undefined>,
-		opts: { stdin?: string; signal?: AbortSignal } = {},
+		opts: { stdin?: string; signal?: AbortSignal; password?: string } = {},
 	): Promise<CliRun> {
+		// In `every` mode the call already carries the master password: the CLI
+		// reuses it for the verification instead of asking for it again.
+		if (opts.password !== undefined) return this.run(args, opts);
 		try {
 			return await this.run(args, opts);
 		} catch (error) {

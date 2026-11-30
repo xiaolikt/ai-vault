@@ -56,11 +56,12 @@ When the local store asks for its master password is a per-machine setting (`/va
 
 | Mode | Behaviour |
 |---|---|
+| `every` | asks on every call; nothing is kept that could open the store |
 | `never` | never asks, and reads open no window — the "the agent may use these freely" passwords |
 
-By default (`session`) a read opens no window either: the master password that unlocked the session is the approval, and every read is audited. `/vault confirm on` puts a window on every read.
+By default (`time`) a read opens no window either: the master password that unlocked the session is the approval, and every read is audited. `/vault confirm on` puts a window on every read.
 | `time` | asks again N hours after the unlock (default 8) |
-| `session` | once per session, dies with it (default) |
+| `time` (default, 4 h) | once, then every pi/omp process on the machine uses that unlock for N hours |
 
 `vault_get` searches Bitwarden on a local miss; a hit is shown to you, then read once, then — following `bitwarden.import` — offered for import into ai-vault (so it never touches Bitwarden again) or used just this once. So **only the passwords you approve for import ever enter ai-vault**.
 

@@ -51,11 +51,12 @@ omp plugin install npm:pi-ai-vault  # omp，同一个包
 
 | 模式 | 行为 |
 |---|---|
+| `every` | 每次调用都问；不留任何能打开库的东西 |
 | `never` | 永远不问，读取也不弹确认窗——「agent 可以自由使用」的那批密码 |
 
-默认（`session`）读取同样不弹窗：解锁会话的主密码就是授权，每次读取仍记审计。`/vault confirm on` 让每次读取都弹窗。
-| `time` | 解锁后 N 小时（默认 8）再问一次 |
-| `session` | 每个会话一次，会话结束失效（默认） |
+默认（`time`）读取同样不弹窗：解锁会话的主密码就是授权，每次读取仍记审计。`/vault confirm on` 让每次读取都弹窗。
+| `time`（默认，4 小时） | 问一次，之后机器上所有 pi/omp 进程共用这次解锁 N 小时 |
+| `every` | 每次调用都问；不留任何能打开库的东西 |
 
 `vault_get` 找不到本地条目时会去 Bitwarden 搜；命中后按 `bitwarden.import` 处理：
 

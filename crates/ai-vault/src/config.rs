@@ -19,7 +19,14 @@ pub enum UnlockMode {
     Never,
     /// Ask again after `hours`, counted from the unlock (not from the last use).
     Time,
-    /// Ask once per agent session; the token dies when the session ends.
+    /// Ask on every call; no token is ever written, so nothing on disk can
+    /// open the store. The opposite end from `Never`.
+    Every,
+    /// Only for the Bitwarden and Ente keys: keep them in the CLI's own
+    /// memory, write nothing. (For the store itself this used to mean "once
+    /// per process", which in a multi-tab host was once per tab, once per
+    /// `/new`, once per subagent — never what anyone wanted; the store's
+    /// modes are now never | time | every.)
     Session,
 }
 
@@ -28,8 +35,19 @@ impl UnlockMode {
         match text.trim().to_lowercase().as_str() {
             "never" | "no-password" | "none" | "off" => Some(UnlockMode::Never),
             "time" | "hours" => Some(UnlockMode::Time),
-            "session" | "on" => Some(UnlockMode::Session),
+            "every" | "everytime" | "every-time" | "always-ask" | "ask" | "on" => Some(UnlockMode::Every),
+            "session" => Some(UnlockMode::Session),
             _ => None,
+        }
+    }
+
+    /// The modes the store's own unlock policy accepts.
+    pub fn parse_store(text: &str) -> Option<UnlockMode> {
+        match text.trim().to_lowercase().as_str() {
+            // A store set to `session` before the mode was removed: the closest
+            // honest meaning is "ask again, but not on every call".
+            "session" => Some(UnlockMode::Time),
+            other => UnlockMode::parse(other).filter(|m| *m != UnlockMode::Session),
         }
     }
 
@@ -37,6 +55,7 @@ impl UnlockMode {
         match self {
             UnlockMode::Never => "never",
             UnlockMode::Time => "time",
+            UnlockMode::Every => "every",
             UnlockMode::Session => "session",
         }
     }
@@ -91,13 +110,19 @@ fn default_confirm() -> bool {
     false
 }
 
+/// The store's own default: an afternoon's work without asking again.
 fn default_hours() -> i64 {
+    4
+}
+
+/// The Bitwarden and Ente keys: their session outlives a work sitting.
+fn default_key_hours() -> i64 {
     8
 }
 
 impl Default for UnlockPolicy {
     fn default() -> Self {
-        UnlockPolicy { mode: UnlockMode::Session, hours: default_hours(), confirm: default_confirm() }
+        UnlockPolicy { mode: UnlockMode::Time, hours: default_hours(), confirm: default_confirm() }
     }
 }
 
@@ -109,13 +134,13 @@ pub struct StorePolicy {
     /// deadline; `session` (default) leaves it in the CLI's own keychain.
     #[serde(default = "default_bw_mode")]
     pub unlock: UnlockMode,
-    #[serde(default = "default_hours")]
+    #[serde(default = "default_key_hours")]
     pub hours: i64,
 }
 
 impl Default for StorePolicy {
     fn default() -> Self {
-        StorePolicy { unlock: default_bw_mode(), hours: default_hours() }
+        StorePolicy { unlock: default_bw_mode(), hours: default_key_hours() }
     }
 }
 
@@ -180,7 +205,7 @@ pub fn take_legacy(paths: &Paths) -> Option<Config> {
     let Ok(parsed) = serde_json::from_str::<Config>(&text) else { return None };
     let mut config = parsed;
     if config.unlock.mode == UnlockMode::Never {
-        config.unlock.mode = UnlockMode::Session;
+        config.unlock.mode = UnlockMode::Time;
     }
     config.unlock.confirm = true;
     Some(config)
@@ -193,7 +218,9 @@ mod tests {
     #[test]
     fn parses_aliases() {
         assert_eq!(UnlockMode::parse("no-password"), Some(UnlockMode::Never));
-        assert_eq!(UnlockMode::parse("SESSION"), Some(UnlockMode::Session));
+        assert_eq!(UnlockMode::parse("every"), Some(UnlockMode::Every));
+        assert_eq!(UnlockMode::parse_store("session"), Some(UnlockMode::Time), "an old store setting is read as time");
+        assert_eq!(UnlockMode::parse_store("every-time"), Some(UnlockMode::Every));
         assert_eq!(UnlockMode::parse("2h"), None);
         assert_eq!(ImportPolicy::parse("auto"), Some(ImportPolicy::Always));
         assert_eq!(ImportPolicy::parse("off"), Some(ImportPolicy::Never));
@@ -202,7 +229,8 @@ mod tests {
     #[test]
     fn defaults_are_the_cautious_ones() {
         let config = Config::default();
-        assert_eq!(config.unlock.mode, UnlockMode::Session);
+        assert_eq!(config.unlock.mode, UnlockMode::Time);
+        assert_eq!(config.unlock.hours, 4);
         assert_eq!(config.bitwarden.store.unlock, UnlockMode::Session);
         assert_eq!(config.ente.unlock, UnlockMode::Session);
         assert_eq!(config.bitwarden.import, ImportPolicy::Ask);

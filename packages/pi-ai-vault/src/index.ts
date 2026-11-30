@@ -35,7 +35,7 @@ type Ctx = ExtensionToolContext | ExtensionCommandContext;
 
 const GRANT_MS_DEFAULT = 5 * 60_000;
 
-type UnlockModeName = "never" | "time" | "session";
+type UnlockModeName = "never" | "time" | "every";
 
 interface StatusResult {
 	ok: boolean;
@@ -97,6 +97,9 @@ interface Scope {
 	mode?: UnlockModeName;
 	/** True when reads use the machine-wide session instead of a token. */
 	auto?: boolean;
+	/** `vault.unlock = every`: the master password for the call being made, asked
+	 * for before each one and dropped after it. Never stored anywhere else. */
+	everyPassword?: string;
 	unlocking?: Promise<boolean>;
 }
 
@@ -160,6 +163,9 @@ async function lockNow(scope: Scope): Promise<void> {
 
 /** Args for a CLI call: this binding's token, or the machine-wide session. */
 const tokenArgs = (scope: Scope): string[] => (scope.token ? ["--token", scope.token] : []);
+/** The CLI options a vault call needs beyond its arguments: the `every` password. */
+const callOpts = (scope: Scope, signal?: AbortSignal): { signal?: AbortSignal; password?: string } =>
+	scope.everyPassword !== undefined ? { signal, password: scope.everyPassword } : { signal };
 
 /** Make this binding's unlock happen; never throws. */
 async function ensureUnlocked(scope: Scope, ctx: Ctx, signal?: AbortSignal): Promise<boolean> {
@@ -190,25 +196,58 @@ async function ensureUnlocked(scope: Scope, ctx: Ctx, signal?: AbortSignal): Pro
 				}
 			}
 		}
-		// `never` mode keeps a machine-wide session: no token, no window. Ask the
-		// CLI before opening anything, so that mode really is password-free.
-		try {
-			const status = await cli.json<StatusResult>(["status"], { signal });
-			scope.items = status.items;
-			scope.mode = status.mode;
-			scope.auto = status.auto;
-			setSettingsToken(undefined);
-			return true;
-		} catch (error) {
-			if (error instanceof CliError && /not initialized/i.test(error.message)) {
-				note(ctx, NOT_INITIALIZED, "warning");
-				return false;
-			}
-			if (!(error instanceof CliError) || !error.auth) {
-				note(ctx, `ai-vault: ${describe(error)}`, "error");
-				return false;
+		// No token (first call, or `never`/`every`). Ask the CLI what that means:
+		// `never` answers outright; `every` says it needs a password — for this
+		// call only, since that mode keeps nothing between calls.
+		{
+			const askEveryPassword = async (): Promise<string | undefined> => {
+				const password = await promptSecret(
+					dialogs(ctx),
+					tr("ai-vault · unlock", "ai-vault · 解锁"),
+					tr("master password (asked on every call)", "主密码（每次调用都会问）"),
+					signal,
+				);
+				if (!password && !signal?.aborted) note(ctx, tr("no master password entered", "没有输入主密码"), "warning");
+				return password;
+			};
+			try {
+				const status = await cli.json<StatusResult>(["status"], { signal });
+				scope.items = status.items;
+				scope.mode = status.mode;
+				scope.auto = status.auto;
+				setSettingsToken(undefined);
+				return true;
+			} catch (error) {
+				if (error instanceof CliError && /not initialized/i.test(error.message)) {
+					note(ctx, NOT_INITIALIZED, "warning");
+					return false;
+				}
+				if (error instanceof CliError && error.needsUi === "password") {
+					// `every`: the password opens the store for this call alone.
+					const password = await askEveryPassword();
+					if (!password) return false;
+					try {
+						const status = await cli.json<StatusResult>(["status"], { signal, password });
+						scope.items = status.items;
+						scope.mode = "every";
+						scope.everyPassword = password;
+						return true;
+					} catch (retryError) {
+						if (retryError instanceof CliError && retryError.auth) {
+							note(ctx, tr("ai-vault: wrong master password", "ai-vault: 主密码错误"), "error");
+							return false;
+						}
+						note(ctx, `ai-vault: ${describe(retryError)}`, "error");
+						return false;
+					}
+				}
+				if (!(error instanceof CliError) || !error.auth) {
+					note(ctx, `ai-vault: ${describe(error)}`, "error");
+					return false;
+				}
 			}
 		}
+		let lastUnlockPassword: string | undefined;
 		const attempt = async (password?: string): Promise<UnlockResult> => {
 			const args = ["--requester", sessionLabel(ctx)];
 			if (password !== undefined) args.push("--password-stdin");
@@ -228,19 +267,24 @@ async function ensureUnlocked(scope: Scope, ctx: Ctx, signal?: AbortSignal): Pro
 					if (!signal?.aborted) note(ctx, tr("no master password entered (the window was cancelled, or there is no desktop/UI)", "没有输入主密码（窗口已取消，或没有桌面/界面）"), "warning");
 					return false;
 				}
+				lastUnlockPassword = password;
 				result = await attempt(password);
 			}
 			// /vault lock or a session switch ran while the window was open.
 			if (epoch !== scope.epoch || signal?.aborted) {
-				await cli.run(["lock", "--token", result.token]).catch(() => undefined);
+				if (result.token) await cli.run(["lock", "--token", result.token]).catch(() => undefined);
 				return false;
 			}
 			scope.mode = result.mode;
 			scope.auto = result.mode === "never";
 			// In `never` mode the CLI wrote the machine-wide session; keeping a
 			// per-binding token would bring back a confirm window on every read.
-			scope.token = result.mode === "never" ? undefined : result.token;
+			// In `every` mode no token exists: the store was just proved open by
+			// the password that was typed, so this call proceeds on it, and the
+			// next call asks again.
+			scope.token = result.mode === "never" || result.mode === "every" ? undefined : result.token;
 			scope.items = result.items;
+			if (result.mode === "every") scope.everyPassword = lastUnlockPassword;
 			setSettingsToken(scope.token);
 			return true;
 		} catch (error) {
@@ -277,7 +321,7 @@ function vaultListTool(scope: Scope): ToolDefinition<typeof vaultListParams, { o
 		async execute(_id, _params, signal, _onUpdate, ctx) {
 			if (!(await ensureUnlocked(scope, ctx, signal))) return fail(LOCKED);
 			try {
-				const result = await cli.json<ListResult>(["list", "--token", scope.token!], { signal });
+				const result = await cli.json<ListResult>(["list", ...tokenArgs(scope)], callOpts(scope, signal));
 				scope.items = result.count;
 				setStatus(ctx, scope);
 				return {
@@ -286,6 +330,8 @@ function vaultListTool(scope: Scope): ToolDefinition<typeof vaultListParams, { o
 				};
 			} catch (error) {
 				return failure(scope, error);
+			} finally {
+				scope.everyPassword = undefined;
 			}
 		},
 	};
@@ -337,7 +383,7 @@ async function bitwardenFallback(
 		try {
 			const saved = await cli.json<SaveResult>(["save", "--yes", ...tokenArgs(scope)], {
 				stdin: JSON.stringify([draft]),
-				signal,
+				...callOpts(scope, signal),
 			});
 			scope.items += saved.count;
 			setStatus(ctx, scope);
@@ -398,8 +444,9 @@ function vaultGetTool(scope: Scope, bw: BwState): ToolDefinition<typeof vaultGet
 			if (!(await ensureUnlocked(scope, ctx, signal))) return fail(LOCKED);
 			const base = ["get", params.name, ...(params.reason ? ["--reason", params.reason] : []), ...tokenArgs(scope)];
 			try {
+				// (the `every` password is dropped when this call ends, in the finally below)
 				try {
-					const run = await cli.run([...base, "--json"], { signal });
+					const run = await cli.run([...base, "--json"], callOpts(scope, signal));
 					setStatus(ctx, scope, "·ok");
 					return {
 						content: [{ type: "text" as const, text: run.stdout.trim() }],
@@ -424,7 +471,7 @@ function vaultGetTool(scope: Scope, bw: BwState): ToolDefinition<typeof vaultGet
 						}
 						const run = await cli.run([...base, "--json", "--answer-stdin", "--approval", approval], {
 							stdin: allowed ? "y\n" : "n\n",
-							signal,
+							...callOpts(scope, signal),
 						});
 						setStatus(ctx, scope, "·granted");
 						return {
@@ -440,6 +487,8 @@ function vaultGetTool(scope: Scope, bw: BwState): ToolDefinition<typeof vaultGet
 			} catch (error) {
 				if (error instanceof CliError && error.denied) setStatus(ctx, scope, "·denied");
 				return failure(scope, error);
+			} finally {
+				scope.everyPassword = undefined;
 			}
 		},
 	};
@@ -587,7 +636,7 @@ async function saveLocalEntry(scope: Scope, ctx: Ctx, req: SaveRequest): Promise
 	for (let attempt = 0; attempt < 8; attempt++) {
 		flush();
 		try {
-			const run = await cli.run([...args, "--json"], { signal: req.signal });
+			const run = await cli.run([...args, "--json"], { ...callOpts(scope, req.signal) });
 			const saved = JSON.parse(run.stdout) as { item?: string; created?: boolean; type?: string };
 			if (saved.created) scope.items += 1;
 			setStatus(ctx, scope);
@@ -807,7 +856,7 @@ function commandHandler(scope: Scope, bw: BwState) {
 			}
 			case "status": {
 				try {
-					const status = await cli.json<StatusResult>(["status", ...tokenArgs(scope)]);
+					const status = await cli.json<StatusResult>(["status", ...tokenArgs(scope)], callOpts(scope));
 					scope.items = status.items;
 					scope.mode = status.mode;
 					scope.auto = status.auto;
@@ -873,7 +922,7 @@ function commandHandler(scope: Scope, bw: BwState) {
 				const [arg] = rest;
 				if (!arg) {
 					try {
-						const current = await cli.json<Settings>(["settings", ...tokenArgs(scope)]);
+						const current = await cli.json<Settings>(["settings", ...tokenArgs(scope)], callOpts(scope));
 						note(ctx, `vault.confirm: ${current.vault.confirm}${current.vault.confirm ? tr("  (a window per read while unlocked)", "  （解锁后每次读取弹确认窗）") : tr("  (the unlock is the approval; reads are audited)", "  （解锁即授权；读取仍记审计）")}`);
 					} catch (error) {
 						note(ctx, `ai-vault: ${describe(error)}`, "error");
@@ -889,7 +938,8 @@ function commandHandler(scope: Scope, bw: BwState) {
 				try {
 					const run = await cli.withPassword(["settings", "vault.confirm", turnOff ? "false" : "true", ...tokenArgs(scope)], () =>
 						promptSecret(dialogs(ctx), tr("ai-vault · master password", "ai-vault · 主密码"), tr("turn off the per-read confirmation", "关闭每次读取的确认窗")),
-					);
+					callOpts(scope));
+					
 					forgetSettings();
 					const updated = JSON.parse(run.stdout) as Settings;
 					note(
@@ -911,11 +961,11 @@ function commandHandler(scope: Scope, bw: BwState) {
 				const value = valueParts.join(" ").trim();
 				try {
 					if (!key) {
-						note(ctx, settingsText(await cli.json<Settings>(["settings", ...tokenArgs(scope)])));
+						note(ctx, settingsText(await cli.json<Settings>(["settings", ...tokenArgs(scope)], callOpts(scope))));
 						return;
 					}
 					if (!value) {
-						const one = await cli.json<{ key: string; value: string }>(["settings", key, ...tokenArgs(scope)]);
+						const one = await cli.json<{ key: string; value: string }>(["settings", key, ...tokenArgs(scope)], callOpts(scope));
 						note(ctx, `${one.key}: ${one.value}`);
 						return;
 					}
@@ -923,7 +973,8 @@ function commandHandler(scope: Scope, bw: BwState) {
 					// needs-ui); the other keys do not prompt at all.
 					const run = await cli.withPassword(["settings", key, value, ...tokenArgs(scope)], () =>
 						promptSecret(dialogs(ctx), tr("ai-vault · master password", "ai-vault · 主密码"), tr("changing the unlock policy needs verification", "改变解锁模式需要验证")),
-					);
+					callOpts(scope));
+					
 					forgetSettings();
 					const updated = JSON.parse(run.stdout) as Settings;
 					if (key.startsWith("vault.")) await lockNow(scope);

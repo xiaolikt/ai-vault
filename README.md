@@ -180,7 +180,7 @@ ai-vault [--dir DIR] [--json] <command>
 | `doctor` | paths, whether initialised, desktop/zenity availability, KDF, version |
 | `init [--password-stdin]` | create the store (a dialog sets the password twice); prints a token |
 | `unlock [--password-stdin] [--requester ID]` | unlock under the current policy; prints a token |
-| `mode [get]` / `mode set never\|time\|session [--hours N]` | show / switch the unlock policy (switching needs the master password) |
+| `mode [get]` / `mode set every\|time\|never [--hours N]` | show / switch the unlock policy (moving towards `never` needs the master password; `--password-stdin`, or `AI_VAULT_PASSWORD` for a host, supplies it) |
 | `settings [key] [value]` | every setting: `vault.*` `bitwarden.*` `ente.*` |
 | `bw-session get\|put\|clear` | the persisted `bw` session key (used when `bitwarden.unlock != session`; sealed at rest) |
 | `ente-session get\|put\|clear` | Ente's `ENTE_CLI_VAULT_KEY` (used when `ente.unlock != session`; sealed the same way) |
@@ -308,63 +308,62 @@ else stays in Bitwarden and asks every time.
 ### Unlock policies
 
 When `ai-vault` asks for its master password is a per-machine setting
-(`~/.ai-vault/config.json`):
+(`ai-vault settings vault.unlock …`, `/vault mode …`). Three honest modes —
+the old `session` ("once per process") was never what anyone wanted in a
+multi-tab host: every tab, every subagent and every `/new` was a new process,
+so it asked each time. It is read as `time` where an old setting names it.
 
 | Mode | Behaviour | For |
 |---|---|---|
+| `time` (**default**, 4 h) | asks once, then any pi/omp process on the machine — another herdr tab, a subagent, a `/fork`, a `--restore` — uses that unlock until N hours have passed (`--hours`, 1–2160) | everyday: a work sitting without asking again |
+| `every` | asks on **every call**; no token is ever written, so nothing on disk can open the store. The password travels in the child's environment, never on a command line | the strict end: a shared machine, or a secret you want to be asked about each time |
 | `never` | never asks. The key lives in `~/.ai-vault/agent.session.json` (0600) and **reads open no window either** | handing the agent a set of "use freely" passwords |
-| `time` | asks again N hours after the unlock (default 8, `--hours`) | long bounded tasks |
-| `session` | once per session; dies with it (default) | everyday |
-| `vault.confirm` | whether each read opens a confirm window **while the session is unlocked** (default **off**). The master password that opened the session is the approval — a window the model cannot answer for you — and every read is still audited entry by entry. `on` puts a second window on every read; turning it off costs the master password, turning it back on is free | `off` for everyday; `on` to see each request before it is answered |
-
-**Why `session` no longer means "every tab asks".** Every pi/omp process on the
-machine shares one store-wide host secret (`~/.ai-vault/.host`, 0600), so a
-session opened in one process is usable in the next: a second herdr tab, a
-subagent, a `/fork` — none of them asks again while an unlocked session
-exists. The secret is protected by exactly what protects the store and its
-wrap key, the user's home directory; a token found on disk is still refused
-without it.
 
 ```bash
 ai-vault mode                      # show
-ai-vault mode set never            # switching needs the master password
-ai-vault mode set time --hours 4
-ai-vault mode set session
+ai-vault mode set every            # stricter: no password needed to switch
+ai-vault mode set time --hours 8
+ai-vault mode set never            # lowering: asks the master password
 ```
-In the extension: `/vault mode`, `/vault mode time 4`. **Switching always costs
-the master password** — especially into `never`, because that writes the key to disk.
+In the extension: `/vault mode`, `/vault mode time 8`. Moving **away** from `every`
+or `time` towards `never` costs the master password; moving towards `every`
+is free. Switching to `every` deletes every live token of the store at once.
 
-`never` is not "a bit safer"; it is explicitly giving up this layer: any process
-that can read your home directory can read every password in the store. Its point
-is to separate "the AI may use these" from "ask me every time".
+**Why one unlock serves every tab.** Every pi/omp process on the machine
+shares one store-wide host secret (`~/.ai-vault/.host`, 0600), so a session
+opened in one process is usable in the next. The secret is protected by
+exactly what protects the store and its wrap key, the user's home directory;
+a token found on disk is still refused without it.
 
-### Bitwarden has the same three modes (set separately)
+**`every` and the plaintext hint.** The settings live inside the ciphertext,
+but the CLI must know to *ask* before it can read them. So the file header
+carries one plaintext bit, `askEvery`. It only says "ask": whether a call is
+allowed is still decided by the settings under the key. Cleared, the CLI finds
+no token and refuses; set on a store whose real policy is not `every`, the CLI
+asks for a password it would not otherwise have asked for and then refuses
+anyway. Either edit lowers nothing.
+
+### The per-read window
+
+| Setting | Meaning |
+|---|---|
+| `vault.confirm` | whether each read opens a confirm window **while the session is unlocked** (default **off**). The master password that opened the session is the approval — a window the model cannot answer for you — and every read is still audited entry by entry. `on` puts a second window on every read; turning it off costs the master password, turning it back on is free |
+
+In `every` mode there is no second window: the password just typed for the
+call is the approval.
+
+### Bitwarden and Ente keys have their own switch
 
 | Setting | Value | Behaviour |
 |---|---|---|
-| `bitwarden.unlock` | `never` | the `bw` session key is kept on disk (`~/.ai-vault/bitwarden.session.json`, 0600, sealed); **no Bitwarden master password is asked** |
-| | `time` | the same, but it expires after `bitwarden.hours` and the password is asked again |
-| | `session` | the key stays in the agent's memory; asked once per session (default) |
-| `bitwarden.import` | `ask` | local miss → show the Bitwarden hit → read once → ask whether to import (default) |
-| | `always` | import on a hit and return it, **no window at all** (fully automatic; use with care) |
-| | `never` | read once, ask once, never write to the local store |
+| `bitwarden.unlock` / `ente.unlock` | `session` (default) | the `bw` session key / Ente key stays in the CLI's own memory or keychain; nothing is written |
+| | `never` | kept on disk, sealed under the store's wrap key (`~/.ai-vault/bitwarden.session.json` / `ente.session.json`, 0600), so no password or keychain is needed |
+| | `time` | the same, expired after `bitwarden.hours` / `ente.hours` |
+| `bitwarden.import` | `ask` (default) / `always` / `never` | a Bitwarden hit on a local miss: ask, import silently, or read once only |
 
-```bash
-ai-vault settings                                   # everything
-ai-vault settings bitwarden.unlock never
-ai-vault settings bitwarden.import always
-ai-vault settings bitwarden.hours 24
-```
-In the extension: `/vault settings`, `/vault settings bitwarden.import always`.
-
-> `bitwarden.import = always` together with `bitwarden.unlock = never` means
-> "anything in Bitwarden that gets asked for is imported automatically and read
-> without a password from then on". Fastest and least guarded combination; only
-> with an agent you fully trust.
-
-`bw-session put/get/clear` is the handle for that persisted key: the extension
-writes it after a successful master-password unlock, it is cleared when the
-policy goes back to `session`, and `/bw lock` clears it too.
+These keys have no `every`: their CLI keeps its own session, and "ask on
+every call" is not a thing a `bw` session can do. Lowering them (`never`,
+`time`, `import = always`) costs the master password.
 
 ### Where the settings live
 
@@ -376,11 +375,6 @@ of the store is a tamper and the whole store is refused. A plaintext
 only its harmless keys travel; `confirm = false` and `unlock = never` are not
 taken from a file, so an edit made while the file was still plain text grants
 nothing.
-
-Every change that **lowers** protection costs the master password — `unlock =
-never`, keeping the Bitwarden or Ente key on disk, importing Bitwarden hits
-without asking. Turning `confirm` *on* is free; it is off by default, so
-turning it off costs nothing until you have turned it on.
 
 ## Extension commands
 
@@ -408,8 +402,8 @@ turning it off costs nothing until you have turned it on.
 - Every binding (a session, or a subagent) runs its own `ai-vault unlock` on
   first use and gets **its own token**. A subagent cannot inherit the parent's
   unlock or grants; the confirm window says "requester: subagent 0-Explore".
-- Token lifetime follows the unlock policy (above): `session` up to 24 hours,
-  `time` until N hours, `never` never. `/new`, `/fork` and quitting make the
+- Token lifetime follows the unlock policy (above): `time` until N hours,
+  `never` never; `every` has no tokens at all. `/new`, `/fork` and quitting make the
   extension drop its own token; `/resume` keeps it. Expired, tampered or
   old-store token files are swept on **every** CLI call.
 - Read grants live in the token, so they are isolated per requester by

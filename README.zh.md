@@ -140,7 +140,7 @@ ai-vault [--dir DIR] [--json] <命令>
 | `doctor` | 路径、是否初始化、有没有桌面和 zenity、KDF、版本 |
 | `init [--password-stdin]` | 建库（弹窗两次设密码），成功后直接给一个令牌 |
 | `unlock [--password-stdin] [--requester ID]` | 按当前模式解锁，stdout 一个令牌 |
-| `mode [get]` / `mode set never\|time\|session [--hours N]` | 查看/切换解锁模式（切换要主密码） |
+| `mode [get]` / `mode set every\|time\|never [--hours N]` | 查看/切换解锁模式（往 `never` 走要主密码；`--password-stdin`，宿主用 `AI_VAULT_PASSWORD`） |
 | `settings [键] [值]` | 全部设置：`vault.*` `bitwarden.*` `ente.*` |
 | `bw-session get\|put\|clear` | Bitwarden 会话密钥的落盘副本（`bitwarden.unlock != session` 时用，加密封存） |
 | `ente-session get\|put\|clear` | Ente 的 `ENTE_CLI_VAULT_KEY`（`ente.unlock != session` 时用，同样加密封存） |
@@ -247,55 +247,48 @@ vault_get "github"
 
 ### 解锁模式
 
-`ai-vault` 什么时候要主密码，由这台机器的模式决定（`~/.ai-vault/config.json`）：
+`ai-vault` 什么时候要主密码，由这台机器的设置决定（`ai-vault settings vault.unlock …`，`/vault mode …`）。三个诚实的模式——旧的 `session`（「每进程一次」）在多 tab 的宿主里从来不是谁想要的：每个 tab、每个子代理、每次 `/new` 都是新进程，所以每次都问。旧设置里写 `session` 的一律按 `time` 读。
 
 | 模式 | 行为 | 适合 |
 |---|---|---|
+| `time`（**默认**，4 小时） | 问一次，之后机器上任何 pi/omp 进程——另一个 herdr tab、子代理、`/fork`、`--restore`——都用这次解锁，直到 N 小时后（`--hours`，1–2160） | 日常：一段工作只输一次 |
+| `every` | **每次调用**都问；从不写令牌，磁盘上没有任何东西能打开库。密码走子进程环境，绝不进命令行 | 最严的一端：共享的机器，或你希望每次都被问的密码 |
 | `never` | 永远不问。密钥写在 `~/.ai-vault/agent.session.json`（0600），**读取也不再弹确认窗** | 把一批「随便用」的密码交给 agent |
-| `time` | 解锁后 N 小时（默认 8，`--hours` 可改）再问一次 | 有边界的长任务 |
-| `session` | 每个会话问一次，会话结束就失效（默认） | 日常 |
-| `vault.confirm` | 会话解锁期间，每次读取是否**再弹一次确认窗**（默认**关**）。打开会话的主密码就是授权——那个窗口模型替你答不了——每次读取仍逐条写审计。`on` 是每次读取都再弹一次；关要主密码，开回去免费 | 日常用 `off`；想每个请求在被回答前看一眼就 `on` |
-
-**为什么 `session` 不再是「每个 tab 都要问」。** 机器上所有 pi/omp 进程共用一个库级 host secret（`~/.ai-vault/.host`，0600），所以一个进程开的会话在下一个进程里直接可用：第二个 herdr tab、子代理、`/fork`——只要还有解锁着的会话，谁都不会再要密码。这个 secret 和库、和 wrap key 受同一种保护（你的 home 目录）；磁盘上捡到的令牌没有它照样被拒。
 
 ```bash
-ai-vault mode                      # 看当前模式
-ai-vault mode set never            # 切换要主密码
-ai-vault mode set time --hours 4
-ai-vault mode set session
+ai-vault mode                      # 看当前
+ai-vault mode set every            # 更严：切换不要密码
+ai-vault mode set time --hours 8
+ai-vault mode set never            # 降低保护：要主密码
 ```
-插件里同样有：`/vault mode`、`/vault mode time 4`。**切换模式一定要输主密码**——尤其是切到 `never`，因为它把密钥落到磁盘上。
+插件里：`/vault mode`、`/vault mode time 8`。从 `every`/`time` 往 `never` 走要主密码；往 `every` 走免费。切到 `every` 会立刻删掉这个库所有活着的令牌。
 
-`never` 不是「安全一点」而是「明确放弃这层保护」：任何能读你 home 目录的进程都能读出库里的全部密码。它存在的意义是把「可以让 AI 随便用」的密码和 Bitwarden 里那些「每次都要问」的分开。
+**为什么一次解锁所有 tab 都能用。** 机器上所有 pi/omp 进程共用一个库级 host secret（`~/.ai-vault/.host`，0600），所以一个进程开的会话在下一个进程里直接可用。它和库、和 wrap key 受同一种保护（你的 home 目录）；磁盘上捡到的令牌没有它照样被拒。
 
-### Bitwarden 也是同样三种模式（独立设置）
+**`every` 和那个明文标记。** 设置存在密文里，但 CLI 得先知道「要不要问」才能读到它。所以文件头带一个明文位 `askEvery`。它只表示「问」：放不放行仍由密文里的设置决定。把它清掉，CLI 找不到令牌就拒绝；在一个真实模式不是 `every` 的库上把它置上，CLI 会多问一次本来不会问的密码，然后照样拒绝。两个方向都降低不了任何保护。
+
+### 每次读取的确认窗
+
+| 设置 | 含义 |
+|---|---|
+| `vault.confirm` | 会话解锁期间，每次读取是否**再弹一次确认窗**（默认**关**）。打开会话的主密码就是授权——那个窗口模型替你答不了——每次读取仍逐条写审计。`on` 是每次读取都再弹一次；关要主密码，开回去免费 |
+
+`every` 模式下没有第二个窗口：为这次调用刚输的密码就是授权。
+
+### Bitwarden 和 Ente 的密钥有自己的开关
 
 | 设置 | 值 | 行为 |
 |---|---|---|
-| `bitwarden.unlock` | `never` | `bw` 会话密钥落盘（`~/.ai-vault/bitwarden.session.json`，0600），**不再问 Bitwarden 主密码** |
-| | `time` | 同上，但 `bitwarden.hours` 小时后失效，重新要密码 |
-| | `session` | 密钥只在 agent 进程内存里，每个会话问一次（默认） |
-| `bitwarden.import` | `ask` | `vault_get` 本地没命中 → 显示 Bitwarden 命中项 → 读一次 → 问是否导入（默认） |
-| | `always` | 命中就直接导入并返回，**一个窗口都不开**（完全自动，慎用） |
-| | `never` | 只读一次，问一次，永不写入本地库 |
+| `bitwarden.unlock` / `ente.unlock` | `session`（默认） | `bw` 会话密钥 / Ente 密钥留在 CLI 自己的内存或钥匙串里；什么都不写 |
+| | `never` | 落盘，用库的 wrap key 封存（`~/.ai-vault/bitwarden.session.json` / `ente.session.json`，0600），不再要密码或钥匙串 |
+| | `time` | 同上，`bitwarden.hours` / `ente.hours` 后失效 |
+| `bitwarden.import` | `ask`（默认）/ `always` / `never` | 本地没命中、Bitwarden 命中时：问、直接导入、只读一次 |
 
-```bash
-ai-vault settings                                   # 全部设置
-ai-vault settings bitwarden.unlock never
-ai-vault settings bitwarden.import always
-ai-vault settings bitwarden.hours 24
-```
-插件里：`/vault settings`、`/vault settings bitwarden.import always`。
-
-> `bitwarden.import = always` 配合 `bitwarden.unlock = never`，等于「Bitwarden 里任何一条被问到就自动进库、以后免密随便读」。这是最快也是最不设防的组合，只在完全信任 agent 时用。
-
-`bw-session put/get/clear` 就是那个落盘密钥的读写口：插件在主密码解锁成功后写入，切回 `session` 模式时自动清掉，`/bw lock` 也会清掉。
+这些密钥没有 `every`：它们的 CLI 自己管会话，「每次都问」对 `bw` 会话做不到。降低它们（`never`、`time`、`import = always`）要主密码。
 
 ### 设置存在哪里
 
 不在文件里。设置在 `store.json` 里面，和密码用同一把 key 封在一起，所以读写设置都需要库的 key——主密码，或一个用它打开的会话。磁盘上没有东西可改：动 `store.json` 一个字节就是篡改，整个库会被拒。旧版留下的明文 `config.json` 会在下次解锁时带进去，但只带无害的键；`confirm = false` 和 `unlock = never` 不会从文件里来，所以趁文件还是明文时做的改动什么都换不到。
-
-所有**降低**保护的改动都要主密码——`unlock = never`、把 Bitwarden / Ente 的密钥落盘、不询问就导入 Bitwarden 条目。把 `confirm` **打开**是免费的；它默认是关的，所以不动它就不花钱。
 
 ## 插件里的命令
 
@@ -303,7 +296,7 @@ ai-vault settings bitwarden.hours 24
 /vault init                        创建本地库（弹窗设主密码）
 /vault add card:Visa brand=Visa code   类型:名称，字段写在行里，只写字段名的弹窗输
 /vault unlock | lock               解锁 / 锁定本会话
-/vault mode [never|time|session]   查看/切换解锁模式（切换要主密码）
+/vault mode [every|time|never]   查看/切换解锁模式（往 never 走要主密码）
 /vault settings [键 值]            查看/修改设置（bitwarden.* 也在这里）
 /vault ente-key                    保存 ente 的 ENTE_CLI_VAULT_KEY（免钥匙串/免登录）
 /vault status                      状态、过期时间、授权剩余
@@ -321,7 +314,7 @@ ai-vault settings bitwarden.hours 24
 ## 会话与隔离
 
 - 每个绑定（一个会话，或一个子代理）在第一次用到库时各自 `ai-vault unlock`，拿到**自己的令牌**。父会话的解锁和授权子代理继承不到；确认窗口里会写「请求方: 子代理 0-Explore」。
-- 令牌寿命由解锁模式决定（见上）：`session` 最长 24 小时、`time` 到 N 小时、`never` 不过期。`/new`、`/fork`、退出会让插件把自己的令牌删掉；`/resume` 保留。失效、被改、属于旧库的令牌文件在**每次** CLI 调用时都会被清掉。
+- 令牌寿命由解锁模式决定（见上）：`time` 到 N 小时、`never` 不过期；`every` 根本没有令牌。`/new`、`/fork`、退出会让插件把自己的令牌删掉；`/resume` 保留。失效、被改、属于旧库的令牌文件在**每次** CLI 调用时都会被清掉。
 - 读授权存在令牌里，所以天然按请求方隔离；`/vault grant`、`/vault revoke` 改的就是它。
 - 库文件本身共享：读改写有 `flock`，两个 agent 同时写不会丢更新（旧版是后写覆盖先写）。
 
