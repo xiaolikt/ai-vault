@@ -564,10 +564,8 @@ fn ask_password(paths: &Paths, title: &str, label: &str) -> Result<String, Fault
     }
 }
 
-/// The same, naming the field on the `needs-ui` line so a host can title its
-/// own dialog and send the value back as `--secret NAME=VALUE`.
 /// The same, but when no window can open the `needs-ui` line names the field,
-/// so a host can title its own dialog and send the answer back as `--secret`.
+/// so a host can title its own dialog and send the value back as `--secret`.
 /// The field is reported in the error's text, which the host reads after the
 /// `needs-ui: password` line.
 fn ask_field_password(field: &str, title: &str, label: &str) -> Result<String, Fault> {
