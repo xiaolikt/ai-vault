@@ -45,6 +45,7 @@ export function settingsCli(): VaultCli {
 export interface SettingsAuth {
 	token?: string;
 	password?: string;
+	signal?: AbortSignal;
 	current: () => boolean;
 }
 
@@ -52,7 +53,7 @@ export interface SettingsAuth {
 export async function getSettings(signal?: AbortSignal, auth?: SettingsAuth): Promise<Settings> {
 	return settingsCli().json<Settings>(
 		["settings", ...(auth?.token ? ["--token", auth.token] : [])],
-		{ signal, password: auth?.password, current: auth?.current },
+		{ signal: auth?.signal ?? signal, password: auth?.password, current: auth?.current },
 	);
 }
 

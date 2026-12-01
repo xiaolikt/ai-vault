@@ -18,8 +18,8 @@ const STDERR_CAP = 16_000;
 export interface PromptHost {
 	hasUI: boolean;
 	ui: {
-		input(title: string, placeholder?: string, opts?: { timeout?: number; secret?: boolean }): Promise<string | undefined>;
-		confirm(title: string, message: string, opts?: { timeout?: number }): Promise<boolean>;
+		input(title: string, placeholder?: string, opts?: { timeout?: number; secret?: boolean; signal?: AbortSignal }): Promise<string | undefined>;
+		confirm(title: string, message: string, opts?: { timeout?: number; signal?: AbortSignal }): Promise<boolean>;
 	};
 }
 
@@ -53,7 +53,8 @@ function zenity(args: string[], signal?: AbortSignal): Promise<ZenityResult> {
 	const closed: ZenityResult = { spawned: false, code: 1, stdout: "", stderr: "" };
 	if (signal?.aborted) return Promise.resolve(closed);
 	const { promise, resolve } = Promise.withResolvers<ZenityResult>();
-	const child = spawn("zenity", args, { stdio: ["ignore", "pipe", "pipe"] });
+	const group = process.platform !== "win32";
+	const child = spawn("zenity", args, { stdio: ["ignore", "pipe", "pipe"], detached: group });
 	let out = "";
 	let err = "";
 	let settled = false;
@@ -65,14 +66,20 @@ function zenity(args: string[], signal?: AbortSignal): Promise<ZenityResult> {
 		signal?.removeEventListener("abort", onAbort);
 		resolve(result);
 	};
-	const onAbort = () => {
-		interrupted = 1;
-		child.kill("SIGKILL");
+	const stop = (code: number) => {
+		interrupted = code;
+		if (group && child.pid) {
+			try {
+				process.kill(-child.pid, "SIGKILL");
+			} catch {
+				child.kill("SIGKILL");
+			}
+		} else {
+			child.kill("SIGKILL");
+		}
 	};
-	const timer = setTimeout(() => {
-		interrupted = 5;
-		child.kill("SIGKILL");
-	}, DIALOG_MS);
+	const onAbort = () => stop(1);
+	const timer = setTimeout(() => stop(5), DIALOG_MS);
 	signal?.addEventListener("abort", onAbort, { once: true });
 	// Both pipes must be drained, or a chatty GTK fills one and blocks the dialog.
 	child.stdout?.on("data", (chunk: Buffer | string) => {
@@ -159,7 +166,7 @@ export async function promptSecret(
 		if (signal?.aborted) return undefined;
 	}
 	if (ctx?.hasUI) {
-		const value = await untilAborted(ctx.ui.input(title, label, { timeout: DIALOG_MS, secret: true }), signal);
+		const value = await untilAborted(ctx.ui.input(title, label, { timeout: DIALOG_MS, secret: true, signal }), signal);
 		if (signal?.aborted) return undefined;
 		return value && value.length > 0 ? value : undefined;
 	}
@@ -183,7 +190,7 @@ export async function promptText(
 		if (signal?.aborted) return undefined;
 	}
 	if (ctx?.hasUI) {
-		const value = await ctx.ui.input(title, label, { timeout: DIALOG_MS });
+		const value = await untilAborted(ctx.ui.input(title, label, { timeout: DIALOG_MS, signal }), signal);
 		if (signal?.aborted) return undefined;
 		return value;
 	}
@@ -221,7 +228,7 @@ export async function confirmWindow(
 		if (signal?.aborted) return false;
 	}
 	if (ctx?.hasUI) {
-		const ok = await ctx.ui.confirm(title, message, { timeout: DIALOG_MS });
+		const ok = await untilAborted(ctx.ui.confirm(title, message, { timeout: DIALOG_MS, signal }), signal);
 		if (signal?.aborted) return false;
 		return ok === true;
 	}

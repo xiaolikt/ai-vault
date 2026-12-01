@@ -316,6 +316,8 @@ interface CallOptions {
 	signal?: AbortSignal;
 	password?: string;
 	current?: () => boolean;
+	/** A successful write is still a success if its caller left while it committed. */
+	write?: boolean;
 }
 
 export class VaultCli {
@@ -343,7 +345,7 @@ export class VaultCli {
 		return this.invoke(args, opts);
 	}
 
-	private async invoke(args: string[], opts: CallOptions, onReady?: () => Promise<void>): Promise<CliRun> {
+	private async invoke(args: string[], opts: CallOptions, onReady?: () => Promise<void>, cancelOnEof = false): Promise<CliRun> {
 		const launch = this.launch;
 		if (!launch) {
 			throw new CliError(EXIT.error, undefined, "ai-vault CLI not found", "");
@@ -377,7 +379,10 @@ export class VaultCli {
 			let prompt: Promise<void> | undefined;
 			// The child may exit before it reads stdin, including on abort.
 			child.stdin.on("error", () => undefined);
-			const onAbort = () => child.kill("SIGKILL");
+			const onAbort = () => {
+				if (cancelOnEof) child.stdin.end();
+				else if (!opts.write) child.kill("SIGKILL");
+			};
 			opts.signal?.addEventListener("abort", onAbort, { once: true });
 			child.stdout?.on("data", (chunk: Buffer | string) => {
 				if (stdout.length < 32 * 1024 * 1024) stdout += chunk;
@@ -400,13 +405,12 @@ export class VaultCli {
 				else done();
 			});
 			// EOF releases a delegated prompt lock. Never send a password there.
-			if (!onReady) child.stdin.end(opts.stdin);
+			if (!onReady && !cancelOnEof) child.stdin.end(opts.stdin);
 		});
-		if (opts.current && !opts.current()) {
+		if ((!opts.write || run.code !== 0) && (opts.signal?.aborted || (opts.current && !opts.current()))) {
 			throw new CliError(EXIT.denied, undefined, "cancelled: vault session changed", "");
 		}
 		if (run.code !== 0) {
-			if (opts.signal?.aborted) throw new CliError(EXIT.denied, undefined, "aborted", "");
 			const match = NEEDS_UI.exec(run.stderr);
 			const step = match?.[1] as UiStep | undefined;
 			throw new CliError(run.code, step, message(run.stderr, `ai-vault exited with ${run.code}`), run.stderr, match?.[2]);
@@ -415,13 +419,39 @@ export class VaultCli {
 	}
 
 	/** Request an owned session. v0.15.0 issued one on plain tokenless status. */
-	async adoptStatus<T>(requester: string): Promise<T> {
+	async adoptStatus<T extends { mode: string; token?: string | null }>(requester: string): Promise<T> {
 		try {
 			return await this.json<T>(["status", "--requester", requester]);
 		} catch (error) {
 			if (!unsupported(error, "unexpected argument", "--requester")) throw error;
 		}
-		return this.json<T>(["status"]);
+		const legacy = await this.json<T>(["status"]);
+		// Replacement can happen between the failed probe and the fallback.
+		return legacy.mode === "time" && !legacy.token
+			? this.json<T>(["status", "--requester", requester])
+			: legacy;
+	}
+
+	/** A supervised native dialog returns only a password, never a token. */
+	async nativePassword(every: boolean, signal: AbortSignal): Promise<string | undefined> {
+		try {
+			const run = await this.invoke(["prompt-password", ...(every ? ["--every"] : []), "--json"], { signal }, undefined, true);
+			return (JSON.parse(run.stdout) as { password: string }).password;
+		} catch (error) {
+			if (unsupported(error, "unrecognized subcommand", "prompt-password")) return undefined;
+			throw error;
+		}
+	}
+
+	/** A supervised native set+confirm for a new store; undefined on an old CLI. */
+	async nativeInitPassword(signal: AbortSignal): Promise<string | undefined> {
+		try {
+			const run = await this.invoke(["prompt-password", "--init", "--json"], { signal }, undefined, true);
+			return (JSON.parse(run.stdout) as { password: string }).password;
+		} catch (error) {
+			if (unsupported(error, "unrecognized subcommand", "prompt-password")) return undefined;
+			throw error;
+		}
 	}
 
 	/** Share the Rust advisory lock with native windows in other processes. */
@@ -487,15 +517,15 @@ export class VaultCli {
 		const json = args.includes("--json") ? args : [...args, "--json"];
 		// In `every` mode the call already carries the master password: the CLI
 		// reuses it for the verification instead of asking for it again.
-		if (opts.password !== undefined) return this.run(json, opts);
+		if (opts.password !== undefined) return this.run(json, { ...opts, write: true });
 		try {
-			return await this.run(json, opts);
+			return await this.run(json, { ...opts, write: true });
 		} catch (error) {
 			if (!(error instanceof CliError) || !error.needsUi) throw error;
 			if (opts.current && !opts.current()) throw new CliError(EXIT.denied, undefined, "cancelled: vault session changed", "");
 			const password = await ask();
 			if (!password) throw new CliError(EXIT.denied, undefined, "cancelled: no password entered", "");
-			return this.run([...json, "--password-stdin"], { ...opts, stdin: `${password}\n` });
+			return this.run([...json, "--password-stdin"], { ...opts, write: true, stdin: `${password}\n` });
 		}
 	}
 }

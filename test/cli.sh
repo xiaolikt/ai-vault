@@ -218,6 +218,10 @@ ENTE_EXPIRY=$("$BIN" ente-session get --json | json expiresAt)
 [[ "$ENTE_EXPIRY" == "$((ENTE_SAVED + 3600000))" ]] && ok "saved key uses the shorter duration" || bad "unexpected Ente expiry: $ENTE_EXPIRY"
 check "allow a longer duration for fresh keys" 0 setting ente.hours 24
 [[ "$("$BIN" ente-session get --json | json expiresAt)" == "$ENTE_EXPIRY" ]] && ok "an existing deadline is never extended" || bad "Ente expiry was extended"
+check "save a new Ente key under the longer duration" 0 bash -c "printf 'NEW_TEST_KEY' | '$BIN' ente-session put --token '$TOKEN_HUMAN' --json"
+ENTE_SAVED=$("$BIN" ente-session get --json | json savedAt)
+ENTE_EXPIRY=$("$BIN" ente-session get --json | json expiresAt)
+[[ "$ENTE_EXPIRY" == "$((ENTE_SAVED + 24 * 3600000))" ]] && ok "fresh key inherits the new duration" || bad "unexpected fresh Ente expiry: $ENTE_EXPIRY"
 setting ente.unlock session >/dev/null
 check "switching back to session clears the ente key" 5 "$BIN" ente-session get
 

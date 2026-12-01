@@ -5,6 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { confirmWindow, promptSecret, promptText } from "../packages/pi-ai-vault/src/prompt.ts";
 
+// The mock zenity and xdpyinfo are posix shell scripts; Windows cannot run them.
+const posix = process.platform !== "win32" ? {} : { skip: "posix shell mocks" };
+
 const saved = {
 	PATH: process.env.PATH,
 	DISPLAY: process.env.DISPLAY,
@@ -68,7 +71,7 @@ function tui(calls) {
 	};
 }
 
-test("promptSecret reads the zenity window and does not ask the TUI", async () => {
+test("promptSecret reads the zenity window and does not ask the TUI", posix, async () => {
 	const { dir, log } = mockZenity();
 	process.env.ZENITY_VALUE = "window-secret";
 	delete process.env.ZENITY_CODE;
@@ -84,7 +87,7 @@ test("promptSecret reads the zenity window and does not ask the TUI", async () =
 	}
 });
 
-test("cancelling the window does not fall through to the TUI", async () => {
+test("cancelling the window does not fall through to the TUI", posix, async () => {
 	const { dir } = mockZenity();
 	process.env.ZENITY_CODE = "1";
 	const calls = [];
@@ -98,7 +101,7 @@ test("cancelling the window does not fall through to the TUI", async () => {
 	}
 });
 
-test("a silent zenity failure on an unreachable display falls back to the TUI", async () => {
+test("a silent zenity failure on an unreachable display falls back to the TUI", posix, async () => {
 	const { dir } = mockZenity();
 	process.env.ZENITY_CODE = "1";
 	process.env.XDPYINFO_FAIL = "1";
@@ -113,7 +116,7 @@ test("a silent zenity failure on an unreachable display falls back to the TUI", 
 	}
 });
 
-test("a zenity crash falls back to the TUI, a deny does not", async () => {
+test("a zenity crash falls back to the TUI, a deny does not", posix, async () => {
 	const { dir } = mockZenity();
 	process.env.ZENITY_CODE = "255";
 	process.env.ZENITY_STDERR = "This option is not available. Please see --help for all possible usages.";
@@ -127,7 +130,7 @@ test("a zenity crash falls back to the TUI, a deny does not", async () => {
 	}
 });
 
-test("exit 1 with only GTK diagnostics is a cancel, not a failed window", async () => {
+test("exit 1 with only GTK diagnostics is a cancel, not a failed window", posix, async () => {
 	const { dir } = mockZenity();
 	process.env.ZENITY_CODE = "1";
 	process.env.ZENITY_STDERR =
@@ -143,7 +146,7 @@ test("exit 1 with only GTK diagnostics is a cancel, not a failed window", async 
 	}
 });
 
-test("exit 1 with a startup error means no window opened: fall back to the TUI", async () => {
+test("exit 1 with a startup error means no window opened: fall back to the TUI", posix, async () => {
 	const { dir } = mockZenity();
 	process.env.ZENITY_CODE = "1";
 	process.env.ZENITY_STDERR = "This option is not available. Please see --help for all possible usages.";
@@ -157,7 +160,7 @@ test("exit 1 with a startup error means no window opened: fall back to the TUI",
 	}
 });
 
-test("exit 1 with 'cannot open display' falls back even behind a GTK prefix", async () => {
+test("exit 1 with 'cannot open display' falls back even behind a GTK prefix", posix, async () => {
 	const { dir } = mockZenity();
 	process.env.ZENITY_CODE = "1";
 	process.env.ZENITY_STDERR = "** (zenity:4242): WARNING **: cannot open display: :99";

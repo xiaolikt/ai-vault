@@ -11,6 +11,7 @@
 use std::{fs, path::{Path, PathBuf}};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::config::{self, UnlockMode};
 use crate::crypto;
@@ -19,7 +20,7 @@ use crate::session::now_ms;
 
 /// Which secret this file holds. They are sealed the same way but carry
 /// different names and different policies.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
     Bitwarden,
     Ente,
@@ -137,9 +138,18 @@ impl Stored {
     }
 
     pub fn key(&self, paths: &Paths, kind: Kind) -> Result<String, String> {
-        let bytes = zeroize::Zeroizing::new(fs::read(paths.wrap_key()).map_err(|e| format!("cannot read wrap key: {e}"))?);
-        let key = bytes.as_slice().try_into().map_err(|_| "invalid wrap key")?;
-        unseal(&crypto::Key::new(key), &self.sealed, self.aad(kind).as_bytes())
+        self.open_key(paths, kind)?.ok_or_else(|| "sealed session does not open under the wrap key".into())
+    }
+
+    fn open_key(&self, paths: &Paths, kind: Kind) -> Result<Option<String>, String> {
+        let bytes = match fs::read(paths.wrap_key()) {
+            Ok(bytes) => zeroize::Zeroizing::new(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("cannot read wrap key: {e}")),
+        };
+        Ok(bytes.as_slice().try_into().ok().and_then(|key| {
+            unseal(&crypto::Key::new(key), &self.sealed, self.aad(kind).as_bytes()).ok()
+        }))
     }
 }
 
@@ -175,7 +185,13 @@ fn time_deadline(saved_at: i64, policy: config::StorePolicy) -> i64 {
 
 fn write(paths: &Paths, kind: Kind, stored: &mut Stored, secret: &str) -> Result<(), String> {
     let bytes = reseal(paths, kind, stored, secret)?;
-    crypto::write_atomic(&paths.dir.join(kind.file()), &bytes)
+    write_private(&paths.dir.join(kind.file()), &bytes)
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    crypto::write_atomic(path, bytes)?;
+    crate::perms::restrict_file(path);
+    Ok(())
 }
 
 fn reseal(paths: &Paths, kind: Kind, stored: &mut Stored, secret: &str) -> Result<Vec<u8>, String> {
@@ -198,27 +214,84 @@ fn read(path: &Path) -> Result<Option<Vec<u8>>, String> {
 }
 
 pub struct PolicyChange {
-    path: PathBuf,
-    previous: Vec<u8>,
+    kind: Kind,
     replacement: Option<Vec<u8>>,
 }
 
+#[derive(Serialize, Deserialize)]
+struct PendingPolicy {
+    kind: Kind,
+    store_digest: [u8; 32],
+}
+
+fn journal(paths: &Paths) -> PathBuf {
+    paths.dir.join(".provider-policy.pending")
+}
+
+fn backup(paths: &Paths) -> PathBuf {
+    paths.dir.join(".provider-policy.previous")
+}
+
+fn rename(from: &Path, to: &Path) -> Result<(), String> {
+    fs::rename(from, to).map_err(|e| format!("cannot rename {} to {}: {e}", from.display(), to.display()))?;
+    if let Some(dir) = to.parent() {
+        crate::perms::sync_dir(dir);
+    }
+    Ok(())
+}
+
+fn exists(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("cannot inspect {}: {e}", path.display())),
+    }
+}
+
+/// Called on acquiring the store lock, before another writer can replace the
+/// ciphertext. The new store's digest determines whether to keep the change.
+pub fn recover_policy(paths: &Paths) -> Result<(), String> {
+    let journal = journal(paths);
+    let Some(bytes) = read(&journal)? else { return Ok(()) };
+    let pending: PendingPolicy = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("cannot read pending provider policy change: {e}"))?;
+    let backup = backup(paths);
+    if exists(&backup)? {
+        let committed = read(&paths.store())?
+            .is_some_and(|bytes| <[u8; 32]>::from(Sha256::digest(bytes)) == pending.store_digest);
+        if committed {
+            remove(&backup)?;
+        } else {
+            rename(&backup, &paths.dir.join(pending.kind.file()))?;
+        }
+    }
+    remove(&journal)?;
+    Ok(())
+}
+
 impl PolicyChange {
-    fn apply(&self) -> Result<(), String> {
+    fn apply(&self, paths: &Paths) -> Result<(), String> {
+        let path = paths.dir.join(self.kind.file());
         match &self.replacement {
-            Some(bytes) => crypto::write_atomic(&self.path, bytes),
-            None => remove(&self.path).map(|_| ()),
+            Some(bytes) => write_private(&path, bytes),
+            None => remove(&path).map(|_| ()),
         }
     }
 
-    pub fn commit(self, write_config: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
-        self.apply()?;
-        if let Err(err) = write_config() {
-            crypto::write_atomic(&self.path, &self.previous)
-                .map_err(|restore| format!("{err}; could not restore provider file: {restore}"))?;
+    fn stage(&self, paths: &Paths, store_bytes: &[u8]) -> Result<(), String> {
+        let pending = PendingPolicy { kind: self.kind, store_digest: Sha256::digest(store_bytes).into() };
+        let bytes = serde_json::to_vec(&pending).map_err(|e| format!("cannot serialize pending provider policy: {e}"))?;
+        write_private(&journal(paths), &bytes)?;
+        rename(&paths.dir.join(self.kind.file()), &backup(paths))?;
+        self.apply(paths)
+    }
+
+    pub fn commit(self, paths: &Paths, store_bytes: &[u8]) -> Result<(), String> {
+        if let Err(err) = self.stage(paths, store_bytes).and_then(|_| crypto::write_atomic(&paths.store(), store_bytes)) {
+            recover_policy(paths).map_err(|restore| format!("{err}; could not recover provider file: {restore}"))?;
             return Err(err);
         }
-        Ok(())
+        recover_policy(paths)
     }
 }
 
@@ -226,9 +299,11 @@ impl PolicyChange {
 /// only tighten an existing key's deadline; a fresh put uses the new policy.
 pub fn policy_change(paths: &Paths, kind: Kind, policy: config::StorePolicy) -> Result<Option<PolicyChange>, String> {
     let path = paths.dir.join(kind.file());
-    let Some(previous) = read(&path)? else { return Ok(None) };
     let replacement = if matches!(policy.unlock, UnlockMode::Time | UnlockMode::Never) {
-        let Ok(mut stored) = serde_json::from_slice::<Stored>(&previous) else { return Ok(None) };
+        let Some(previous) = read(&path)? else { return Ok(None) };
+        let Ok(mut stored) = serde_json::from_slice::<Stored>(&previous) else {
+            return Ok(Some(PolicyChange { kind, replacement: None }));
+        };
         let expires_at = if policy.unlock == UnlockMode::Time {
             let deadline = time_deadline(stored.saved_at, policy);
             Some(stored.expires_at.map_or(deadline, |existing| existing.min(deadline)))
@@ -238,22 +313,25 @@ pub fn policy_change(paths: &Paths, kind: Kind, policy: config::StorePolicy) -> 
         if expires_at.is_some_and(|deadline| deadline <= now_ms()) {
             None
         } else if stored.needs_policy_check() || stored.expires_at != expires_at {
-            let key = zeroize::Zeroizing::new(stored.key(paths, kind)?);
+            let Some(key) = stored.open_key(paths, kind)? else {
+                return Ok(Some(PolicyChange { kind, replacement: None }));
+            };
             stored.expires_at = expires_at;
             stored.policy_checked = true;
-            Some(reseal(paths, kind, &mut stored, &key)?)
+            Some(reseal(paths, kind, &mut stored, &zeroize::Zeroizing::new(key))?)
         } else {
             return Ok(None);
         }
     } else {
+        if !exists(&path)? { return Ok(None) }
         None
     };
-    Ok(Some(PolicyChange { path, previous, replacement }))
+    Ok(Some(PolicyChange { kind, replacement }))
 }
 
 pub fn reconcile(paths: &Paths, kind: Kind, policy: config::StorePolicy) -> Result<(), String> {
     if let Some(change) = policy_change(paths, kind, policy)? {
-        change.apply()?;
+        change.apply(paths)?;
     }
     Ok(())
 }
@@ -281,20 +359,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_failed_settings_write_preserves_the_saved_provider_file() {
+    fn interrupted_policy_changes_follow_the_committed_store() {
         let id = crate::store::random_id();
         let paths = Paths { dir: std::env::temp_dir().join(format!("ai-vault-providers-{id}")) };
         let kind = Kind::Bitwarden;
         let never = config::StorePolicy { unlock: UnlockMode::Never, hours: 8 };
+        crypto::write_atomic(&paths.store(), b"old test ciphertext").unwrap();
         save(&paths, kind, "test key", never).unwrap();
         let original = fs::read(paths.dir.join(kind.file())).unwrap();
         let change = policy_change(&paths, kind, config::StorePolicy::default()).unwrap().unwrap();
-        let error = change.commit(|| {
-            assert!(load(&paths, kind).unwrap().is_none());
-            Err("config write failed".into())
-        });
-        assert_eq!(error.unwrap_err(), "config write failed");
+        change.stage(&paths, b"new test ciphertext").unwrap();
+        assert!(load(&paths, kind).unwrap().is_none());
+        drop(crate::session::StoreLock::acquire(&paths).unwrap());
         assert_eq!(fs::read(paths.dir.join(kind.file())).unwrap(), original);
+        assert!(!journal(&paths).exists());
+
+        change.stage(&paths, b"new test ciphertext").unwrap();
+        crypto::write_atomic(&paths.store(), b"new test ciphertext").unwrap();
+        drop(crate::session::StoreLock::acquire(&paths).unwrap());
+        assert!(load(&paths, kind).unwrap().is_none());
+        assert!(!journal(&paths).exists() && !backup(&paths).exists());
+        fs::remove_dir_all(paths.dir).unwrap();
+    }
+
+    #[test]
+    fn an_unusable_cache_does_not_block_a_stricter_policy() {
+        let id = crate::store::random_id();
+        let paths = Paths { dir: std::env::temp_dir().join(format!("ai-vault-providers-{id}")) };
+        let never = config::StorePolicy { unlock: UnlockMode::Never, hours: 8 };
+        let time = config::StorePolicy { unlock: UnlockMode::Time, ..never };
+        save(&paths, Kind::Ente, "test key", never).unwrap();
+        fs::remove_file(paths.wrap_key()).unwrap();
+        policy_change(&paths, Kind::Ente, time).unwrap().unwrap().commit(&paths, b"updated settings").unwrap();
+        assert!(load(&paths, Kind::Ente).unwrap().is_none());
         fs::remove_dir_all(paths.dir).unwrap();
     }
 

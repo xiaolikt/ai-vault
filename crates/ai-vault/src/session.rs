@@ -486,7 +486,9 @@ impl StoreLock {
         // fs4 takes an OS lock on Unix (flock), Windows (LockFileEx) and macOS.
         <fs::File as fs4::fs_std::FileExt>::lock_exclusive(&file)
             .map_err(|e| format!("cannot lock {}: {e}", path.display()))?;
-        Ok(StoreLock { file, path })
+        let guard = StoreLock { file, path };
+        crate::sealed::recover_policy(paths)?;
+        Ok(guard)
     }
 }
 

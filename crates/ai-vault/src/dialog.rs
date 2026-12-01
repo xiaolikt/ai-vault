@@ -10,6 +10,8 @@
 //! they never turn into a second prompt. Every platform answers the value as
 //! UTF-8, whatever the terminal's code page is.
 
+use std::sync::atomic::AtomicBool;
+
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 use std::env;
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -26,6 +28,26 @@ pub enum Answer<T> {
     Cancelled,
     /// No window could be opened at all; ask the host UI instead.
     NoUi,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn wait_for_dialog(child: &mut std::process::Child, cancel: Option<&AtomicBool>) -> bool {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(DIALOG_SECONDS.into());
+    loop {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) || Instant::now() >= deadline {
+            break;
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(_) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    false
 }
 
 pub fn has_display() -> bool {
@@ -55,7 +77,7 @@ pub fn has_display() -> bool {
 
 #[cfg(target_os = "macos")]
 mod mac {
-    use super::{Answer, DIALOG_SECONDS};
+    use super::{Answer, AtomicBool, DIALOG_SECONDS};
     use std::process::{Command, Stdio};
 
     /// Escape a value for AppleScript's double-quoted string literals.
@@ -125,6 +147,32 @@ mod mac {
         }
     }
 
+    pub fn supervised_password(title: &str, label: &str, cancel: &AtomicBool) -> Answer<String> {
+        // Do not send this dialog to System Events: the window must belong
+        // to osascript so terminating and reaping it also closes the window.
+        let script = format!(
+            "set reply to display dialog \"{}\" with title \"{}\" default answer \"\" with hidden answer buttons {{\"{}\", \"OK\"}} default button \"OK\" giving up after {}\n\
+             if gave up of reply then return \"\"\nreturn text returned of reply",
+            quote(label), quote(title), crate::i18n::tr("Cancel", "取消"), DIALOG_SECONDS
+        );
+        let Ok(mut child) = Command::new("osascript")
+            .args(["-e", &script]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
+        else { return Answer::NoUi };
+        if !super::wait_for_dialog(&mut child, Some(cancel)) {
+            return Answer::Cancelled;
+        }
+        let Ok(output) = child.wait_with_output() else { return Answer::NoUi };
+        if !output.status.success() {
+            return if String::from_utf8_lossy(&output.stderr).contains("(-128)") {
+                Answer::Cancelled
+            } else {
+                Answer::NoUi
+            };
+        }
+        let password = String::from_utf8_lossy(&output.stdout).trim_end_matches(['\r', '\n']).to_string();
+        if password.is_empty() { Answer::Cancelled } else { Answer::Value(password) }
+    }
+
     pub fn prompt_text(title: &str, label: &str) -> Answer<String> {
         let script = format!(
             "tell application \"System Events\" to display dialog \"{}\" with title \"{}\" default answer \"\" buttons {{\"{}\", \"OK\"}} default button \"OK\" giving up after {}",
@@ -188,7 +236,7 @@ mod mac {
 
 #[cfg(target_os = "windows")]
 mod win {
-    use super::DIALOG_SECONDS;
+    use super::AtomicBool;
 
     /// Where `build.rs` leaves the dialog program, beside the CLI.
     const PROGRAM: &str = "dialog.exe";
@@ -318,27 +366,9 @@ mod win {
         beside.is_file().then_some(beside)
     }
 
-    fn wait(child: &mut std::process::Child) -> Option<bool> {
-        use std::time::{Duration, Instant};
-        // A window nobody answers must not hold the caller forever, exactly as
-        // zenity's --timeout does not. Closing it is a cancel.
-        let deadline = Instant::now() + Duration::from_secs(DIALOG_SECONDS as u64);
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => return Some(true),
-                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-            }
-        }
-    }
-
     /// Ask the dialog program. `Ok(None)` means it could not run or reported no
     /// screen: the caller decides what to do instead.
-    fn ask(kind: Kind, w: &Words, mask: bool, reveal: bool) -> Option<super::Answer<String>> {
+    fn ask(kind: Kind, w: &Words, mask: bool, reveal: bool, cancel: Option<&AtomicBool>) -> Option<super::Answer<String>> {
         use std::io::{Read, Write};
         use std::process::{Command, Stdio};
         use super::Answer;
@@ -353,7 +383,7 @@ mod win {
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(body.as_bytes());
         }
-        if wait(&mut child).is_none() {
+        if !super::wait_for_dialog(&mut child, cancel) {
             return Some(Answer::Cancelled);
         }
         let mut out = String::new();
@@ -373,11 +403,15 @@ mod win {
         // (as this did) typed an entry's password — revealable false — into a
         // plain, visible box: the program treats a password field it is not
         // told to mask as ordinary text.
-        ask(Kind::Secret, &words(title, label), true, revealable).unwrap_or(super::Answer::NoUi)
+        ask(Kind::Secret, &words(title, label), true, revealable, None).unwrap_or(super::Answer::NoUi)
+    }
+
+    pub fn supervised_password(title: &str, label: &str, cancel: &AtomicBool) -> super::Answer<String> {
+        ask(Kind::Secret, &words(title, label), true, true, Some(cancel)).unwrap_or(super::Answer::NoUi)
     }
 
     pub fn prompt_text(title: &str, label: &str) -> super::Answer<String> {
-        ask(Kind::Text, &words(title, label), false, false).unwrap_or(super::Answer::NoUi)
+        ask(Kind::Text, &words(title, label), false, false, None).unwrap_or(super::Answer::NoUi)
     }
 
     #[cfg(test)]
@@ -420,7 +454,7 @@ mod win {
     }
 
     pub fn confirm(title: &str, message: &str) -> super::Answer<bool> {
-        match ask(Kind::Confirm, &words(title, message), false, false) {
+        match ask(Kind::Confirm, &words(title, message), false, false, None) {
             Some(super::Answer::Value(_)) => super::Answer::Value(true),
             Some(super::Answer::Cancelled) => super::Answer::Cancelled,
             Some(super::Answer::NoUi) | None => super::Answer::NoUi,
@@ -677,6 +711,21 @@ fn prompt_secret_zenity(title: &str, label: &str) -> Answer<String> {
     }
 }
 
+/// A host controls the lifetime of a native master-password window.
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(unused_variables))]
+pub fn supervised_password(title: &str, label: &str, cancel: &AtomicBool) -> Answer<String> {
+    #[cfg(target_os = "macos")]
+    {
+        return mac::supervised_password(title, label, cancel);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        return win::supervised_password(title, label, cancel);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    Answer::NoUi
+}
+
 /// Plain text entry. Cancel is `Cancelled`; confirming an empty field is `""`.
 pub fn prompt_text(title: &str, label: &str) -> Answer<String> {
     #[cfg(target_os = "macos")]
@@ -754,6 +803,22 @@ fn confirm_zenity(title: &str, message: &str) -> Answer<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelling_a_supervised_dialog_reaps_the_child() {
+        use std::sync::atomic::Ordering;
+        let mut child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        let cancelled = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                cancelled.store(true, Ordering::Release);
+            });
+            assert!(!wait_for_dialog(&mut child, Some(&cancelled)));
+        });
+        assert!(child.try_wait().unwrap().is_some());
+    }
 
     #[test]
     fn dialog_text_cannot_forge_a_second_line() {

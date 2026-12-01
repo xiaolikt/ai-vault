@@ -96,8 +96,9 @@ interface Scope {
 	cancel: AbortController;
 	/** Cached entry count for the status line. */
 	items: number;
-	unlocking?: Promise<boolean | "every">;
+	unlocking?: { cancel: AbortController; waiters: number; result: Promise<UnlockModeName | false> };
 	locking?: Promise<void>;
+	pending: Set<Promise<unknown>>;
 }
 
 const cli = settingsCli();
@@ -157,7 +158,7 @@ async function lockNow(scope: Scope): Promise<void> {
 	const revoke = token && cli.available ? cli.run(["lock", "--token", token]) : undefined;
 	// A tokenless status can only adopt after the old token and any token
 	// minted by a superseded unlock have been cleaned up.
-	const pending = Promise.allSettled([locking, unlocking, revoke]).then(() => {
+	const pending = Promise.allSettled([locking, unlocking?.result, revoke, ...scope.pending]).then(() => {
 		if (scope.locking === pending) scope.locking = undefined;
 	});
 	scope.locking = pending;
@@ -167,7 +168,14 @@ async function lockNow(scope: Scope): Promise<void> {
 /** Args for a CLI call: this binding's token, or the machine-wide session. */
 const tokenArgs = ({ token }: { token?: string }): string[] => (token ? ["--token", token] : []);
 function callOpts(auth: SettingsAuth, signal?: AbortSignal) {
-	return { signal, password: auth.password, current: auth.current };
+	return { signal: auth.signal ?? signal, password: auth.password, current: auth.current };
+}
+
+function track<T>(scope: Scope, pending: Promise<T>): Promise<T> {
+	scope.pending.add(pending);
+	const done = () => { scope.pending.delete(pending); };
+	void pending.then(done, done);
+	return pending;
 }
 
 /** Share the reusable unlock, never the password or approval for an `every` call. */
@@ -176,41 +184,44 @@ async function ensureUnlocked(scope: Scope, ctx: Ctx, signal?: AbortSignal): Pro
 		note(ctx, CLI_MISSING, "error");
 		return;
 	}
-	const epoch = scope.epoch;
-	signal = signal ? AbortSignal.any([scope.cancel.signal, signal]) : scope.cancel.signal;
-	const current = () => epoch === scope.epoch && !signal?.aborted;
-	if (scope.locking) await untilAborted(scope.locking, signal);
+	const binding = scope.cancel.signal;
+	const combined = signal ? AbortSignal.any([binding, signal]) : binding;
+	const current = () => !combined.aborted;
+	if (scope.locking) await untilAborted(scope.locking, combined);
 	if (!current()) return;
-	const adopt = async (result: StatusResult | UnlockResult, owned: boolean) => {
-		// An explicitly supplied normal token can still be valid after an
-		// external switch to never. Keep ownership until our own lock.
-		const token = !result.auto && result.mode !== "every" ? result.token ?? undefined : undefined;
-		if (!current()) {
-			if (owned && token) await cli.run(["lock", "--token", token]).catch(() => undefined);
-			return false;
-		}
-		scope.items = result.items;
-		scope.token = token;
-		return result.mode === "every" ? "every" as const : true;
-	};
-	const askPassword = (label: string) => promptSecret(
+	const title = tr("ai-vault · unlock", "ai-vault · 解锁");
+	const askPassword = (label: string, promptSignal: AbortSignal) => promptSecret(
 		dialogs(ctx),
-		tr("ai-vault · unlock", "ai-vault · 解锁"),
+		title,
 		label,
-		signal,
-		(ask) => cli.withPromptLock(ask, { current, signal }),
+		promptSignal,
+		(ask) => cli.withPromptLock(ask, { signal: promptSignal, current: () => !promptSignal.aborted }),
 	);
 
-	if (!scope.unlocking) {
-		const pending = (async () => {
-			if (scope.token) {
+	const startUnlock = (attemptSignal: AbortSignal): Promise<UnlockModeName | false> => {
+		const adopt = async (result: StatusResult | UnlockResult, minted: boolean): Promise<UnlockModeName | false> => {
+			const mode = result.mode ?? (result.auto ? "never" : "time");
+			const token = !result.auto && mode !== "every" ? result.token ?? undefined : undefined;
+			if (attemptSignal.aborted) {
+				if (minted && token) await cli.run(["lock", "--token", token]).catch(() => undefined);
+				return false;
+			}
+			scope.items = result.items;
+			if (token) scope.token = token;
+			// Keep a normal token for cleanup in never mode, but do not use
+			// it for commands while the machine-wide session is available.
+			return mode;
+		};
+		return (async () => {
+			const existing = scope.token;
+			if (existing) {
 				try {
-					const status = await cli.json<StatusResult>(["status", ...tokenArgs(scope)], { signal });
+					const status = await cli.json<StatusResult>(["status", ...tokenArgs({ token: existing })], { signal: attemptSignal });
 					return await adopt(status, false);
 				} catch (error) {
 					if (!(error instanceof CliError) || !error.auth) throw error;
-					if (!current()) return false;
-					scope.token = undefined;
+					if (attemptSignal.aborted) return false;
+					if (scope.token === existing) scope.token = undefined;
 				}
 			}
 			try {
@@ -221,43 +232,72 @@ async function ensureUnlocked(scope: Scope, ctx: Ctx, signal?: AbortSignal): Pro
 				if (error instanceof CliError && error.needsUi === "password") return "every" as const;
 				if (!(error instanceof CliError) || !error.auth) throw error;
 			}
-			if (!current()) return false;
+			if (attemptSignal.aborted) return false;
 			const args = ["--requester", sessionLabel(ctx)];
-			// On Linux both paths use Zenity. Let the host own that process so
-			// it can cancel the window without killing a CLI that may mint a token.
-			// macOS and Windows have CLI-native dialogs instead.
+			let password: string | undefined;
 			if (process.platform !== "linux") {
 				try {
-					return await adopt(await cli.open<UnlockResult>("unlock", args, { signal }), true);
+					password = await cli.nativePassword(false, attemptSignal);
+					if (password === undefined && !attemptSignal.aborted) {
+						// Older binaries combine the dialog and mint. Let them
+						// finish so we can clean up a token even if cancelled.
+						return await adopt(await cli.open<UnlockResult>("unlock", args), true);
+					}
 				} catch (error) {
 					if (!(error instanceof CliError) || !error.needsUi) throw error;
-					if (!current()) return false;
 				}
 			}
-			const password = await askPassword(tr("local store master password", "本地库主密码"));
-			if (!password || !current()) return false;
+			password ??= await askPassword(tr("local store master password", "本地库主密码"), attemptSignal);
+			if (!password || attemptSignal.aborted) return false;
 			const result = await cli.open<UnlockResult>("unlock", [...args, "--password-stdin"], { stdin: `${password}\n` });
 			return await adopt(result, true);
-		})().finally(() => {
-			if (scope.unlocking === pending) scope.unlocking = undefined;
-		});
-		scope.unlocking = pending;
-	}
+		})();
+	};
 
 	try {
-		const unlocked = await untilAborted(scope.unlocking, signal);
+		// A new request must not join an attempt whose last waiter left.
+		while (scope.unlocking?.cancel.signal.aborted) {
+			await untilAborted(scope.unlocking.result.catch(() => undefined), combined);
+			if (!current()) return;
+		}
+		if (!scope.unlocking) {
+			const cancel = new AbortController();
+			const result = startUnlock(AbortSignal.any([binding, cancel.signal])).finally(() => {
+				if (scope.unlocking?.result === result) scope.unlocking = undefined;
+			});
+			scope.unlocking = { cancel, result, waiters: 0 };
+		}
+		const attempt = scope.unlocking;
+		attempt.waiters++;
+		let unlocked: UnlockModeName | false | undefined;
+		try {
+			unlocked = await untilAborted(attempt.result, combined);
+		} finally {
+			if (--attempt.waiters === 0) attempt.cancel.abort();
+		}
 		if (!unlocked || !current()) return;
 		if (unlocked !== "every") {
-			const { token } = scope;
-			return { token, current: () => current() && scope.token === token };
+			const owned = scope.token;
+			const token = unlocked === "never" ? undefined : owned;
+			return { token, signal: combined, current: () => current() && scope.token === owned };
 		}
 
-		const password = await askPassword(tr("master password (asked on every call)", "主密码（每次调用都会问）"));
+		const password = await track(scope, (async () => {
+			if (process.platform !== "linux") {
+				try {
+					const native = await cli.nativePassword(true, combined);
+					if (native !== undefined) return native;
+				} catch (error) {
+					if (!(error instanceof CliError) || !error.needsUi) throw error;
+				}
+			}
+			return askPassword(tr("master password (asked on every call)", "主密码（每次调用都会问）"), combined);
+		})());
 		if (!password || !current()) return;
-		const status = await cli.json<StatusResult>(["status"], { signal, password });
+		const status = await cli.json<StatusResult>(["status"], { signal: combined, password });
 		if (!current() || status.mode !== "every") return;
 		scope.items = status.items;
-		return { password, current };
+		return { password, signal: combined, current };
 	} catch (error) {
 		if (!current()) return;
 		if (error instanceof CliError && /not initialized/i.test(error.message)) note(ctx, NOT_INITIALIZED, "warning");
@@ -428,7 +468,7 @@ function vaultGetTool(scope: Scope, bw: BwState): ToolDefinition<typeof vaultGet
 							tr("ai-vault · read local password", "ai-vault · 读取本地密码"),
 							tr(`Entry: ${forDialog(params.name)}\nRequester: ${sub ? `subagent ${forDialog(sub, 32)}` : "main session"}\nReason: ${forDialog(params.reason ?? "(none given)", 120)}\n\n`, `条目: ${forDialog(params.name)}\n请求方: ${sub ? `子代理 ${forDialog(sub, 32)}` : "主会话"}\n原因: ${forDialog(params.reason ?? "(未说明)", 120)}\n\n`) +
 								tr("Allowing lets the same requester read it again for 5 minutes. The password enters the conversation.", "允许后 5 分钟内同一请求方可再次读取。密码会进入对话。"),
-							signal,
+							auth.signal,
 						);
 						// Relaying is our privilege as the host: sign the answer under the
 						// host secret so the CLI can tell us from the model's own bash.
@@ -448,7 +488,7 @@ function vaultGetTool(scope: Scope, bw: BwState): ToolDefinition<typeof vaultGet
 						};
 					}
 					if (error instanceof CliError && /^no such entry/.test(error.message)) {
-						return await bitwardenFallback(scope, auth, ctx, bw, params.name, params.reason, error.message, signal);
+						return await bitwardenFallback(scope, auth, ctx, bw, params.name, params.reason, error.message, auth.signal);
 					}
 					throw error;
 				}
@@ -574,9 +614,10 @@ interface SaveRequest {
 async function saveLocalEntry(scope: Scope, ctx: Ctx, req: SaveRequest): Promise<string> {
 	const auth = await ensureUnlocked(scope, ctx, req.signal);
 	if (!auth) return LOCKED;
+	const dialogSignal = auth.signal ?? req.signal;
 	let name = req.name?.trim() ?? "";
 	if (!name) {
-		const entered = await promptText(dialogs(ctx), tr("ai-vault · new entry", "ai-vault · 新条目"), tr("name", "名称"), req.signal);
+		const entered = await promptText(dialogs(ctx), tr("ai-vault · new entry", "ai-vault · 新条目"), tr("name", "名称"), dialogSignal);
 		name = entered?.trim() ?? "";
 	}
 	if (!name) return "cancelled: no entry name";
@@ -629,21 +670,21 @@ async function saveLocalEntry(scope: Scope, ctx: Ctx, req: SaveRequest): Promise
 						`Save the ${kind} entry "${forDialog(name)}".${meta ? `\n${meta}` : ""}\nA window opens next for each hidden field. Nothing enters the conversation.`,
 						`保存${kind}条目「${forDialog(name)}」。${meta ? `\n${meta}` : ""}\n接下来每个隐藏字段弹一个窗口。密码不会进入对话。`,
 					),
-					req.signal,
+					dialogSignal,
 				);
 				if (!ok) return `user denied saving "${name}"`;
 				args.push("--yes");
 				continue;
 			}
 			if (error.needsUi === "text") {
-				const entered = await promptText(dialogs(ctx), `ai-vault · ${name}`, tr("username (optional)", "用户名（可留空）"), req.signal);
+				const entered = await promptText(dialogs(ctx), `ai-vault · ${name}`, tr("username (optional)", "用户名（可留空）"), dialogSignal);
 				if (entered === undefined) return "cancelled";
 				args.push("--username", entered);
 				continue;
 			}
 			// needsUi === "password": one hidden field at a time, named by the CLI.
 			const field = error.field ?? ITEM_TYPES[kind].primary ?? "password";
-			const password = await promptSecret(dialogs(ctx), tr("ai-vault · password", "ai-vault · 密码"), `${name} · ${field}`, req.signal);
+			const password = await promptSecret(dialogs(ctx), tr("ai-vault · password", "ai-vault · 密码"), `${name} · ${field}`, dialogSignal);
 			if (!password) return "cancelled: no password entered";
 			secrets.set(field, password);
 		}
@@ -662,7 +703,7 @@ async function importBitwarden(
 	if (!auth) return { text: LOCKED, ok: false, count: 0 };
 	let meta: BitwardenMeta[];
 	try {
-		meta = await queryBitwarden(bw, ctx, search, signal, auth);
+		meta = await queryBitwarden(bw, ctx, search, auth.signal ?? signal, auth);
 	} catch (error) {
 		return { text: `Bitwarden: ${describe(error)}`, ok: false, count: 0 };
 	}
@@ -683,7 +724,7 @@ async function importBitwarden(
 	if (!allowed) return { text: "user denied the Bitwarden import", ok: false, count: 0 };
 	let drafts;
 	try {
-		drafts = await pullBitwardenItems(bw, ctx, search, signal, auth);
+		drafts = await pullBitwardenItems(bw, ctx, search, auth.signal ?? signal, auth);
 	} catch (error) {
 		return { text: `Bitwarden: ${describe(error)}`, ok: false, count: 0 };
 	}
@@ -743,6 +784,7 @@ async function initStore(scope: Scope, ctx: Ctx, label: string): Promise<void> {
 		return;
 	}
 	const epoch = scope.epoch;
+	const binding = scope.cancel.signal;
 	const finish = async (result: UnlockResult): Promise<void> => {
 		const token = result.auto ? undefined : result.token ?? undefined;
 		if (scope.epoch !== epoch) {
@@ -754,36 +796,55 @@ async function initStore(scope: Scope, ctx: Ctx, label: string): Promise<void> {
 		setStatus(ctx, scope);
 		note(ctx, tr(`ai-vault created: ${cli.dir}/store.json`, `ai-vault 已创建: ${cli.dir}/store.json`));
 	};
-	try {
-		await finish(await cli.open<UnlockResult>("init", ["--requester", label]));
-		return;
-	} catch (error) {
-		if (!(error instanceof CliError)) {
-			note(ctx, `ai-vault: ${describe(error)}`, "error");
+	// Prompting is not tracked: a lock or shutdown cancels it instead of
+	// waiting for the user. Only the non-interactive mint is, so a store is
+	// never half-created when the session goes away.
+	let password: string | undefined;
+	if (process.platform !== "linux") {
+		try {
+			password = await cli.nativeInitPassword(binding);
+			if (password === undefined && !binding.aborted) {
+				// Older binaries combine the dialog and the mint; a late token
+				// is revoked by finish's epoch check.
+				try {
+					await finish(await cli.open<UnlockResult>("init", ["--requester", label]));
+				} catch (error) {
+					note(ctx, `ai-vault: ${error instanceof CliError ? error.message : describe(error)}`, "error");
+				}
+				return;
+			}
+		} catch (error) {
+			if (!(error instanceof CliError) || !error.needsUi) {
+				if (error instanceof CliError && error.denied) note(ctx, error.message, "warning");
+				else note(ctx, `ai-vault: ${describe(error)}`, "error");
+				return;
+			}
+			// No native window on this machine: the host dialog asks below.
+		}
+	}
+	if (password === undefined && !binding.aborted) {
+		const pass = await promptSecret(dialogs(ctx), tr("ai-vault · set master password", "ai-vault · 创建主密码"), tr("at least 8 characters", "至少 8 位"), binding);
+		if (scope.epoch !== epoch || binding.aborted) return;
+		if (!pass || pass.length < 8) {
+			note(ctx, tr("cancelled, or the password is shorter than 8 characters", "已取消，或密码短于 8 位"), "warning");
 			return;
 		}
-		if (!error.needsUi) {
-			note(ctx, `ai-vault: ${error.message}`, "warning");
+		const again = await promptSecret(dialogs(ctx), tr("ai-vault · confirm master password", "ai-vault · 确认主密码"), tr("type it again", "再输入一次"), binding);
+		if (scope.epoch !== epoch || binding.aborted) return;
+		if (again !== pass) {
+			note(ctx, tr("the two passwords do not match; cancelled", "两次主密码不一致，已取消"), "warning");
 			return;
 		}
+		password = pass;
 	}
-	const pass = await promptSecret(dialogs(ctx), tr("ai-vault · set master password", "ai-vault · 创建主密码"), tr("at least 8 characters", "至少 8 位"));
-	if (scope.epoch !== epoch) return;
-	if (!pass || pass.length < 8) {
-		note(ctx, tr("cancelled, or the password is shorter than 8 characters", "已取消，或密码短于 8 位"), "warning");
-		return;
-	}
-	const again = await promptSecret(dialogs(ctx), tr("ai-vault · confirm master password", "ai-vault · 确认主密码"), tr("type it again", "再输入一次"));
-	if (scope.epoch !== epoch) return;
-	if (again !== pass) {
-		note(ctx, tr("the two passwords do not match; cancelled", "两次主密码不一致，已取消"), "warning");
-		return;
-	}
-	try {
-		await finish(await cli.open<UnlockResult>("init", ["--requester", label, "--password-stdin"], { stdin: `${pass}\n` }));
-	} catch (error) {
-		note(ctx, `ai-vault: ${error instanceof CliError ? error.message : describe(error)}`, "error");
-	}
+	if (!password || binding.aborted || scope.epoch !== epoch) return;
+	await track(scope, (async () => {
+		try {
+			await finish(await cli.open<UnlockResult>("init", ["--requester", label, "--password-stdin"], { stdin: `${password}\n` }));
+		} catch (error) {
+			note(ctx, `ai-vault: ${error instanceof CliError ? error.message : describe(error)}`, "error");
+		}
+	})());
 }
 
 function settingsText(s: Settings): string {
@@ -836,11 +897,14 @@ function commandHandler(scope: Scope, bw: BwState) {
 				if (scope.epoch !== epoch) return;
 				const { token } = scope;
 				try {
-					const status = await cli.json<StatusResult>(["status", ...tokenArgs({ token })]);
-					// Old CLIs mint a token even for a read-only status query.
-					if (!token && status.token && !status.auto) {
-						await cli.run(["lock", "--token", status.token]).catch(() => undefined);
-					}
+					const status = await track(scope, (async () => {
+						const result = await cli.json<StatusResult>(["status", ...tokenArgs({ token })]);
+						// Old CLIs mint a token even for a read-only status query.
+						if (!token && result.token && !result.auto) {
+							await cli.run(["lock", "--token", result.token]).catch(() => undefined);
+						}
+						return result;
+					})());
 					if (scope.epoch !== epoch) return;
 					scope.items = status.items;
 					setStatus(ctx, scope);
@@ -887,7 +951,7 @@ function commandHandler(scope: Scope, bw: BwState) {
 				// Saved sealed, so `ente.unlock = never | time` can use it.
 				const auth = await ensureUnlocked(scope, ctx);
 				if (!auth) return;
-				const key = await promptSecret(dialogs(ctx), tr("ai-vault · Ente key", "ai-vault · Ente 密钥"), tr("the key printed by ente vault key generate", "ente vault key generate 输出的密钥"));
+				const key = await promptSecret(dialogs(ctx), tr("ai-vault · Ente key", "ai-vault · Ente 密钥"), tr("the key printed by ente vault key generate", "ente vault key generate 输出的密钥"), auth.signal);
 				if (!key) {
 					note(ctx, tr("cancelled", "已取消"), "warning");
 					return;
@@ -924,7 +988,7 @@ function commandHandler(scope: Scope, bw: BwState) {
 				const turnOff = value === "off" || value === "false";
 				try {
 					const run = await cli.withPassword(["settings", "vault.confirm", turnOff ? "false" : "true", ...tokenArgs(auth)], () =>
-						promptSecret(dialogs(ctx), tr("ai-vault · master password", "ai-vault · 主密码"), tr("turn off the per-read confirmation", "关闭每次读取的确认窗")),
+						promptSecret(dialogs(ctx), tr("ai-vault · master password", "ai-vault · 主密码"), tr("turn off the per-read confirmation", "关闭每次读取的确认窗"), auth.signal),
 					callOpts(auth));
 					const updated = JSON.parse(run.stdout) as Settings;
 					note(
@@ -961,10 +1025,10 @@ function commandHandler(scope: Scope, bw: BwState) {
 					// `vault.unlock` opens its own password window (or answers
 					// needs-ui); the other keys do not prompt at all.
 					const run = await cli.withPassword(["settings", key, value, ...tokenArgs(auth)], () =>
-						promptSecret(dialogs(ctx), tr("ai-vault · master password", "ai-vault · 主密码"), tr("changing the unlock policy needs verification", "改变解锁模式需要验证")),
+						promptSecret(dialogs(ctx), tr("ai-vault · master password", "ai-vault · 主密码"), tr("changing the unlock policy needs verification", "改变解锁模式需要验证"), auth.signal),
 					callOpts(auth));
 					const updated = JSON.parse(run.stdout) as Settings;
-					if (["vault.unlock", "vault.mode", "unlock", "mode", "vault.hours", "hours", "vault.confirm", "confirm"].includes(key.toLowerCase())) {
+					if (auth.current() && ["vault.unlock", "vault.mode", "unlock", "mode", "vault.hours", "hours", "vault.confirm", "confirm"].includes(key.trim().toLowerCase())) {
 						await lockNow(scope);
 						setStatus(ctx, scope);
 					}
@@ -1003,9 +1067,9 @@ function commandHandler(scope: Scope, bw: BwState) {
 				const args = ["mode", "set", sub, ...tokenArgs(auth)];
 				if (hoursArg) args.push("--hours", hoursArg);
 				try {
-					const run = await cli.withPassword(args, () => promptSecret(dialogs(ctx), tr("ai-vault · master password", "ai-vault · 主密码"), tr("switch the unlock policy", "切换解锁模式")), callOpts(auth));
+					const run = await cli.withPassword(args, () => promptSecret(dialogs(ctx), tr("ai-vault · master password", "ai-vault · 主密码"), tr("switch the unlock policy", "切换解锁模式"), auth.signal), callOpts(auth));
 					const result = JSON.parse(run.stdout) as { mode: UnlockModeName; hours: number };
-					await lockNow(scope);
+					if (auth.current()) await lockNow(scope);
 					setStatus(ctx, scope);
 					const how =
 						result.mode === "never"
@@ -1079,7 +1143,7 @@ function commandHandler(scope: Scope, bw: BwState) {
 						note(ctx, `ai-vault: ${describe(error)}`, error instanceof CliError && error.denied ? "warning" : "error");
 						return;
 					}
-					const sure = await confirmWindow(dialogs(ctx), tr("ai-vault · delete entry", "ai-vault · 删除条目"), tr(`Delete "${forDialog(name)}"? This cannot be undone.`, `删除「${forDialog(name)}」？删除后无法恢复。`));
+					const sure = await confirmWindow(dialogs(ctx), tr("ai-vault · delete entry", "ai-vault · 删除条目"), tr(`Delete "${forDialog(name)}"? This cannot be undone.`, `删除「${forDialog(name)}」？删除后无法恢复。`), auth.signal);
 					if (!sure) return;
 					try {
 						const result = await cli.json<RemovingResult>([...args, "--yes"], callOpts(auth));
@@ -1108,7 +1172,7 @@ function commandHandler(scope: Scope, bw: BwState) {
 				try {
 					// A standing grant costs the master password, like a mode change.
 					const run = await cli.withPassword(args, () =>
-						promptSecret(dialogs(ctx), tr("ai-vault · grant read", "ai-vault · 授权读取"), tr("master password (lets this entry be read without confirmation for N minutes)", "主密码（给这条条目 N 分钟免确认）")),
+						promptSecret(dialogs(ctx), tr("ai-vault · grant read", "ai-vault · 授权读取"), tr("master password (lets this entry be read without confirmation for N minutes)", "主密码（给这条条目 N 分钟免确认）"), auth.signal),
 						callOpts(auth));
 					const result = JSON.parse(run.stdout) as { name: string; minutes: number };
 					setStatus(ctx, scope, "·granted");
@@ -1175,6 +1239,7 @@ function commandHandler(scope: Scope, bw: BwState) {
 						dialogs(ctx),
 						tr("ai-vault · import from Bitwarden", "ai-vault · 从 Bitwarden 导入"),
 						tr(`Import ${path} Bitwarden logins? Same-name entries are updated.`, `导入 ${path} 里的 Bitwarden 登录项？同名条目会被更新。`),
+						auth.signal,
 					);
 					if (!sure) return;
 					try {
@@ -1203,7 +1268,7 @@ function commandHandler(scope: Scope, bw: BwState) {
 
 export default function aiVault(pi: ExtensionAPI): void {
 	const omp = isOmpHost(pi);
-	const scope: Scope = { epoch: 0, items: 0, cancel: new AbortController() };
+	const scope: Scope = { epoch: 0, items: 0, cancel: new AbortController(), pending: new Set() };
 	const bw = newBwState();
 	pi.registerTool(vaultListTool(scope));
 	pi.registerTool(vaultGetTool(scope, bw));
@@ -1220,7 +1285,7 @@ export default function aiVault(pi: ExtensionAPI): void {
 	// or its grants. A /resume keeps them: same process, same user.
 	onSessionLeave(pi, omp, (reason) => {
 		if (reason === "resume") return;
-		void lockNow(scope);
+		return lockNow(scope);
 	});
 }
 

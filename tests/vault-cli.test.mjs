@@ -694,6 +694,35 @@ esac
 		rmSync(box, { recursive: true, force: true });
 	}
 });
+test("a tokenless legacy status is re-probed with --requester (the binary may have been replaced)", async () => {
+	const { VaultCli } = await import("../packages/pi-ai-vault/src/cli.ts");
+	const box = mkdtempSync(join(tmpdir(), "ai-vault-reprobe-"));
+	const executable = join(box, "ai-vault");
+	const marker = join(box, "probed");
+	const previous = process.env.AI_VAULT_BIN;
+	process.env.AI_VAULT_BIN = executable;
+	try {
+		writeFileSync(executable, `#!/bin/sh
+case "$1:$2" in
+status:--requester)
+	if [ ! -f "${marker}" ]; then : > "${marker}"; echo "error: unexpected argument '--requester' found" >&2; exit 2; fi
+	printf '{"mode":"time","requester":"%s","token":"t-new"}\\n' "$3" ;;
+status:*) printf '{"mode":"time","requester":"legacy","token":null}\\n' ;;
+*) exit 1 ;;
+esac
+`, { mode: 0o700 });
+		const client = new VaultCli();
+		// v0.15 minted a token on a plain status; a legacy answer with no token
+		// may also mean the binary was replaced between probe and fallback, so
+		// the owned-session request is retried instead of inherited.
+		const adopted = await client.adoptStatus("binding");
+		assert.equal(adopted.requester, "binding");
+		assert.equal(adopted.token, "t-new");
+	} finally {
+		process.env.AI_VAULT_BIN = previous;
+		rmSync(box, { recursive: true, force: true });
+	}
+});
 
 test("time mode: a second process with the store's secret adopts an existing unlock; one without it does not", async () => {
 	// The whole point of `time`: tab A unlocks, tab B (a fresh process, no
@@ -801,6 +830,203 @@ test("/vault mode never from a time-mode binding reaches the window, not a 'lock
 			if (value === undefined) delete process.env[key];
 			else process.env[key] = value;
 		}
+		rmSync(box, { recursive: true, force: true });
+	}
+});
+
+test("two callers share one unlock; cancelling the first leaves the second alive", { timeout: 15_000 }, async () => {
+	const box = mkdtempSync(join(tmpdir(), "ai-vault-shared-unlock-"));
+	const keys = ["AI_VAULT_DIR", "XDG_RUNTIME_DIR", "OMP_VAULT_MOCK"];
+	const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+	process.env.AI_VAULT_DIR = join(box, "store");
+	process.env.XDG_RUNTIME_DIR = join(box, "runtime");
+	process.env.OMP_VAULT_MOCK = box;
+	const cli = (args, input) => spawnSync(process.env.AI_VAULT_BIN, args, { input, encoding: "utf8" });
+	const b = bind(aiVault, true);
+	const ctx = makeCtx().ctx;
+	const controller = new AbortController();
+	try {
+		assert.equal(cli(["init", "--password-stdin"], `${PW}\n`).status, 0);
+		assert.equal(cli(["lock", "--all"]).status, 0);
+		answers.master(box, PW);
+		writeFileSync(join(box, "hold-master"), "");
+		const promptsBefore = dialogTrace(box).split("\n").filter((line) => line.startsWith("--password")).length;
+		const first = b.tools.get("vault_list").execute("first", {}, controller.signal, undefined, ctx);
+		const second = b.tool("vault_list", {}, ctx);
+		for (let i = 0; i < 100 && !existsSync(join(box, "master-open")); i++) await delay(20);
+		assert.ok(existsSync(join(box, "master-open")), "the shared unlock opened its window");
+		controller.abort();
+		assert.equal((await first).isError, true, "the cancelled caller fails");
+		writeFileSync(join(box, "master-release"), "");
+		assert.equal((await second).isError, undefined, "the surviving caller still unlocks");
+		const promptsAfter = dialogTrace(box).split("\n").filter((line) => line.startsWith("--password")).length;
+		assert.equal(promptsAfter, promptsBefore + 1, "one window served both callers");
+		assert.equal(readdirSync(join(box, "runtime", "ai-vault", "sessions")).length, 1, "the unlock was not cancelled with the first caller");
+	} finally {
+		controller.abort();
+		for (const key of keys) {
+			if (previous[key] === undefined) delete process.env[key];
+			else process.env[key] = previous[key];
+		}
+		rmSync(box, { recursive: true, force: true });
+	}
+});
+
+test("a session shutdown is awaited: the binding's token is revoked when the event returns", { timeout: 12_000 }, async () => {
+	const box = mkdtempSync(join(tmpdir(), "ai-vault-shutdown-"));
+	const keys = ["AI_VAULT_DIR", "XDG_RUNTIME_DIR", "OMP_VAULT_MOCK"];
+	const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+	process.env.AI_VAULT_DIR = join(box, "store");
+	process.env.XDG_RUNTIME_DIR = join(box, "runtime");
+	process.env.OMP_VAULT_MOCK = box;
+	const cli = (args, input) => spawnSync(process.env.AI_VAULT_BIN, args, { input, encoding: "utf8" });
+	const b = bind(aiVault, false);
+	const ctx = makeCtx().ctx;
+	try {
+		assert.equal(cli(["init", "--password-stdin"], `${PW}\n`).status, 0);
+		assert.equal(cli(["lock", "--all"]).status, 0);
+		answers.master(box, PW);
+		assert.equal((await b.tool("vault_list", {}, ctx)).isError, undefined);
+		const sessions = join(box, "runtime", "ai-vault", "sessions");
+		assert.equal(readdirSync(sessions).length, 1, "the binding holds one token");
+		// The leave handler returns its cleanup; a host that awaits the event
+		// (pi does on shutdown) only continues once the token is gone.
+		await b.fire("session_shutdown", { reason: "quit" }, ctx);
+		assert.deepEqual(readdirSync(sessions), [], "the token is revoked before the event resolves");
+	} finally {
+		for (const key of keys) {
+			if (previous[key] === undefined) delete process.env[key];
+			else process.env[key] = previous[key];
+		}
+		rmSync(box, { recursive: true, force: true });
+	}
+});
+
+test("an external switch to never drops the stale token; reads use the machine session", { timeout: 12_000 }, async () => {
+	const box = mkdtempSync(join(tmpdir(), "ai-vault-never-"));
+	const keys = ["AI_VAULT_DIR", "XDG_RUNTIME_DIR", "OMP_VAULT_MOCK"];
+	const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+	process.env.AI_VAULT_DIR = join(box, "store");
+	process.env.XDG_RUNTIME_DIR = join(box, "runtime");
+	process.env.OMP_VAULT_MOCK = box;
+	const bin = process.env.AI_VAULT_BIN;
+	const cli = (args, input) => spawnSync(bin, args, { input, encoding: "utf8" });
+	const b = bind(aiVault, true);
+	const ctx = makeCtx().ctx;
+	try {
+		const init = JSON.parse(cli(["init", "--password-stdin", "--json"], `${PW}\n`).stdout);
+		assert.equal(cli(["add", "--name", "StaleRead", "--username", "u", "--password-stdin", "--yes", "--token", init.token], "stale-pw\n").status, 0);
+		assert.equal(cli(["lock", "--all"]).status, 0);
+		answers.master(box, PW);
+		assert.equal((await b.tool("vault_list", {}, ctx)).isError, undefined);
+		const sessions = join(box, "runtime", "ai-vault", "sessions");
+		assert.equal(readdirSync(sessions).length, 1, "the binding unlocked with its own token");
+		// An outside client switches the store to never and revokes everything.
+		const outsider = JSON.parse(cli(["unlock", "--password-stdin", "--json"], `${PW}\n`).stdout).token;
+		assert.equal(cli(["settings", "vault.unlock", "never", "--password-stdin", "--token", outsider], `${PW}\n`).status, 0);
+		assert.equal(cli(["lock", "--all"]).status, 0);
+		// lock --all also deletes the machine session, so the never-mode key is
+		// gone from disk: exactly one re-unlock prompt re-derives it, and the
+		// stale Normal token plays no part in either the unlock or the read.
+		answers.master(box, PW);
+		const promptsBefore = dialogTrace(box).split("\n").filter((line) => line.startsWith("--password")).length;
+		const read = await b.tool("vault_get", { name: "StaleRead" }, ctx);
+		assert.equal(read.isError, undefined, textOf(read));
+		assert.match(textOf(read), /stale-pw/);
+		const promptsAfter = dialogTrace(box).split("\n").filter((line) => line.startsWith("--password")).length;
+		assert.equal(promptsAfter, promptsBefore + 1, "one re-unlock prompt, not a stale-token read");
+		assert.ok(existsSync(join(box, "store", "agent.session.json")), "never mode runs on the machine session");
+		assert.ok(!existsSync(sessions) || readdirSync(sessions).length === 0, "the stale token is gone, not reused");
+	} finally {
+		for (const key of keys) {
+			if (previous[key] === undefined) delete process.env[key];
+			else process.env[key] = previous[key];
+		}
+		rmSync(box, { recursive: true, force: true });
+	}
+});
+
+test("a host password prompt receives the abort signal and the secret flag", { timeout: 12_000 }, async () => {
+	const box = mkdtempSync(join(tmpdir(), "ai-vault-host-signal-"));
+	const keys = ["AI_VAULT_DIR", "XDG_RUNTIME_DIR", "OMP_VAULT_MOCK", "DISPLAY", "WAYLAND_DISPLAY"];
+	const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+	process.env.AI_VAULT_DIR = join(box, "store");
+	process.env.XDG_RUNTIME_DIR = join(box, "runtime");
+	process.env.OMP_VAULT_MOCK = box;
+	delete process.env.DISPLAY;
+	delete process.env.WAYLAND_DISPLAY;
+	const cli = (args, input) => spawnSync(process.env.AI_VAULT_BIN, args, { input, encoding: "utf8" });
+	const b = bind(aiVault, true);
+	const controller = new AbortController();
+	try {
+		assert.equal(cli(["init", "--password-stdin"], `${PW}\n`).status, 0);
+		assert.equal(cli(["lock", "--all"]).status, 0);
+		let seen;
+		let opened;
+		const opening = new Promise((resolve) => { opened = resolve; });
+		const ctx = makeCtx({
+			input: (title, placeholder, opts) => {
+				seen = opts;
+				opened();
+				return new Promise(() => {});
+			},
+		}).ctx;
+		const pending = b.tools.get("vault_list").execute("signal", {}, controller.signal, undefined, ctx);
+		await Promise.race([opening, pending.then(() => assert.fail("list finished before its password prompt"))]);
+		assert.equal(seen?.secret, true, "a master password is typed into a secret field");
+		assert.ok(seen?.signal instanceof AbortSignal, "the prompt carries the caller's signal");
+		controller.abort();
+		assert.equal((await pending).isError, true);
+		assert.equal(seen.signal.aborted, true, "cancelling the call reaches the open prompt");
+	} finally {
+		controller.abort();
+		for (const key of keys) {
+			if (previous[key] === undefined) delete process.env[key];
+			else process.env[key] = previous[key];
+		}
+		rmSync(box, { recursive: true, force: true });
+	}
+});
+
+test("prompt-password stays host-only and a closed control pipe mints nothing", () => {
+	const box = mkdtempSync(join(tmpdir(), "ai-vault-prompt-password-"));
+	const bin = process.env.AI_VAULT_BIN;
+	const env = { ...process.env, AI_VAULT_DIR: join(box, "store"), XDG_RUNTIME_DIR: join(box, "runtime") };
+	try {
+		const plain = spawnSync(bin, ["prompt-password", "--json"], {
+			env: { ...env, AI_VAULT_HOST: "", AI_VAULT_HOST_SECRET: "" },
+			encoding: "utf8",
+		});
+		assert.equal(plain.status, 2, "not a host: a usage error");
+		assert.equal(plain.stdout.trim(), "");
+		const host = { ...env, AI_VAULT_HOST: "1", AI_VAULT_HOST_SECRET: "a".repeat(64) };
+		assert.equal(spawnSync(bin, ["init", "--password-stdin"], { input: `${PW}\n`, env: host, encoding: "utf8" }).status, 0);
+		const sessions = join(box, "runtime", "ai-vault", "sessions");
+		const before = existsSync(sessions) ? readdirSync(sessions).length : 0;
+		// stdin closes at once: the control pipe says cancel. Denied (or, where
+		// no native window exists, needs-ui) — never a password, never a token.
+		const eof = spawnSync(bin, ["prompt-password", "--json"], { env: host, encoding: "utf8" });
+		assert.notEqual(eof.status, 0);
+		assert.doesNotMatch(eof.stdout, /"password"/, "no password leaves the cancelled dialog");
+		const after = existsSync(sessions) ? readdirSync(sessions).length : 0;
+		assert.equal(after, before, "prompt-password never mints a session");
+	} finally {
+		rmSync(box, { recursive: true, force: true });
+	}
+});
+
+test("a garbled CLI answer is a clean error, not a parse exception", async () => {
+	const { VaultCli } = await import("../packages/pi-ai-vault/src/cli.ts");
+	const box = mkdtempSync(join(tmpdir(), "ai-vault-garbled-"));
+	const executable = join(box, "ai-vault");
+	const previous = process.env.AI_VAULT_BIN;
+	process.env.AI_VAULT_BIN = executable;
+	try {
+		writeFileSync(executable, "#!/bin/sh\nprintf 'not json\\n'\n", { mode: 0o700 });
+		const client = new VaultCli();
+		await assert.rejects(() => client.json(["status"]), /non-JSON/);
+	} finally {
+		process.env.AI_VAULT_BIN = previous;
 		rmSync(box, { recursive: true, force: true });
 	}
 });

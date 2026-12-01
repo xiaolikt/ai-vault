@@ -92,8 +92,8 @@ export function makeCtx({ sessionId, agent, hasUI = true, input, confirm } = {})
 		ui: {
 			notify: (message, type = "info") => notes.push({ type, message }),
 			setStatus() {},
-			input: (title, placeholder) => (input ? input(title, placeholder) : Promise.resolve(undefined)),
-			confirm: (title, message) => (confirm ? confirm(title, message) : Promise.resolve(false)),
+			input: (title, placeholder, opts) => (input ? input(title, placeholder, opts) : Promise.resolve(undefined)),
+			confirm: (title, message, opts) => (confirm ? confirm(title, message, opts) : Promise.resolve(false)),
 		},
 	};
 	return {

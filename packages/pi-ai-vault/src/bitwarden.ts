@@ -667,7 +667,13 @@ async function ensureUnlocked(st: BwState, ctx: ExtensionContext | undefined, si
 		st.verifiedAt = 0;
 		releaseSessionKey();
 	}
-	if (st.inFlight) return st.inFlight;
+	if (st.inFlight) {
+		const key = await st.inFlight;
+		// The shared attempt answers every waiter; the local vault session a
+		// waiter arrived with may be gone by the time it resolves.
+		if (auth && !auth.current()) throw new Error("cancelled: vault session changed");
+		return key;
+	}
 
 	const epoch = st.epoch;
 	const pending = (async () => {
@@ -680,7 +686,7 @@ async function ensureUnlocked(st: BwState, ctx: ExtensionContext | undefined, si
 			);
 			if (saved?.key) {
 				const verify = await bwStatus(saved.key, signal);
-				if (verify?.status === "unlocked" && epoch === st.epoch && !signal?.aborted) {
+				if (verify?.status === "unlocked" && epoch === st.epoch && !signal?.aborted && (!auth || auth.current())) {
 					st.key = saved.key;
 					st.verifiedAt = Date.now();
 					acquireSessionKey();
@@ -688,10 +694,13 @@ async function ensureUnlocked(st: BwState, ctx: ExtensionContext | undefined, si
 					return saved.key;
 				}
 			}
-		} catch {
+		} catch (error) {
+			// "No saved key" and "your local-vault session is gone" are the same
+			// CLI error here; only the first may fall through to the password.
+			if (auth && !auth.current()) throw error;
 			/* absent or expired: fall through to the password */
 		}
-		if (epoch !== st.epoch || signal?.aborted) throw new Error("Cancelled.");
+		if (epoch !== st.epoch || signal?.aborted || (auth && !auth.current())) throw new Error("Cancelled.");
 
 		const status = await bwStatus(undefined, signal); // no session env
 		if (status?.status === "unauthenticated") throw new Error(BW_LOGIN_HINT);
@@ -711,8 +720,8 @@ async function ensureUnlocked(st: BwState, ctx: ExtensionContext | undefined, si
 		if (!key) throw new Error("Unlock failed: empty session key.");
 		const verify = await bwStatus(key, signal);
 		if (verify?.status !== "unlocked") throw new Error("Unlock failed: session key not accepted.");
-		// /bw lock or a session switch ran while the password window was open.
-		if (epoch !== st.epoch || signal?.aborted) throw new Error("Cancelled.");
+		// /bw lock, a session switch, or a local-vault lock ran while the password window was open.
+		if (epoch !== st.epoch || signal?.aborted || (auth && !auth.current())) throw new Error("Cancelled.");
 		st.key = key;
 		st.verifiedAt = Date.now();
 		acquireSessionKey();

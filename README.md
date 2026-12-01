@@ -25,9 +25,11 @@ imported it, that one didn't".
 - **Sessions do not live in the agent process.** `ai-vault unlock` derives the
   key and writes a short token file; the extension only holds the token id. If
   the agent crashes, reloads or switches session, the key expires with the token.
-- **One dialog implementation.** With a desktop the CLI opens its own window;
-  without one it exits with code `3` and only then does the extension use its
-  host's prompt. Two windows never compete for input.
+- **One dialog implementation.** A password window is owned by a CLI process:
+  its own dialog for a terminal user, or a supervised one (`prompt-password`)
+  that a host cancels by closing a pipe. Where no window can open the CLI exits
+  with code `3` and only then does the extension use its host's prompt. Two
+  windows never compete for input.
 - **Easy to add a host.** Any new agent, in any language, uses the same store if
   it can run `ai-vault get <name> --json`.
 
@@ -480,12 +482,16 @@ After an upgrade, run `ai-vault unlock` once to check older saved Ente and
 Bitwarden keys against their configured policies. Migration or a stricter
 policy can shorten an existing key's expiry, but never extend it.
 
-Older binaries cannot read the migrated provider files. If you roll back,
-unlock Bitwarden or generate and save an Ente key again with that version.
-An encrypted vault with a session revocation epoch also upgrades to store
-format 2 on the first password unlock or write. Older binaries cannot open
-format 2. Back up the encrypted store before upgrading if you need a rollback;
-restoring a backup also restores that snapshot's settings and entries.
+Binaries older than v0.16 cannot read the migrated provider files (v0.16.0
+can). If you roll back past v0.16, unlock Bitwarden or generate and save an
+Ente key again with that version. An encrypted vault with a session revocation
+epoch also upgrades to store format 2 on the first password unlock or write,
+and no v0.16 binary opens format 2. A provider policy change interrupted by a
+crash is finished or rolled back from its journal the next time the store is
+opened — only this version recovers the journal, so let it run once before
+rolling back. Back up the encrypted store before upgrading if you need a
+rollback; restoring a backup also restores that snapshot's settings and
+entries.
 
 pi-ai-vault is only a client of that CLI and keeps no Ente key of its own:
 
@@ -610,6 +616,12 @@ npm run test:cli            # the binary alone: headless exit-code contract, enc
 npm run typecheck
 bash test/smoke.sh pi       # smoke on a real host (needs model credentials)
 ```
+
+On an interactive macOS or Windows desktop, run `cargo build --release --locked`
+and `node --test tests/native-password.test.mjs` to check native password
+cancellation. The test opens real dialogs briefly, closes their host pipe,
+and verifies the window process exits and the lock can be used again. It
+does not need model credentials. The same check runs in CI on both platforms.
 
 Layout:
 
