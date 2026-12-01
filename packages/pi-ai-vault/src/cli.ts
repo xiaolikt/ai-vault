@@ -320,8 +320,6 @@ interface CallOptions {
 
 export class VaultCli {
 	private readonly launch = resolveLaunch();
-	private legacyStatus = false;
-	private legacyPromptLock = false;
 	private prompting = false;
 	/** The program that gets started: `AI_VAULT_BIN` when that was set. */
 	readonly bin = this.launch?.program;
@@ -361,10 +359,14 @@ export class VaultCli {
 			// not as a bare exception from inside the promise.
 			// `every` mode: the master password travels in the child's environment,
 			// never on the command line, and lives for exactly this call.
-			const env = { ...process.env, ...this.host.env() };
-			// The extension owns its tokens. Ambient CLI credentials are not an
-			// owned unlock and must not override tokenless discovery or cleanup.
-			delete env.AI_VAULT_TOKEN;
+			const hostEnv = this.host.env();
+			const owned = new Set([...Object.keys(hostEnv), "AI_VAULT_TOKEN", "AI_VAULT_PASSWORD"]);
+			const env = { ...process.env };
+			// A spread loses process.env's case-insensitive lookup on Windows.
+			for (const key of Object.keys(env)) {
+				if (owned.has(process.platform === "win32" ? key.toUpperCase() : key)) delete env[key];
+			}
+			Object.assign(env, hostEnv);
 			if (opts.password !== undefined) env.AI_VAULT_PASSWORD = opts.password;
 			const child = startCli(launch, args, env, () => {
 				opts.signal?.removeEventListener("abort", onAbort);
@@ -373,6 +375,8 @@ export class VaultCli {
 			let stdout = "";
 			let stderr = "";
 			let prompt: Promise<void> | undefined;
+			// The child may exit before it reads stdin, including on abort.
+			child.stdin.on("error", () => undefined);
 			const onAbort = () => child.kill("SIGKILL");
 			opts.signal?.addEventListener("abort", onAbort, { once: true });
 			child.stdout?.on("data", (chunk: Buffer | string) => {
@@ -398,7 +402,11 @@ export class VaultCli {
 			// EOF releases a delegated prompt lock. Never send a password there.
 			if (!onReady) child.stdin.end(opts.stdin);
 		});
+		if (opts.current && !opts.current()) {
+			throw new CliError(EXIT.denied, undefined, "cancelled: vault session changed", "");
+		}
 		if (run.code !== 0) {
+			if (opts.signal?.aborted) throw new CliError(EXIT.denied, undefined, "aborted", "");
 			const match = NEEDS_UI.exec(run.stderr);
 			const step = match?.[1] as UiStep | undefined;
 			throw new CliError(run.code, step, message(run.stderr, `ai-vault exited with ${run.code}`), run.stderr, match?.[2]);
@@ -408,19 +416,16 @@ export class VaultCli {
 
 	/** Request an owned session. v0.15.0 issued one on plain tokenless status. */
 	async adoptStatus<T>(requester: string): Promise<T> {
-		if (!this.legacyStatus) {
-			try {
-				return await this.json<T>(["status", "--requester", requester]);
-			} catch (error) {
-				if (!unsupported(error, "unexpected argument", "--requester")) throw error;
-				this.legacyStatus = true;
-			}
+		try {
+			return await this.json<T>(["status", "--requester", requester]);
+		} catch (error) {
+			if (!unsupported(error, "unexpected argument", "--requester")) throw error;
 		}
 		return this.json<T>(["status"]);
 	}
 
 	/** Share the Rust advisory lock with native windows in other processes. */
-	async withPromptLock(ask: () => Promise<string | undefined>, opts: Pick<CallOptions, "current">): Promise<string | undefined> {
+	async withPromptLock<T>(ask: () => Promise<T>, opts: Pick<CallOptions, "current" | "signal">): Promise<T | undefined> {
 		if (this.prompting) {
 			throw new CliError(EXIT.error, undefined, tr(
 				"another password window is already open for this store — answer it, or close it, and try again",
@@ -429,19 +434,18 @@ export class VaultCli {
 		}
 		this.prompting = true;
 		try {
-			if (!this.legacyPromptLock) {
-				let answer: string | undefined;
-				try {
-					await this.invoke(["prompt-lock"], opts, async () => {
-						if (!opts.current || opts.current()) answer = await ask();
-					});
-					return answer;
-				} catch (error) {
-					if (!unsupported(error, "unrecognized subcommand", "prompt-lock")) throw error;
-					this.legacyPromptLock = true;
-				}
+			let answer: T | undefined;
+			try {
+				// Once ready, the desktop prompt handles cancellation itself.
+				// Keep the lock until that process has actually exited.
+				await this.invoke(["prompt-lock"], { current: opts.current }, async () => {
+					if (!opts.signal?.aborted && (!opts.current || opts.current())) answer = await ask();
+				});
+				return answer;
+			} catch (error) {
+				if (!unsupported(error, "unrecognized subcommand", "prompt-lock")) throw error;
 			}
-			return !opts.current || opts.current() ? await ask() : undefined;
+			return !opts.signal?.aborted && (!opts.current || opts.current()) ? await ask() : undefined;
 		} finally {
 			this.prompting = false;
 		}

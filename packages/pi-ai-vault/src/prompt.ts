@@ -27,6 +27,20 @@ export function hasDisplay(): boolean {
 	return !!(process.env.DISPLAY || process.env.WAYLAND_DISPLAY);
 }
 
+/** Stop waiting without requiring a cancellation API from the host UI. */
+export function untilAborted<T>(pending: Promise<T>, signal?: AbortSignal): Promise<T | undefined> {
+	if (!signal) return pending;
+	return new Promise((resolve, reject) => {
+		const aborted = () => {
+			signal.removeEventListener("abort", aborted);
+			resolve(undefined);
+		};
+		signal.addEventListener("abort", aborted, { once: true });
+		if (signal.aborted) aborted();
+		void pending.then(resolve, reject).finally(() => signal.removeEventListener("abort", aborted));
+	});
+}
+
 interface ZenityResult {
 	/** False when zenity could not be started. */
 	spawned: boolean;
@@ -43,6 +57,7 @@ function zenity(args: string[], signal?: AbortSignal): Promise<ZenityResult> {
 	let out = "";
 	let err = "";
 	let settled = false;
+	let interrupted: number | undefined;
 	const finish = (result: ZenityResult) => {
 		if (settled) return;
 		settled = true;
@@ -51,12 +66,12 @@ function zenity(args: string[], signal?: AbortSignal): Promise<ZenityResult> {
 		resolve(result);
 	};
 	const onAbort = () => {
+		interrupted = 1;
 		child.kill("SIGKILL");
-		finish({ spawned: true, code: 1, stdout: "", stderr: "" });
 	};
 	const timer = setTimeout(() => {
+		interrupted = 5;
 		child.kill("SIGKILL");
-		finish({ spawned: true, code: 5, stdout: "", stderr: "" });
 	}, DIALOG_MS);
 	signal?.addEventListener("abort", onAbort, { once: true });
 	// Both pipes must be drained, or a chatty GTK fills one and blocks the dialog.
@@ -70,7 +85,9 @@ function zenity(args: string[], signal?: AbortSignal): Promise<ZenityResult> {
 		// ENOENT or a failed spawn: the caller may use the host dialog.
 		finish({ spawned: false, code: e.code === "ENOENT" ? 127 : -1, stdout: "", stderr: "" });
 	});
-	child.on("close", (code) => finish({ spawned: true, code: code ?? -1, stdout: out, stderr: err }));
+	child.on("close", (code) => finish(interrupted === undefined
+		? { spawned: true, code: code ?? -1, stdout: out, stderr: err }
+		: { spawned: true, code: interrupted, stdout: "", stderr: "" }));
 	return promise;
 }
 
@@ -125,13 +142,16 @@ export async function promptSecret(
 	title: string,
 	label: string,
 	signal?: AbortSignal,
+	withDesktopLock?: (ask: () => Promise<ZenityResult>) => Promise<ZenityResult | undefined>,
 ): Promise<string | undefined> {
 	if (signal?.aborted) return undefined;
 	if (hasDisplay()) {
-		const result = await zenity(
+		const ask = () => zenity(
 			["--password", `--title=${title} — ${label}`, "--width=420", `--timeout=${DIALOG_MS / 1000}`],
 			signal,
 		);
+		const result = await (withDesktopLock ? withDesktopLock(ask) : ask());
+		if (signal?.aborted || !result) return undefined;
 		if (!failedToOpen(result)) {
 			const value = result.stdout.replace(/[\r\n]+$/, "");
 			return result.code === 0 && value ? value : undefined;
@@ -139,7 +159,7 @@ export async function promptSecret(
 		if (signal?.aborted) return undefined;
 	}
 	if (ctx?.hasUI) {
-		const value = await ctx.ui.input(title, label, { timeout: DIALOG_MS, secret: true });
+		const value = await untilAborted(ctx.ui.input(title, label, { timeout: DIALOG_MS, secret: true }), signal);
 		if (signal?.aborted) return undefined;
 		return value && value.length > 0 ? value : undefined;
 	}

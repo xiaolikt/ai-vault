@@ -28,7 +28,7 @@ import { ITEM_TYPES, isSecretField, parseItemType } from "./import-map.js";
 import type { Draft, ItemType } from "./types.js";
 import { registerEnte } from "./ente.js";
 import { isOmpHost, onSessionLeave, sessionLabel, subagentId, withTier } from "./host.js";
-import { confirmWindow, forDialog, hasDisplay, promptSecret, promptText, type PromptHost } from "./prompt.js";
+import { confirmWindow, forDialog, promptSecret, promptText, untilAborted, type PromptHost } from "./prompt.js";
 import { getSettingsSafe, settingsCli, type Settings, type SettingsAuth } from "./settings.js";
 
 type Ctx = ExtensionToolContext | ExtensionCommandContext;
@@ -93,9 +93,11 @@ interface Scope {
 	token?: string;
 	/** Bumped when access is dropped; an unlock prompt opened before is discarded. */
 	epoch: number;
+	cancel: AbortController;
 	/** Cached entry count for the status line. */
 	items: number;
 	unlocking?: Promise<boolean | "every">;
+	locking?: Promise<void>;
 }
 
 const cli = settingsCli();
@@ -126,9 +128,13 @@ const fail = (text: string, denied = false): Failure => ({
 });
 
 /** Turn a CLI error into a tool result, dropping a token the CLI rejected. */
-function failure(scope: Scope, error: unknown): Failure {
+function forgetRejectedToken(scope: Scope, auth: SettingsAuth): void {
+	if (auth.current() && scope.token === auth.token) scope.token = undefined;
+}
+
+function failure(scope: Scope, auth: SettingsAuth, error: unknown): Failure {
 	if (error instanceof CliError && error.auth) {
-		scope.token = undefined;
+		forgetRejectedToken(scope, auth);
 		return fail(LOCKED);
 	}
 	if (error instanceof CliError && error.denied) return fail(error.message, true);
@@ -142,17 +148,20 @@ const setStatus = (ctx: Ctx, scope: Scope, suffix = ""): void => {
 
 /** End this binding's CLI session. The CLI deletes the token file. */
 async function lockNow(scope: Scope): Promise<void> {
-	const token = scope.token;
+	const { token, unlocking, locking } = scope;
 	scope.token = undefined;
 	scope.epoch++;
+	scope.cancel.abort();
+	scope.cancel = new AbortController();
 	scope.items = 0;
-	scope.unlocking = undefined;
-	if (!token || !cli.available) return;
-	try {
-		await cli.run(["lock", "--token", token]);
-	} catch {
-		/* the token dies on its own idle timeout */
-	}
+	const revoke = token && cli.available ? cli.run(["lock", "--token", token]) : undefined;
+	// A tokenless status can only adopt after the old token and any token
+	// minted by a superseded unlock have been cleaned up.
+	const pending = Promise.allSettled([locking, unlocking, revoke]).then(() => {
+		if (scope.locking === pending) scope.locking = undefined;
+	});
+	scope.locking = pending;
+	await pending;
 }
 
 /** Args for a CLI call: this binding's token, or the machine-wide session. */
@@ -168,9 +177,14 @@ async function ensureUnlocked(scope: Scope, ctx: Ctx, signal?: AbortSignal): Pro
 		return;
 	}
 	const epoch = scope.epoch;
+	signal = signal ? AbortSignal.any([scope.cancel.signal, signal]) : scope.cancel.signal;
 	const current = () => epoch === scope.epoch && !signal?.aborted;
+	if (scope.locking) await untilAborted(scope.locking, signal);
+	if (!current()) return;
 	const adopt = async (result: StatusResult | UnlockResult, owned: boolean) => {
-		const token = result.mode === "time" ? result.token ?? undefined : undefined;
+		// An explicitly supplied normal token can still be valid after an
+		// external switch to never. Keep ownership until our own lock.
+		const token = !result.auto && result.mode !== "every" ? result.token ?? undefined : undefined;
 		if (!current()) {
 			if (owned && token) await cli.run(["lock", "--token", token]).catch(() => undefined);
 			return false;
@@ -179,6 +193,13 @@ async function ensureUnlocked(scope: Scope, ctx: Ctx, signal?: AbortSignal): Pro
 		scope.token = token;
 		return result.mode === "every" ? "every" as const : true;
 	};
+	const askPassword = (label: string) => promptSecret(
+		dialogs(ctx),
+		tr("ai-vault · unlock", "ai-vault · 解锁"),
+		label,
+		signal,
+		(ask) => cli.withPromptLock(ask, { current, signal }),
+	);
 
 	if (!scope.unlocking) {
 		const pending = (async () => {
@@ -202,16 +223,20 @@ async function ensureUnlocked(scope: Scope, ctx: Ctx, signal?: AbortSignal): Pro
 			}
 			if (!current()) return false;
 			const args = ["--requester", sessionLabel(ctx)];
-			let result: UnlockResult;
-			try {
-				result = await cli.open<UnlockResult>("unlock", args);
-			} catch (error) {
-				if (!(error instanceof CliError) || !error.needsUi) throw error;
-				if (!current()) return false;
-				const password = await promptSecret(dialogs(ctx), tr("ai-vault · unlock", "ai-vault · 解锁"), tr("local store master password", "本地库主密码"), signal);
-				if (!password || !current()) return false;
-				result = await cli.open<UnlockResult>("unlock", [...args, "--password-stdin"], { stdin: `${password}\n` });
+			// On Linux both paths use Zenity. Let the host own that process so
+			// it can cancel the window without killing a CLI that may mint a token.
+			// macOS and Windows have CLI-native dialogs instead.
+			if (process.platform !== "linux") {
+				try {
+					return await adopt(await cli.open<UnlockResult>("unlock", args, { signal }), true);
+				} catch (error) {
+					if (!(error instanceof CliError) || !error.needsUi) throw error;
+					if (!current()) return false;
+				}
 			}
+			const password = await askPassword(tr("local store master password", "本地库主密码"));
+			if (!password || !current()) return false;
+			const result = await cli.open<UnlockResult>("unlock", [...args, "--password-stdin"], { stdin: `${password}\n` });
 			return await adopt(result, true);
 		})().finally(() => {
 			if (scope.unlocking === pending) scope.unlocking = undefined;
@@ -220,17 +245,14 @@ async function ensureUnlocked(scope: Scope, ctx: Ctx, signal?: AbortSignal): Pro
 	}
 
 	try {
-		const unlocked = await scope.unlocking;
+		const unlocked = await untilAborted(scope.unlocking, signal);
 		if (!unlocked || !current()) return;
-		if (unlocked !== "every") return { token: scope.token, current };
+		if (unlocked !== "every") {
+			const { token } = scope;
+			return { token, current: () => current() && scope.token === token };
+		}
 
-		const ask = () => promptSecret(
-			dialogs(ctx),
-			tr("ai-vault · unlock", "ai-vault · 解锁"),
-			tr("master password (asked on every call)", "主密码（每次调用都会问）"),
-			signal,
-		);
-		const password = await (hasDisplay() ? cli.withPromptLock(ask, { current }) : ask());
+		const password = await askPassword(tr("master password (asked on every call)", "主密码（每次调用都会问）"));
 		if (!password || !current()) return;
 		const status = await cli.json<StatusResult>(["status"], { signal, password });
 		if (!current() || status.mode !== "every") return;
@@ -268,7 +290,7 @@ function vaultListTool(scope: Scope): ToolDefinition<typeof vaultListParams, { o
 					details: { count: result.count },
 				};
 			} catch (error) {
-				return failure(scope, error);
+				return failure(scope, auth, error);
 			}
 		},
 	};
@@ -432,7 +454,7 @@ function vaultGetTool(scope: Scope, bw: BwState): ToolDefinition<typeof vaultGet
 				}
 			} catch (error) {
 				if (error instanceof CliError && error.denied) setStatus(ctx, scope, "·denied");
-				return failure(scope, error);
+				return failure(scope, auth, error);
 			}
 		},
 	};
@@ -588,7 +610,7 @@ async function saveLocalEntry(scope: Scope, ctx: Ctx, req: SaveRequest): Promise
 			return `saved "${saved.item ?? name}" as a ${saved.type ?? kind} (hidden fields entered in dialogs, not shown)`;
 		} catch (error) {
 			if (!(error instanceof CliError) || !error.needsUi) {
-				if (error instanceof CliError && error.auth) scope.token = undefined;
+				if (error instanceof CliError && error.auth) forgetRejectedToken(scope, auth);
 				return error instanceof CliError && error.denied ? error.message : `ai-vault: ${describe(error)}`;
 			}
 			if (error.needsUi === "confirm") {
@@ -809,9 +831,16 @@ function commandHandler(scope: Scope, bw: BwState) {
 				return;
 			}
 			case "status": {
-				const { epoch, token } = scope;
+				const { epoch } = scope;
+				await scope.locking;
+				if (scope.epoch !== epoch) return;
+				const { token } = scope;
 				try {
 					const status = await cli.json<StatusResult>(["status", ...tokenArgs({ token })]);
+					// Old CLIs mint a token even for a read-only status query.
+					if (!token && status.token && !status.auto) {
+						await cli.run(["lock", "--token", status.token]).catch(() => undefined);
+					}
 					if (scope.epoch !== epoch) return;
 					scope.items = status.items;
 					setStatus(ctx, scope);
@@ -935,7 +964,10 @@ function commandHandler(scope: Scope, bw: BwState) {
 						promptSecret(dialogs(ctx), tr("ai-vault · master password", "ai-vault · 主密码"), tr("changing the unlock policy needs verification", "改变解锁模式需要验证")),
 					callOpts(auth));
 					const updated = JSON.parse(run.stdout) as Settings;
-					if (key.startsWith("vault.")) await lockNow(scope);
+					if (["vault.unlock", "vault.mode", "unlock", "mode", "vault.hours", "hours", "vault.confirm", "confirm"].includes(key.toLowerCase())) {
+						await lockNow(scope);
+						setStatus(ctx, scope);
+					}
 					note(ctx, settingsText(updated));
 				} catch (error) {
 					note(ctx, `ai-vault: ${error instanceof CliError && error.denied ? tr("cancelled", "已取消") : describe(error)}`, "warning");
@@ -1171,7 +1203,7 @@ function commandHandler(scope: Scope, bw: BwState) {
 
 export default function aiVault(pi: ExtensionAPI): void {
 	const omp = isOmpHost(pi);
-	const scope: Scope = { token: undefined, epoch: 0, items: 0, unlocking: undefined };
+	const scope: Scope = { epoch: 0, items: 0, cancel: new AbortController() };
 	const bw = newBwState();
 	pi.registerTool(vaultListTool(scope));
 	pi.registerTool(vaultGetTool(scope, bw));

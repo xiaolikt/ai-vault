@@ -31,6 +31,10 @@ for arg in "$@"; do
 				esac
 			done
 			if [[ "$kind" == "master" ]]; then
+				if [[ -f "$DIR/master-no-ui" ]]; then
+					echo "cannot open display" >&2
+					exit 1
+				fi
 				if [[ -f "$DIR/hold-master" ]]; then
 					: > "$DIR/master-open"
 					for ((i=0; i<500; i++)); do

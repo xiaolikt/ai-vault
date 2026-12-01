@@ -1,7 +1,8 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { answers, bind, cleanUpOnExit, dialogTrace, makeCtx, setSetting, subCtx, textOf, useMocks } from "./helpers.mjs";
@@ -248,7 +249,7 @@ test("a local lock or abort during Bitwarden confirmation discards the fallback 
 			const result = await pending;
 			assert.equal(result.isError, true);
 			assert.equal(result.details.denied, true);
-			assert.match(textOf(result), /cancelled/);
+			assert.match(textOf(result), /cancelled|已取消/);
 		} finally {
 			finish(false);
 			await pending;
@@ -504,7 +505,7 @@ test("every mode keeps separate approvals and never opens overlapping desktop pr
 	const box = mkdtempSync(join(process.env.TMPDIR ?? "/tmp", "ai-vault-every-"));
 	const store = join(box, "store");
 	const runtime = join(box, "runtime");
-	const saved = Object.fromEntries(["AI_VAULT_DIR", "XDG_RUNTIME_DIR", "OMP_VAULT_MOCK", "DISPLAY", "WAYLAND_DISPLAY"].map((key) => [key, process.env[key]]));
+	const saved = Object.fromEntries(["AI_VAULT_DIR", "XDG_RUNTIME_DIR", "OMP_VAULT_MOCK", "DISPLAY", "WAYLAND_DISPLAY", "AI_VAULT_PASSWORD"].map((key) => [key, process.env[key]]));
 	process.env.AI_VAULT_DIR = store;
 	process.env.XDG_RUNTIME_DIR = runtime;
 	process.env.OMP_VAULT_MOCK = box;
@@ -540,10 +541,10 @@ test("every mode keeps separate approvals and never opens overlapping desktop pr
 			const busy = makeCtx();
 			const blocked = await other.tool("vault_list", {}, busy.ctx);
 			assert.equal(blocked.isError, true);
-			assert.match(busy.notes.at(-1).message, /already open/);
+			assert.match(busy.notes.at(-1).message, /already open|密码窗口开着/);
 			const native = cli(["prompt-lock"], "");
 			assert.equal(native.status, 1, "a CLI process also sees the store's prompt lock");
-			assert.match(native.stderr, /already open/);
+			assert.match(native.stderr, /already open|密码窗口开着/);
 		} finally {
 			writeFileSync(join(box, "master-release"), "");
 			await first;
@@ -553,8 +554,33 @@ test("every mode keeps separate approvals and never opens overlapping desktop pr
 		assert.equal(retry.isError, undefined, textOf(retry));
 		assert.equal(dialogTrace(box).split("\n").filter((line) => line.startsWith("--password")).length, before + 2);
 
+		writeFileSync(join(box, "master-no-ui"), "");
+		let resolveInput;
+		let inputOpened;
+		const opened = new Promise((resolve) => { inputOpened = resolve; });
+		const fallback = makeCtx({ input: () => new Promise((resolve) => {
+			resolveInput = resolve;
+			inputOpened();
+		}) }).ctx;
+		const controller = new AbortController();
+		const waiting = b.tools.get("vault_list").execute("fallback", {}, controller.signal, undefined, fallback);
+		try {
+			await Promise.race([opened, waiting.then(() => assert.fail("list did not reach host input"))]);
+			const native = cli(["prompt-lock"], "");
+			assert.equal(native.status, 0, native.stderr, "host input does not hold the desktop lock");
+			controller.abort();
+			assert.equal((await waiting).isError, true);
+		} finally {
+			controller.abort();
+			resolveInput?.(PW);
+			rmSync(join(box, "master-no-ui"), { force: true });
+		}
+
 		delete process.env.DISPLAY;
 		delete process.env.WAYLAND_DISPLAY;
+		// Even a valid password inherited from the shell is not an approval
+		// for an extension call.
+		process.env.AI_VAULT_PASSWORD = PW;
 		let prompts = 0;
 		const { ctx: tui, notes } = makeCtx({ input: async () => { prompts++; return PW; } });
 		const reads = await Promise.all(Array.from({ length: 2 }, () => b.tool("vault_get", { name: "EveryRead" }, tui)));
@@ -590,6 +616,81 @@ test("every mode keeps separate approvals and never opens overlapping desktop pr
 			if (v === undefined) delete process.env[k];
 			else process.env[k] = v;
 		}
+		rmSync(box, { recursive: true, force: true });
+	}
+});
+
+test("aborting a locked time-mode desktop unlock releases the window and mints no session", { timeout: 12_000 }, async () => {
+	const box = mkdtempSync(join(tmpdir(), "ai-vault-abort-"));
+	const keys = ["AI_VAULT_DIR", "XDG_RUNTIME_DIR", "OMP_VAULT_MOCK"];
+	const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+	process.env.AI_VAULT_DIR = join(box, "store");
+	process.env.XDG_RUNTIME_DIR = join(box, "runtime");
+	process.env.OMP_VAULT_MOCK = box;
+	const cli = (args, input) => spawnSync(process.env.AI_VAULT_BIN, args, { input, encoding: "utf8" });
+	const b = bind(aiVault, false);
+	const ctx = makeCtx().ctx;
+	const controller = new AbortController();
+	try {
+		const init = cli(["init", "--password-stdin"], `${PW}\n`);
+		assert.equal(init.status, 0, init.stderr);
+		assert.equal(cli(["lock", "--all"]).status, 0);
+		answers.master(box, PW);
+		writeFileSync(join(box, "hold-master"), "");
+		const pending = b.tools.get("vault_list").execute("cancel", {}, controller.signal, undefined, ctx);
+		for (let i = 0; i < 100 && !existsSync(join(box, "master-open")); i++) await delay(20);
+		assert.ok(existsSync(join(box, "master-open")), "started desktop unlock");
+		controller.abort();
+		assert.equal((await pending).isError, true);
+		await b.cmd("lock", ctx);
+		const probe = cli(["prompt-lock"], "");
+		assert.equal(probe.status, 0, probe.stderr);
+		const sessions = join(box, "runtime", "ai-vault", "sessions");
+		assert.deepEqual(readdirSync(sessions), []);
+		rmSync(join(box, "hold-master"));
+		const retry = await b.tool("vault_list", {}, ctx);
+		assert.equal(retry.isError, undefined, textOf(retry));
+		assert.equal(readdirSync(sessions).length, 1);
+	} finally {
+		controller.abort();
+		for (const key of keys) {
+			if (previous[key] === undefined) delete process.env[key];
+			else process.env[key] = previous[key];
+		}
+		rmSync(box, { recursive: true, force: true });
+	}
+});
+
+test("an existing CLI client renegotiates capabilities after the binary is replaced", async () => {
+	const { VaultCli } = await import("../packages/pi-ai-vault/src/cli.ts");
+	const box = mkdtempSync(join(tmpdir(), "ai-vault-cli-version-"));
+	const executable = join(box, "ai-vault");
+	const previous = process.env.AI_VAULT_BIN;
+	process.env.AI_VAULT_BIN = executable;
+	try {
+		writeFileSync(executable, `#!/bin/sh
+case "$1:$2" in
+status:--requester) echo "error: unexpected argument '--requester' found" >&2; exit 2 ;;
+prompt-lock:*) echo "error: unrecognized subcommand 'prompt-lock'" >&2; exit 2 ;;
+status:*) echo '{"requester":"legacy"}' ;;
+esac
+`, { mode: 0o700 });
+		const client = new VaultCli();
+		assert.equal((await client.adoptStatus("binding")).requester, "legacy");
+		assert.equal(await client.withPromptLock(async () => "legacy", {}), "legacy");
+		const next = join(box, "next");
+		writeFileSync(next, `#!/bin/sh
+case "$1:$2" in
+status:--requester) printf '{"requester":"%s"}\\n' "$3" ;;
+prompt-lock:*) printf 'ready\\n'; read -r unused; exit 0 ;;
+*) exit 1 ;;
+esac
+`, { mode: 0o700 });
+		renameSync(next, executable);
+		assert.equal((await client.adoptStatus("binding")).requester, "binding");
+		assert.equal(await client.withPromptLock(async () => "locked", {}), "locked");
+	} finally {
+		process.env.AI_VAULT_BIN = previous;
 		rmSync(box, { recursive: true, force: true });
 	}
 });

@@ -90,7 +90,9 @@ interface Run {
 async function enteEnv(signal?: AbortSignal): Promise<Record<string, string | undefined>> {
 	const env: Record<string, string | undefined> = { ...process.env };
 	// Never let a key the user exported in their shell decide this.
-	delete env.ENTE_CLI_VAULT_KEY;
+	for (const key of Object.keys(env)) {
+		if ((process.platform === "win32" ? key.toUpperCase() : key) === "ENTE_CLI_VAULT_KEY") delete env[key];
+	}
 	try {
 		const sealed = await settingsCli().json<{ key: string }>(["ente-session", "get"], { signal });
 		if (sealed?.key) env.ENTE_CLI_VAULT_KEY = sealed.key;
@@ -106,6 +108,7 @@ async function runEnte(args: string[], signal?: AbortSignal): Promise<Run> {
 	if (!bin) throw new EnteError(ENTE_MISSING, 127);
 	if (signal?.aborted) throw new EnteError("Cancelled.", 4);
 	const env = await enteEnv(signal);
+	if (signal?.aborted) throw new EnteError("Cancelled.", 4);
 	return new Promise<Run>((resolve, reject) => {
 		const child = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"], env });
 		let stdout = "";

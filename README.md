@@ -477,8 +477,15 @@ key is sealed under the store directory's wrap key (0600); copying
 `ENTE_CLI_VAULT_KEY` exported in your shell to a child — only its own sealed copy.
 
 After an upgrade, run `ai-vault unlock` once to check older saved Ente and
-Bitwarden keys against their configured policies. Valid keys keep their original
-expiry.
+Bitwarden keys against their configured policies. Migration or a stricter
+policy can shorten an existing key's expiry, but never extend it.
+
+Older binaries cannot read the migrated provider files. If you roll back,
+unlock Bitwarden or generate and save an Ente key again with that version.
+An encrypted vault with a session revocation epoch also upgrades to store
+format 2 on the first password unlock or write. Older binaries cannot open
+format 2. Back up the encrypted store before upgrading if you need a rollback;
+restoring a backup also restores that snapshot's settings and entries.
 
 pi-ai-vault is only a client of that CLI and keeps no Ente key of its own:
 

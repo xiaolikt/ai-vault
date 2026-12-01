@@ -1,12 +1,12 @@
 //! Encryption at rest and the on-disk store format.
 //!
 //! store.json:
-//!   { "v": 1, "salt": "<hex>", "kdf": { "N", "r", "p" },
+//!   { "v": 1 or 2, "salt": "<hex>", "kdf": { "N", "r", "p" },
 //!     "ct": "<base64 iv(12) || ciphertext || tag(16)>" }
 //!
 //! Sealed with ChaCha20-Poly1305 (RFC 8439) after scrypt(passphrase, salt).
-//! Identical to the format the TypeScript release used, so an existing store
-//! opens without a migration step.
+//! Version 1 is compatible with the original TypeScript release. Version 2
+//! protects settings older writers would otherwise silently discard.
 
 use std::fs;
 use std::io::Write;
@@ -14,7 +14,7 @@ use std::path::Path;
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
-use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::aead::{Aead, KeyInit, Payload as AeadPayload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -134,19 +134,28 @@ pub struct Payload {
     pub config: crate::config::Config,
 }
 
+fn store_aad(version: u32) -> Result<&'static [u8], OpenError> {
+    match version {
+        1 => Ok(b""),
+        2 => Ok(b"ai-vault:store:v2"),
+        _ => Err(OpenError::Broken("unsupported vault format".into())),
+    }
+}
+
 pub fn seal(salt: &[u8], kdf: Kdf, key: &[u8; 32], items: &[Item], config: &crate::config::Config) -> Result<StoreFile, String> {
+    let v = if config.session_epoch.is_some() { 2 } else { 1 };
     let plaintext = serde_json::to_vec(&Payload { items: items.to_vec(), config: *config })
         .map_err(|e| format!("cannot serialize vault: {e}"))?;
     let iv = random_bytes::<12>();
     let cipher = ChaCha20Poly1305::new_from_slice(key).map_err(|e| format!("bad key: {e}"))?;
     let body = cipher
-        .encrypt(Nonce::from_slice(&iv), plaintext.as_ref())
+        .encrypt(Nonce::from_slice(&iv), AeadPayload { msg: &plaintext, aad: store_aad(v).map_err(|e| e.to_string())? })
         .map_err(|_| "encryption failed".to_string())?;
     let mut blob = Vec::with_capacity(12 + body.len());
     blob.extend_from_slice(&iv);
     blob.extend_from_slice(&body);
     Ok(StoreFile {
-        v: 1,
+        v,
         salt: salt.iter().map(|b| format!("{b:02x}")).collect(),
         kdf: Some(kdf),
         ask_every: config.unlock.mode == crate::config::UnlockMode::Every,
@@ -155,9 +164,7 @@ pub fn seal(salt: &[u8], kdf: Kdf, key: &[u8; 32], items: &[Item], config: &crat
 }
 
 pub fn open_with_key(store: &StoreFile, key: &[u8; 32]) -> Result<Payload, OpenError> {
-    if store.v != 1 {
-        return Err(OpenError::Broken("unsupported vault format".into()));
-    }
+    let aad = store_aad(store.v)?;
     let blob = B64
         .decode(store.ct.as_bytes())
         .map_err(|_| OpenError::Broken("vault file is not valid base64".into()))?;
@@ -167,14 +174,21 @@ pub fn open_with_key(store: &StoreFile, key: &[u8; 32]) -> Result<Payload, OpenE
     let (iv, body) = blob.split_at(12);
     let cipher = ChaCha20Poly1305::new_from_slice(key).map_err(|_| OpenError::Broken("bad key".into()))?;
     let plaintext = cipher
-        .decrypt(Nonce::from_slice(iv), body).map_err(|_| OpenError::WrongPassword)?;
+        .decrypt(Nonce::from_slice(iv), AeadPayload { msg: body, aad }).map_err(|_| OpenError::WrongPassword)?;
     // A bare array is a v1 store written before settings lived inside; the
     // defaults apply to it. A wrong password cannot reach here (the tag
     // fails first), so a parse error really is a format problem.
-    if let Ok(items) = serde_json::from_slice::<Vec<Item>>(&plaintext) {
-        return Ok(Payload { items, config: crate::config::Config::default() });
+    if store.v == 1 {
+        if let Ok(items) = serde_json::from_slice::<Vec<Item>>(&plaintext) {
+            return Ok(Payload { items, config: crate::config::Config::default() });
+        }
     }
-    serde_json::from_slice(&plaintext).map_err(|_| OpenError::Broken("vault contents are not a store this version understands".into()))
+    let payload: Payload = serde_json::from_slice(&plaintext)
+        .map_err(|_| OpenError::Broken("vault contents are not a store this version understands".into()))?;
+    if store.v == 2 && payload.config.session_epoch.is_none() {
+        return Err(OpenError::Broken("vault session epoch is missing".into()));
+    }
+    Ok(payload)
 }
 
 pub fn open_with_passphrase(store: &StoreFile, passphrase: &str) -> Result<(Payload, Key), OpenError> {
@@ -302,6 +316,16 @@ mod tests {
         assert!(!text.contains("confirm"), "the settings must not be readable on disk");
         let opened = open_with_key(&sealed, &key).unwrap();
         assert!(!opened.config.unlock.confirm);
+    }
+
+    #[test]
+    fn an_epoch_store_authenticates_its_format() {
+        let config = crate::config::Config { session_epoch: Some(42), ..Default::default() };
+        let key = [1; 32];
+        let store = seal(&[2; 16], fast(), &key, &sample(), &config).unwrap();
+        assert_eq!(store.v, 2);
+        assert_eq!(open_with_key(&store, &key).unwrap().config.session_epoch, Some(42));
+        assert!(open_with_key(&StoreFile { v: 1, ..store }, &key).is_err());
     }
 
     #[test]

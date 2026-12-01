@@ -674,7 +674,10 @@ async function ensureUnlocked(st: BwState, ctx: ExtensionContext | undefined, si
 		// A live sealed key can be read without opening the local vault. The
 		// CLI checks expiry and removes the file on a switch to session mode.
 		try {
-			const saved = await settingsCli().json<{ key: string }>(["bw-session", "get"], { signal });
+			const saved = await settingsCli().json<{ key: string }>(
+				["bw-session", "get", ...(auth?.token ? ["--token", auth.token] : [])],
+				{ signal, password: auth?.password, current: auth?.current },
+			);
 			if (saved?.key) {
 				const verify = await bwStatus(saved.key, signal);
 				if (verify?.status === "unlocked" && epoch === st.epoch && !signal?.aborted) {
@@ -720,7 +723,7 @@ async function ensureUnlocked(st: BwState, ctx: ExtensionContext | undefined, si
 			// from the bitwarden.hours policy.
 			await settingsCli().run(
 				["bw-session", "put", ...(auth?.token ? ["--token", auth.token] : [])],
-				{ stdin: key, signal, password: auth?.password },
+				{ stdin: key, signal, password: auth?.password, current: auth?.current },
 			).catch(() => undefined);
 		}
 		await auditEvent("unlock", "ok", st.sessionLabel);

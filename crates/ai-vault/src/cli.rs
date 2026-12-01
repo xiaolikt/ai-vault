@@ -613,29 +613,46 @@ fn config_write(
     session: &Session,
     previous: &config::Config,
     config: &config::Config,
-    clear_key: Option<Kind>,
+    provider: Option<Kind>,
 ) -> Result<(), Fault> {
     let _guard = StoreLock::acquire(paths)?;
     let store = open_store(paths)?;
-    let payload = payload_with(session, &store)?;
+    let payload = revalidate_session(paths, session, &store)?;
     if payload.config != *previous {
         return Err(Fault::Error("vault settings changed during this call — try again".into()));
-    }
-    if let Some(kind) = clear_key {
-        sealed::clear_checked(paths, kind)?;
     }
     let key = session
         .key()
         .ok_or_else(|| Fault::Auth("session token has no usable key — unlock again".into()))?;
-    write_config(paths, &store, &key, &payload.items, config)
+    let change = if let Some(kind) = provider {
+        let old = provider_policy(previous, kind);
+        let new = provider_policy(config, kind);
+        // Until both files are committed, an existing key must satisfy both
+        // policies. In particular, moving away from session cannot revive it.
+        let policy = match (old.unlock, new.unlock) {
+            (UnlockMode::Session, _) => old,
+            (_, UnlockMode::Session) => new,
+            (UnlockMode::Time, UnlockMode::Time) => config::StorePolicy { hours: old.hours.min(new.hours), ..new },
+            (UnlockMode::Time, _) => old,
+            _ => new,
+        };
+        sealed::policy_change(paths, kind, policy)?
+    } else {
+        None
+    };
+    let write = || write_config(paths, &store, &key, &payload.items, config);
+    match change {
+        Some(change) => change.commit(write)?,
+        None => write()?,
+    }
+    Ok(())
 }
 
-fn write_config(paths: &Paths, store: &crypto::StoreFile, key: &[u8; 32], items: &[Item], config: &config::Config) -> Result<(), Fault> {
-    let salt = crypto::hex_to_bytes(&store.salt).ok_or_else(|| Fault::Error("vault salt is corrupt".into()))?;
+fn write_config(paths: &Paths, store: &crypto::StoreFile, key: &[u8; 32], items: &[Item], config: &config::Config) -> Result<(), String> {
+    let salt = crypto::hex_to_bytes(&store.salt).ok_or_else(|| "vault salt is corrupt".to_string())?;
     let sealed = crypto::seal(&salt, store.kdf(), key, items, config)?;
-    let bytes = serde_json::to_vec(&sealed).map_err(|e| Fault::Error(format!("cannot serialize store: {e}")))?;
-    crypto::write_atomic(&paths.store(), &bytes)?;
-    Ok(())
+    let bytes = serde_json::to_vec(&sealed).map_err(|e| format!("cannot serialize store: {e}"))?;
+    crypto::write_atomic(&paths.store(), &bytes)
 }
 
 /// The secret the host process (pi/omp extension) holds and passes to each
@@ -759,57 +776,63 @@ fn load_session_for(paths: &Paths, token: Option<&str>, requester: Option<&str>)
 
 /// Recheck the source of an unlock before committing a write under the store lock.
 /// A borrowed time unlock has no grants, but keeps the source's token for this check.
-fn revalidate_session(paths: &Paths, session: &Session, store: &crypto::StoreFile) -> Result<crypto::Payload, Fault> {
+fn current_session(paths: &Paths, session: &Session) -> Result<Session, Fault> {
     match session.kind {
         session::SessionKind::Normal => {
             let (host, wrap) = signing_keys(paths);
-            let current = session::load(paths, &session.token, host.as_deref(), wrap.as_deref()).map_err(Fault::Auth)?;
-            payload_with(&current, store)
+            session::load(paths, &session.token, host.as_deref(), wrap.as_deref()).map_err(Fault::Auth)
         }
-        session::SessionKind::Auto => {
-            let current = session::load_auto(paths)?
-                .filter(|current| current.token == session.token)
-                .ok_or_else(|| Fault::Auth("the machine-wide session was locked — unlock again".into()))?;
-            payload_with(&current, store)
-        }
-        session::SessionKind::Every => payload_with(session, store),
+        session::SessionKind::Auto => session::load_auto(paths)?
+            .filter(|current| current.token == session.token)
+            .ok_or_else(|| Fault::Auth("the machine-wide session was locked — unlock again".into())),
+        session::SessionKind::Every => Ok(session.clone()),
     }
 }
 
-fn persist(paths: &Paths, session: &Session) {
-    if session.kind == session::SessionKind::Every
-        || (session.kind == session::SessionKind::Normal && session.mac.is_none())
-    {
-        return;
+fn revalidate_session(paths: &Paths, session: &Session, store: &crypto::StoreFile) -> Result<crypto::Payload, Fault> {
+    payload_with(&current_session(paths, session)?, store)
+}
+
+fn reusable(session: &Session) -> bool {
+    session.kind == session::SessionKind::Auto
+        || (session.kind == session::SessionKind::Normal && session.mac.is_some())
+}
+
+/// Apply only this operation's changes to the latest session. In particular,
+/// refreshing activity cannot reintroduce a concurrently revoked grant.
+fn update_session<F>(paths: &Paths, session: &Session, f: F) -> Result<Session, Fault>
+where
+    F: FnOnce(&mut Session, &crypto::Payload) -> Result<(), Fault>,
+{
+    let _guard = StoreLock::acquire(paths)?;
+    let mut current = current_session(paths, session)?;
+    let payload = payload_with(&current, &open_store(paths)?)?;
+    if !reusable(session) {
+        let mut transient = session.clone();
+        f(&mut transient, &payload)?;
+        return Ok(transient);
     }
-    let Ok(_guard) = StoreLock::acquire(paths) else { return };
-    if !open_store(paths).is_ok_and(|store| payload_with(session, &store).is_ok()) {
-        return;
-    }
-    let auto = session::load_auto(paths)
-        .ok()
-        .flatten()
-        .is_some_and(|saved| saved.token == session.token);
-    let _ = if auto {
-        session::save_auto(paths, session)
-    } else {
-        // Write it back under the key it was signed with, never the caller's
-        // own: the caller got here only by holding that key, so it has it.
-        if !paths.session_file(&session.token).is_file() {
-            return;
-        }
+    // Resolve the signer before changing fields covered by a legacy MAC.
+    let signer = if current.kind == session::SessionKind::Normal {
         let (host, wrap) = signing_keys(paths);
-        match session.resigner(host, wrap) {
-            Some(signer) => session.save(paths, &signer),
-            None => Ok(()), // an unsigned file is not ours to re-sign; leave it
-        }
+        Some(current.resigner(host, wrap)
+            .ok_or_else(|| Fault::Auth("session has no usable signer — unlock again".into()))?)
+    } else {
+        None
     };
+    current.last_active = current.last_active.max(session::now_ms());
+    current.prune_grants(session::now_ms());
+    f(&mut current, &payload)?;
+    if let Some(signer) = signer {
+        current.save(paths, &signer)?;
+    } else {
+        session::save_auto(paths, &current)?;
+    }
+    Ok(current)
 }
 
-fn touch(paths: &Paths, session: &mut Session) {
-    session.last_active = session::now_ms();
-    let _ = session.prune_grants(session.last_active);
-    persist(paths, session);
+fn touch(paths: &Paths, session: &Session) -> Result<Session, Fault> {
+    update_session(paths, session, |_, _| Ok(()))
 }
 
 /// Read-modify-write under one advisory lock. The closure never opens a dialog
@@ -820,16 +843,13 @@ where
 {
     let _guard = StoreLock::acquire(paths)?;
     let store = open_store(paths)?;
-    let mut payload = payload_with(session, &store)?;
+    let mut payload = revalidate_session(paths, session, &store)?;
     let now = store::now_iso();
     f(&mut payload.items, &now)?;
     let key = session
         .key()
         .ok_or_else(|| Fault::Auth("session token has no usable key — unlock again".into()))?;
-    let salt = crypto::hex_to_bytes(&session.salt).ok_or_else(|| Fault::Error("session salt is corrupt".into()))?;
-    let sealed = crypto::seal(&salt, session.kdf.unwrap_or_default(), &key, &payload.items, &payload.config)?;
-    let bytes = serde_json::to_vec(&sealed).map_err(|e| Fault::Error(format!("cannot serialize store: {e}")))?;
-    crypto::write_atomic(&paths.store(), &bytes)?;
+    write_config(paths, &store, &key, &payload.items, &payload.config)?;
     Ok(())
 }
 
@@ -1045,10 +1065,14 @@ fn unlock(paths: &Paths, out: &Out, password_stdin: bool, requester: &str, idle_
                 session::delete_auto(paths);
             }
         }
+    } else if store.v == 1 && payload.config.session_epoch.is_some() {
+        // v0.16.0 wrote epochs into v1 stores. Protect them on the first
+        // password unlock, even if no settings or entries need to change.
+        write_config(paths, &store, &key, &payload.items, &payload.config)?;
     }
     // A damaged provider file must not stop the local vault from unlocking.
-    let _ = sealed::reconcile_legacy(paths, Kind::Bitwarden, payload.config.bitwarden.store);
-    let _ = sealed::reconcile_legacy(paths, Kind::Ente, payload.config.ente);
+    let _ = sealed::reconcile(paths, Kind::Bitwarden, payload.config.bitwarden.store);
+    let _ = sealed::reconcile(paths, Kind::Ente, payload.config.ente);
     session::ensure_session_dir(paths)?;
     session::sweep(paths);
     let (idle, deadline, policy) = policy(idle_min, &payload.config);
@@ -1241,15 +1265,14 @@ fn settings(
             if let Some(hours) = hours {
                 config.bitwarden.store.hours = hours.clamp(1, 24 * 90);
             }
-            config_write(paths, &session, &previous, &config,
-                (mode == UnlockMode::Session).then_some(Kind::Bitwarden))?;
+            config_write(paths, &session, &previous, &config, Some(Kind::Bitwarden))?;
         }
         "bitwarden.hours" => {
             let hours: i64 = raw_value
                 .parse()
                 .map_err(|_| Fault::Usage(format!("\"{raw_value}\" is not a number of hours")))?;
             config.bitwarden.store.hours = hours.clamp(1, 24 * 90);
-            config_write(paths, &session, &previous, &config, None)?;
+            config_write(paths, &session, &previous, &config, Some(Kind::Bitwarden))?;
         }
         "ente.unlock" => {
             let mode = UnlockMode::parse(raw_value)
@@ -1262,15 +1285,14 @@ fn settings(
             if let Some(hours) = hours {
                 config.ente.hours = hours.clamp(1, 24 * 90);
             }
-            config_write(paths, &session, &previous, &config,
-                (mode == UnlockMode::Session).then_some(Kind::Ente))?;
+            config_write(paths, &session, &previous, &config, Some(Kind::Ente))?;
         }
         "ente.hours" => {
             let hours: i64 = raw_value
                 .parse()
                 .map_err(|_| Fault::Usage(format!("\"{raw_value}\" is not a number of hours")))?;
             config.ente.hours = hours.clamp(1, 24 * 90);
-            config_write(paths, &session, &previous, &config, None)?;
+            config_write(paths, &session, &previous, &config, Some(Kind::Ente))?;
         }
         _ => {
             let import = ImportPolicy::parse(raw_value).ok_or_else(|| {
@@ -1340,7 +1362,7 @@ fn set_unlock_policy(
     }
     let _guard = StoreLock::acquire(paths)?;
     let store = open_store(paths)?;
-    let payload = payload_with(session, &store)?;
+    let payload = revalidate_session(paths, session, &store)?;
     let key = session.key().ok_or_else(|| Fault::Auth("session has no usable key".into()))?;
     let mut config = payload.config;
     let old_mode = config.unlock.mode;
@@ -1416,8 +1438,7 @@ fn sealed_session(paths: &Paths, out: &Out, kind: Kind, action: &str, token: Opt
     match action.trim() {
         "" | "get" => {
             let missing = || Fault::Auth(format!("no persisted {} secret — save one first", secret_kind_label(kind)));
-            let mut stored = sealed::load(paths, kind)?.ok_or_else(missing)?;
-            if stored.needs_policy_check() {
+            let legacy_auth = if sealed::load(paths, kind)?.ok_or_else(missing)?.needs_policy_check() {
                 // Before this format, the sealed file did not prove that its
                 // provider policy allowed persistence. Never prompt as a
                 // side effect of a standalone provider probe.
@@ -1426,10 +1447,16 @@ fn sealed_session(paths: &Paths, out: &Out, kind: Kind, action: &str, token: Opt
                 {
                     return Err(Fault::Auth("unlock the local vault once to check the saved provider key".into()));
                 }
-                let session = load_session(paths, token)?;
-                let _guard = StoreLock::acquire(paths)?;
-                let payload = payload_with(&session, &open_store(paths)?)?;
-                sealed::reconcile_legacy(paths, kind, provider_policy(&payload.config, kind))?;
+                Some(load_session(paths, token)?)
+            } else {
+                None
+            };
+            let _guard = StoreLock::acquire(paths)?;
+            let mut stored = sealed::load(paths, kind)?.ok_or_else(missing)?;
+            if stored.needs_policy_check() {
+                let session = legacy_auth.ok_or_else(missing)?;
+                let payload = revalidate_session(paths, &session, &open_store(paths)?)?;
+                sealed::reconcile(paths, kind, provider_policy(&payload.config, kind))?;
                 stored = sealed::load(paths, kind)?.filter(|s| !s.needs_policy_check()).ok_or_else(missing)?;
             }
             let key = stored.key(paths, kind)?;
@@ -1473,16 +1500,15 @@ fn sealed_session(paths: &Paths, out: &Out, kind: Kind, action: &str, token: Opt
 }
 
 fn status(paths: &Paths, out: &Out, token: Option<String>, requester: Option<&str>) -> Outcome {
-    let mut session = load_session_for(paths, token.as_deref(), requester)?;
+    let session = load_session_for(paths, token.as_deref(), requester)?;
+    let session = touch(paths, &session)?;
     let store = open_store(paths)?;
     let items = items_with(&session, &store)?;
     let now = session::now_ms();
-    session.prune_grants(now);
-    session.last_active = now;
-    persist(paths, &session);
     let grants: serde_json::Map<String, serde_json::Value> = session
         .grants
         .iter()
+        .filter(|(_, until)| **until > now)
         .map(|(name, until)| (name.clone(), json!({ "expiresAt": until, "leftMs": until - now })))
         .collect();
     let policy = payload_with(&session, &store)?.config.unlock;
@@ -1553,11 +1579,11 @@ fn lock(paths: &Paths, out: &Out, token: Option<String>, all: bool) -> Outcome {
 }
 
 fn list(paths: &Paths, out: &Out, token: Option<String>) -> Outcome {
-    let mut session = load_session(paths, token.as_deref())?;
+    let session = load_session(paths, token.as_deref())?;
     let store = open_store(paths)?;
     let items = items_with(&session, &store)?;
     let summaries: Vec<ItemSummary> = items.iter().map(ItemSummary::from).collect();
-    touch(paths, &mut session);
+    touch(paths, &session)?;
     audit::append(&paths.audit(), &session.requester, "list", None, None);
     out.value(json!({ "ok": true, "count": summaries.len(), "items": summaries }), || {
         if items.is_empty() {
@@ -1589,7 +1615,7 @@ fn get(
     answer_stdin: bool,
     approval: Option<String>,
 ) -> Outcome {
-    let mut session = load_session(paths, token.as_deref())?;
+    let session = load_session(paths, token.as_deref())?;
     let store = open_store(paths)?;
     let payload = payload_with(&session, &store)?;
     let items = payload.items;
@@ -1673,25 +1699,35 @@ fn get(
             audit::append(&paths.audit(), &session.requester, "read_deny", Some(&item.name), reason);
             return Err(Fault::Denied(format!("user denied access to \"{}\" — do not retry, ask the user instead", item.name)));
         }
-        // The window may have outlived the idle lock or overlapped a write.
-        let original = load_session(paths, Some(&session.token))?;
-        let store = open_store(paths)?;
-        let items = items_with(&original, &store)?;
-        if store::find(&items, &item.name) != Some(&item) {
-            return Err(Fault::Error(format!("\"{}\" changed while the window was open — try again", item.name)));
-        }
         if session.mac.is_some() {
-            session = original;
-            session.grants.insert(item.name.to_lowercase(), session::now_ms() + GRANT_MS_DEFAULT);
-            audit::append(&paths.audit(), &session.requester, "grant", Some(&item.name), Some("interactive"));
             "interactive-grant"
         } else {
             "interactive-once"
         }
     };
 
-    session.last_active = session::now_ms();
-    persist(paths, &session);
+    update_session(paths, &session, |current, payload| {
+        if store::find(&payload.items, &item.name) != Some(&item) {
+            return Err(Fault::Error(format!("\"{}\" changed during this call — try again", item.name)));
+        }
+        let now = session::now_ms();
+        match via {
+            "existing-grant" if current.grant(&item.name, now).is_none() => {
+                return Err(Fault::Denied("the read grant ended during this call".into()));
+            }
+            "unlocked-no-confirm" if payload.config.unlock.confirm => {
+                return Err(Fault::Denied("the read confirmation policy changed — try again".into()));
+            }
+            "interactive-grant" => {
+                current.grants.insert(item.name.to_lowercase(), now + GRANT_MS_DEFAULT);
+            }
+            _ => {}
+        }
+        Ok(())
+    })?;
+    if via == "interactive-grant" {
+        audit::append(&paths.audit(), &session.requester, "grant", Some(&item.name), Some("interactive"));
+    }
     audit::append(&paths.audit(), &session.requester, "read_allow", Some(&item.name), reason);
 
     let mut value = serde_json::to_value(&item).map_err(|e| Fault::Error(e.to_string()))?;
@@ -1732,7 +1768,7 @@ fn parse_item_type(raw: &str) -> Option<ItemType> {
 }
 
 fn add(paths: &Paths, out: &Out, token: Option<String>, req: AddRequest) -> Outcome {
-    let mut session = load_session(paths, token.as_deref())?;
+    let session = load_session(paths, token.as_deref())?;
     let name = req.name.trim().to_string();
     if name.is_empty() {
         return Err(Fault::Usage("an entry needs a name".into()));
@@ -1875,7 +1911,7 @@ fn add(paths: &Paths, out: &Out, token: Option<String>, req: AddRequest) -> Outc
             return Err(Fault::Usage("a note needs contents (--notes)".into()));
         }
         let notes = Some(body);
-        return finish_add(paths, out, &mut session, Draft {
+        return finish_add(paths, out, &session, Draft {
             name: name.clone(),
             r#type: kind,
             notes,
@@ -1895,18 +1931,17 @@ fn add(paths: &Paths, out: &Out, token: Option<String>, req: AddRequest) -> Outc
         notes,
         ..Default::default()
     };
-    finish_add(paths, out, &mut session, draft, &name)
+    finish_add(paths, out, &session, draft, &name)
 }
 
-fn finish_add(paths: &Paths, out: &Out, session: &mut Session, draft: Draft, name: &str) -> Outcome {
+fn finish_add(paths: &Paths, out: &Out, session: &Session, draft: Draft, name: &str) -> Outcome {
     let mut inserted = false;
     let kind = draft.r#type;
     mutate(paths, session, |items, now| {
         inserted = store::apply(items, draft, now);
         Ok(())
     })?;
-    session.last_active = session::now_ms();
-    persist(paths, session);
+    let _ = touch(paths, session);
     audit::append(&paths.audit(), &session.requester, "add", Some(name), Some(kind_label(kind)));
     let mut value = json!({ "ok": true, "item": name, "type": kind_label(kind), "created": inserted });
     if let Some(record) = value.as_object_mut() {
@@ -1966,7 +2001,7 @@ fn save(paths: &Paths, out: &Out, token: Option<String>, file: Option<PathBuf>, 
     if !yes {
         return Err(Fault::Usage("save needs --yes: the caller must confirm the write with the user".into()));
     }
-    let mut session = load_session(paths, token.as_deref())?;
+    let session = load_session(paths, token.as_deref())?;
     let text = match file {
         Some(path) => std::fs::read_to_string(&path)
             .map_err(|e| Fault::Error(format!("cannot read {}: {e}", path.display())))?,
@@ -1986,15 +2021,14 @@ fn save(paths: &Paths, out: &Out, token: Option<String>, file: Option<PathBuf>, 
         }
         Ok(())
     })?;
-    session.last_active = session::now_ms();
-    persist(paths, &session);
+    let _ = touch(paths, &session);
     audit::append(&paths.audit(), &session.requester, "import", Some(&format!("drafts:{count}")), None);
     out.value(json!({ "ok": true, "count": count, "names": names }), || format!("saved {count} entries"));
     Ok(())
 }
 
 fn remove(paths: &Paths, out: &Out, token: Option<String>, name: &str, yes: bool) -> Outcome {
-    let mut session = load_session(paths, token.as_deref())?;
+    let session = load_session(paths, token.as_deref())?;
     let store = open_store(paths)?;
     let items = items_with(&session, &store)?;
     if store::find(&items, name).is_none() {
@@ -2012,9 +2046,10 @@ fn remove(paths: &Paths, out: &Out, token: Option<String>, name: &str, yes: bool
         removed = store::remove(items, name);
         Ok(())
     })?;
-    session.grants.remove(&name.to_lowercase());
-    session.last_active = session::now_ms();
-    persist(paths, &session);
+    let _ = update_session(paths, &session, |current, _| {
+        current.grants.remove(&name.to_lowercase());
+        Ok(())
+    });
     audit::append(&paths.audit(), &session.requester, "remove", Some(name), None);
     out.value(json!({ "ok": true, "removed": removed }), || if removed { "removed".to_string() } else { "not found".to_string() });
     Ok(())
@@ -2025,10 +2060,8 @@ fn remove(paths: &Paths, out: &Out, token: Option<String>, name: &str, yes: bool
 /// interactive `/vault grant` asks through the window; a non-host caller
 /// without the password cannot mint one.
 fn grant(paths: &Paths, out: &Out, token: Option<String>, name: &str, minutes: Option<i64>, password_stdin: bool) -> Outcome {
-    let mut session = load_session(paths, token.as_deref())?;
-    if session.kind == session::SessionKind::Every
-        || (session.kind == session::SessionKind::Normal && session.mac.is_none())
-    {
+    let session = load_session(paths, token.as_deref())?;
+    if !reusable(&session) {
         return Err(Fault::Usage("a standing grant requires a reusable session".into()));
     }
     let store = open_store(paths)?;
@@ -2038,31 +2071,39 @@ fn grant(paths: &Paths, out: &Out, token: Option<String>, name: &str, minutes: O
         // its own: --password-stdin was ignored unless a host was asking.)
         verify_master(paths, &store, password_stdin, tr("master password (lets one entry be read without confirmation)", "主密码（给一条条目免确认读取）"))?;
     }
-    let items = items_with(&session, &store)?;
-    let item = store::find(&items, name).ok_or_else(|| Fault::Error(format!("no such entry: \"{name}\"")))?;
     let minutes = minutes.unwrap_or(GRANT_MS_DEFAULT / 60_000).clamp(1, GRANT_MS_MAX / 60_000);
     let until = session::now_ms() + minutes * 60_000;
-    session.grants.insert(item.name.to_lowercase(), until);
-    session.last_active = session::now_ms();
-    persist(paths, &session);
-    audit::append(&paths.audit(), &session.requester, "grant", Some(&item.name), Some("manual"));
-    out.value(json!({ "ok": true, "name": item.name, "minutes": minutes, "expiresAt": until }), || {
-        format!("granted \"{}\" for {minutes}m", item.name)
+    let mut item_name = String::new();
+    update_session(paths, &session, |current, payload| {
+        let item = store::find(&payload.items, name).ok_or_else(|| Fault::Error(format!("no such entry: \"{name}\"")))?;
+        item_name.clone_from(&item.name);
+        current.grants.insert(item.name.to_lowercase(), until);
+        Ok(())
+    })?;
+    audit::append(&paths.audit(), &session.requester, "grant", Some(&item_name), Some("manual"));
+    out.value(json!({ "ok": true, "name": item_name, "minutes": minutes, "expiresAt": until }), || {
+        format!("granted \"{item_name}\" for {minutes}m")
     });
     Ok(())
 }
 
 fn revoke(paths: &Paths, out: &Out, token: Option<String>, name: Option<&str>, all: bool) -> Outcome {
-    let mut session = load_session(paths, token.as_deref())?;
-    if all {
-        session.grants.clear();
-    } else if let Some(name) = name.filter(|n| !n.is_empty()) {
-        session.grants.remove(&name.to_lowercase());
-    } else {
+    let session = load_session(paths, token.as_deref())?;
+    let name = name.filter(|n| !n.is_empty());
+    if !all && name.is_none() {
         return Err(Fault::Usage("pass an entry name or --all".into()));
     }
-    session.last_active = session::now_ms();
-    persist(paths, &session);
+    if !reusable(&session) {
+        return Err(Fault::Usage("revoking a grant requires a reusable session".into()));
+    }
+    update_session(paths, &session, |current, _| {
+        if all {
+            current.grants.clear();
+        } else if let Some(name) = name {
+            current.grants.remove(&name.to_lowercase());
+        }
+        Ok(())
+    })?;
     audit::append(&paths.audit(), &session.requester, "revoke", name, Some(if all { "all" } else { "entry" }));
     out.value(json!({ "ok": true }), || "revoked".to_string());
     Ok(())
@@ -2091,7 +2132,7 @@ fn audit_entries(paths: &Paths, out: &Out, n: usize) -> Outcome {
 }
 
 fn import_file(paths: &Paths, out: &Out, token: Option<String>, file: &PathBuf, yes: bool) -> Outcome {
-    let mut session = load_session(paths, token.as_deref())?;
+    let session = load_session(paths, token.as_deref())?;
     let text = std::fs::read_to_string(file)
         .map_err(|e| Fault::Error(format!("cannot read {}: {e}", file.display())))?;
     let drafts = import::parse_bitwarden_json(&text)?;
@@ -2134,8 +2175,7 @@ fn import_file(paths: &Paths, out: &Out, token: Option<String>, file: &PathBuf, 
         }
         Ok(())
     })?;
-    session.last_active = session::now_ms();
-    persist(paths, &session);
+    let _ = touch(paths, &session);
     audit::append(&paths.audit(), &session.requester, "import", Some(&format!("json:{count}")), None);
     out.value(json!({ "ok": true, "count": count, "names": names }), || format!("imported {count} login items"));
     Ok(())
@@ -2194,7 +2234,7 @@ mod tests {
     }
 
     #[test]
-    fn committing_a_provider_write_requires_the_session_to_still_be_live() {
+    fn committing_a_write_requires_the_session_to_still_be_live() {
         let paths = test_paths();
         let key = [1; 32];
         let store = crypto::seal(&[2; 16], Kdf::default(), &key, &[], &config::Config::default()).unwrap();
@@ -2204,6 +2244,9 @@ mod tests {
         let token = Session::new("test", 0, None, &store, &key);
         token.save(&paths, &signer).unwrap();
         let loaded = load_session(&paths, Some(&token.token)).unwrap();
+        let previous = config::Config::default();
+        let updated = config::Config { unlock: config::UnlockPolicy { hours: 1, ..previous.unlock }, ..previous };
+        config_write(&paths, &loaded, &previous, &updated, None).unwrap();
         {
             let _guard = StoreLock::acquire(&paths).unwrap();
             assert!(revalidate_session(&paths, &loaded, &store).is_ok());
@@ -2213,6 +2256,34 @@ mod tests {
             let _guard = StoreLock::acquire(&paths).unwrap();
             assert!(matches!(revalidate_session(&paths, &loaded, &store), Err(Fault::Auth(_))));
         }
+        assert!(matches!(config_write(&paths, &loaded, &updated, &previous, None), Err(Fault::Auth(_))));
+        assert!(matches!(set_unlock_policy(&paths, &loaded, &store, "every", None, false), Err(Fault::Auth(_))));
+        assert!(matches!(mutate(&paths, &loaded, |_, _| panic!("locked session reached the mutation")), Err(Fault::Auth(_))));
+        assert_eq!(crypto::open_with_key(&open_store(&paths).unwrap(), &key).unwrap().config, updated);
+        std::fs::remove_dir_all(paths.dir).unwrap();
+    }
+
+    #[test]
+    fn refreshing_a_stale_session_preserves_the_latest_grants() {
+        let paths = test_paths();
+        let key = [1; 32];
+        let store = crypto::seal(&[2; 16], Kdf::default(), &key, &[], &config::Config::default()).unwrap();
+        crypto::write_atomic(&paths.store(), &serde_json::to_vec(&store).unwrap()).unwrap();
+        let signer = session::Signer::Wrap(sealed::wrap_key_hex(&paths).unwrap());
+        let mut token = Session::new("test", 0, None, &store, &key);
+        let deadline = session::now_ms() + 60_000;
+        token.grants.insert("old".into(), deadline);
+        token.save(&paths, &signer).unwrap();
+        let stale = load_session(&paths, Some(&token.token)).unwrap();
+        revoke(&paths, &Out { json: true }, Some(token.token.clone()), Some("old"), false).unwrap();
+        update_session(&paths, &stale, |latest, _| {
+            latest.grants.insert("new".into(), deadline);
+            Ok(())
+        }).unwrap();
+        touch(&paths, &stale).unwrap();
+        let current = load_session(&paths, Some(&token.token)).unwrap();
+        assert_eq!(current.grants.into_iter().collect::<Vec<_>>(), vec![("new".into(), deadline)]);
+        session::delete(&paths, &token.token);
         std::fs::remove_dir_all(paths.dir).unwrap();
     }
 

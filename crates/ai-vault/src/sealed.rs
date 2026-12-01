@@ -8,7 +8,7 @@
 //! the directory that already holds the ai-vault store. It is never printed
 //! unless `bw-session get` is asked for it.
 
-use std::fs;
+use std::{fs, path::{Path, PathBuf}};
 
 use serde::{Deserialize, Serialize};
 
@@ -174,59 +174,103 @@ fn time_deadline(saved_at: i64, policy: config::StorePolicy) -> i64 {
 }
 
 fn write(paths: &Paths, kind: Kind, stored: &mut Stored, secret: &str) -> Result<(), String> {
+    let bytes = reseal(paths, kind, stored, secret)?;
+    crypto::write_atomic(&paths.dir.join(kind.file()), &bytes)
+}
+
+fn reseal(paths: &Paths, kind: Kind, stored: &mut Stored, secret: &str) -> Result<Vec<u8>, String> {
     stored.sealed = seal(&wrap_key(paths)?, secret, stored.aad(kind).as_bytes())?;
-    let bytes = serde_json::to_vec(stored).map_err(|e| format!("cannot serialize session: {e}"))?;
-    let path = paths.dir.join(kind.file());
-    crypto::write_atomic(&path, &bytes)?;
-    crate::perms::restrict_file(&path);
-    Ok(())
+    serde_json::to_vec(stored).map_err(|e| format!("cannot serialize session: {e}"))
 }
 
 pub fn load(paths: &Paths, kind: Kind) -> Result<Option<Stored>, String> {
-    let path = paths.dir.join(kind.file());
-    let text = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
-    };
-    let Ok(stored) = serde_json::from_str::<Stored>(&text) else { return Ok(None) };
-    if stored.expired(now_ms()) {
-        return Ok(None);
-    }
-    Ok(Some(stored))
+    Ok(read(&paths.dir.join(kind.file()))?
+        .and_then(|bytes| serde_json::from_slice::<Stored>(&bytes).ok())
+        .filter(|stored| !stored.expired(now_ms())))
 }
 
-/// Confirm an old file against the decrypted provider policy. The caller
-/// holds the store lock. Never extend an existing expiry.
-pub fn reconcile_legacy(paths: &Paths, kind: Kind, policy: config::StorePolicy) -> Result<(), String> {
-    let Some(mut stored) = load(paths, kind)?.filter(Stored::needs_policy_check) else {
-        return Ok(());
-    };
-    if !matches!(policy.unlock, UnlockMode::Time | UnlockMode::Never) {
-        clear_checked(paths, kind)?;
-        return Ok(());
+fn read(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("cannot read {}: {e}", path.display())),
     }
-    let expires_at = if policy.unlock == UnlockMode::Time {
-        let deadline = time_deadline(stored.saved_at, policy);
-        Some(stored.expires_at.map_or(deadline, |existing| existing.min(deadline)))
+}
+
+pub struct PolicyChange {
+    path: PathBuf,
+    previous: Vec<u8>,
+    replacement: Option<Vec<u8>>,
+}
+
+impl PolicyChange {
+    fn apply(&self) -> Result<(), String> {
+        match &self.replacement {
+            Some(bytes) => crypto::write_atomic(&self.path, bytes),
+            None => remove(&self.path).map(|_| ()),
+        }
+    }
+
+    pub fn commit(self, write_config: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        self.apply()?;
+        if let Err(err) = write_config() {
+            crypto::write_atomic(&self.path, &self.previous)
+                .map_err(|restore| format!("{err}; could not restore provider file: {restore}"))?;
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+/// Prepare a provider file update under the store lock. Policy changes can
+/// only tighten an existing key's deadline; a fresh put uses the new policy.
+pub fn policy_change(paths: &Paths, kind: Kind, policy: config::StorePolicy) -> Result<Option<PolicyChange>, String> {
+    let path = paths.dir.join(kind.file());
+    let Some(previous) = read(&path)? else { return Ok(None) };
+    let replacement = if matches!(policy.unlock, UnlockMode::Time | UnlockMode::Never) {
+        let Ok(mut stored) = serde_json::from_slice::<Stored>(&previous) else { return Ok(None) };
+        let expires_at = if policy.unlock == UnlockMode::Time {
+            let deadline = time_deadline(stored.saved_at, policy);
+            Some(stored.expires_at.map_or(deadline, |existing| existing.min(deadline)))
+        } else {
+            stored.expires_at
+        };
+        if expires_at.is_some_and(|deadline| deadline <= now_ms()) {
+            None
+        } else if stored.needs_policy_check() || stored.expires_at != expires_at {
+            let key = zeroize::Zeroizing::new(stored.key(paths, kind)?);
+            stored.expires_at = expires_at;
+            stored.policy_checked = true;
+            Some(reseal(paths, kind, &mut stored, &key)?)
+        } else {
+            return Ok(None);
+        }
     } else {
-        stored.expires_at
+        None
     };
-    if expires_at.is_some_and(|deadline| deadline <= now_ms()) {
-        clear_checked(paths, kind)?;
-        return Ok(());
+    Ok(Some(PolicyChange { path, previous, replacement }))
+}
+
+pub fn reconcile(paths: &Paths, kind: Kind, policy: config::StorePolicy) -> Result<(), String> {
+    if let Some(change) = policy_change(paths, kind, policy)? {
+        change.apply()?;
     }
-    let key = zeroize::Zeroizing::new(stored.key(paths, kind)?);
-    stored.expires_at = expires_at;
-    stored.policy_checked = true;
-    write(paths, kind, &mut stored, &key)
+    Ok(())
 }
 
 /// A settings transition must not promise "session" while a saved key remains.
 pub fn clear_checked(paths: &Paths, kind: Kind) -> Result<bool, String> {
-    let path = paths.dir.join(kind.file());
-    match fs::remove_file(&path) {
-        Ok(()) => Ok(true),
+    remove(&paths.dir.join(kind.file()))
+}
+
+fn remove(path: &Path) -> Result<bool, String> {
+    match fs::remove_file(path) {
+        Ok(()) => {
+            if let Some(dir) = path.parent() {
+                crate::perms::sync_dir(dir);
+            }
+            Ok(true)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(format!("cannot clear {}: {e}", path.display())),
     }
@@ -235,6 +279,24 @@ pub fn clear_checked(paths: &Paths, kind: Kind) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_settings_write_preserves_the_saved_provider_file() {
+        let id = crate::store::random_id();
+        let paths = Paths { dir: std::env::temp_dir().join(format!("ai-vault-providers-{id}")) };
+        let kind = Kind::Bitwarden;
+        let never = config::StorePolicy { unlock: UnlockMode::Never, hours: 8 };
+        save(&paths, kind, "test key", never).unwrap();
+        let original = fs::read(paths.dir.join(kind.file())).unwrap();
+        let change = policy_change(&paths, kind, config::StorePolicy::default()).unwrap().unwrap();
+        let error = change.commit(|| {
+            assert!(load(&paths, kind).unwrap().is_none());
+            Err("config write failed".into())
+        });
+        assert_eq!(error.unwrap_err(), "config write failed");
+        assert_eq!(fs::read(paths.dir.join(kind.file())).unwrap(), original);
+        fs::remove_dir_all(paths.dir).unwrap();
+    }
 
     #[test]
     fn legacy_provider_keys_are_kept_only_when_the_policy_allows_persistence() {
@@ -260,9 +322,9 @@ mod tests {
         let recovered: config::Config = serde_json::from_str(
             r#"{"bitwarden":{"unlock":"every"},"ente":{"unlock":"time"}}"#,
         ).unwrap();
-        reconcile_legacy(&paths, Kind::Bitwarden, recovered.bitwarden.store).unwrap();
+        reconcile(&paths, Kind::Bitwarden, recovered.bitwarden.store).unwrap();
         assert!(load(&paths, Kind::Bitwarden).unwrap().is_none());
-        reconcile_legacy(&paths, Kind::Ente, recovered.ente).unwrap();
+        reconcile(&paths, Kind::Ente, recovered.ente).unwrap();
         let upgraded = load(&paths, Kind::Ente).unwrap().unwrap();
         assert!(!upgraded.needs_policy_check());
         assert_eq!(upgraded.expires_at, old.expires_at);
@@ -271,14 +333,14 @@ mod tests {
         let time = config::StorePolicy { unlock: UnlockMode::Time, hours: 1 };
         let unlimited = Stored { saved_at: now_ms(), expires_at: None, ..old };
         write_legacy(Kind::Ente, &unlimited);
-        reconcile_legacy(&paths, Kind::Ente, time).unwrap();
+        reconcile(&paths, Kind::Ente, time).unwrap();
         let upgraded = load(&paths, Kind::Ente).unwrap().unwrap();
         assert_eq!(upgraded.expires_at, Some(unlimited.saved_at + 3_600_000));
         assert_eq!(upgraded.key(&paths, Kind::Ente).unwrap(), "test key");
 
         let overdue = Stored { saved_at: now_ms() - 7_200_000, ..unlimited };
         write_legacy(Kind::Ente, &overdue);
-        reconcile_legacy(&paths, Kind::Ente, time).unwrap();
+        reconcile(&paths, Kind::Ente, time).unwrap();
         assert!(!paths.dir.join(Kind::Ente.file()).exists());
 
         fs::remove_dir_all(paths.dir).unwrap();

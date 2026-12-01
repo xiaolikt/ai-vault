@@ -209,6 +209,15 @@ check "store the Ente vault key" 0 bash -c "printf 'ENTE_KEY_PLAINTEXT' | '$BIN'
 grep -q 'ENTE_KEY_PLAINTEXT' "$AI_VAULT_DIR/ente.session.json" && bad "the ente key is plaintext on disk" || ok "the ente key is sealed at rest"
 [[ "$(mode_of "$AI_VAULT_DIR/ente.session.json")" == "600" ]] && ok "ente.session.json is 0600" || bad "ente.session.json is not 0600"
 "$BIN" ente-session get --json | grep -q 'ENTE_KEY_PLAINTEXT' && ok "ente-session get unseals it" || bad "ente-session get cannot unseal"
+ENTE_SAVED=$("$BIN" ente-session get --json | json savedAt)
+check "time policy caps a previously unlimited Ente key" 0 setting ente.unlock time
+ENTE_EXPIRY=$("$BIN" ente-session get --json | json expiresAt)
+[[ "$ENTE_EXPIRY" == "$((ENTE_SAVED + 8 * 3600000))" ]] && ok "deadline is measured from the original save time" || bad "unexpected Ente expiry: $ENTE_EXPIRY"
+check "shortening time also caps the saved key" 0 setting ente.hours 1
+ENTE_EXPIRY=$("$BIN" ente-session get --json | json expiresAt)
+[[ "$ENTE_EXPIRY" == "$((ENTE_SAVED + 3600000))" ]] && ok "saved key uses the shorter duration" || bad "unexpected Ente expiry: $ENTE_EXPIRY"
+check "allow a longer duration for fresh keys" 0 setting ente.hours 24
+[[ "$("$BIN" ente-session get --json | json expiresAt)" == "$ENTE_EXPIRY" ]] && ok "an existing deadline is never extended" || bad "Ente expiry was extended"
 setting ente.unlock session >/dev/null
 check "switching back to session clears the ente key" 5 "$BIN" ente-session get
 

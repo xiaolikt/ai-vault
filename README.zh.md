@@ -360,7 +360,9 @@ ente vault key generate                  # 打印一个 key，拿一次就固定
 ```
 `ente.unlock` 和 `bitwarden.unlock` 是同一套三档（`never`/`time`/`session`），`ente-session get|put|clear` 是它的 CLI 入口；密钥用库目录的 wrap key 封存（0600），单独拷走 `ente.session.json` 解不开。插件永远不会把你 shell 里导出的 `ENTE_CLI_VAULT_KEY` 传给子进程——只有它自己封存的那把会。
 
-升级后先运行一次 `ai-vault unlock`，让 CLI 按各自的策略检查旧版保存的 Ente 和 Bitwarden 密钥。有效密钥保留原有过期时间。
+升级后先运行一次 `ai-vault unlock`，让 CLI 按各自的策略检查旧版保存的 Ente 和 Bitwarden 密钥。迁移或收紧策略可能缩短已保存密钥的有效期，但不会延长。
+
+旧版 CLI 无法读取迁移后的密钥文件。若回滚，请用旧版重新解锁 Bitwarden，或重新生成并保存 Ente 密钥。已有会话撤销代号的加密库会在首次用密码解锁或写入时升级为格式 2，旧版无法打开。如果需要保留回滚能力，请在升级前备份加密库。恢复备份也会恢复当时的设置和条目。
 
 pi-ai-vault 只是这套 CLI 的客户端，本身不保存 Ente 的任何密钥：
 
