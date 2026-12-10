@@ -16,12 +16,13 @@ const saved = {
 	ZENITY_VALUE: process.env.ZENITY_VALUE,
 	ZENITY_STDERR: process.env.ZENITY_STDERR,
 	XDPYINFO_FAIL: process.env.XDPYINFO_FAIL,
+	AI_VAULT_DIALOG: process.env.AI_VAULT_DIALOG,
 };
 
 function restore() {
 	const env = process.env;
 	env.PATH = saved.PATH;
-	for (const key of ["DISPLAY", "WAYLAND_DISPLAY", "ZENITY_CODE", "ZENITY_VALUE", "ZENITY_STDERR", "XDPYINFO_FAIL"]) {
+	for (const key of ["DISPLAY", "WAYLAND_DISPLAY", "ZENITY_CODE", "ZENITY_VALUE", "ZENITY_STDERR", "XDPYINFO_FAIL", "AI_VAULT_DIALOG"]) {
 		if (saved[key] === undefined) delete env[key];
 		else env[key] = saved[key];
 	}
@@ -52,6 +53,9 @@ exit 0
 	process.env.PATH = `${dir}:${saved.PATH}`;
 	process.env.DISPLAY = ":99";
 	delete process.env.WAYLAND_DISPLAY;
+	// These tests are about zenity: on Windows, where the extension asks the CLI's
+	// dialog program first, a program that is not there leaves zenity the only window.
+	process.env.AI_VAULT_DIALOG = join(dir, "no-dialog-program");
 	return { dir, log };
 }
 

@@ -21,6 +21,8 @@ omp plugin install npm:pi-ai-vault  # omp，同一个包
 
 （弹窗设主密码，两次。有桌面就开 zenity，没有就退回宿主自己的输入框。）
 
+插件自己开的提示（Bitwarden 主密码、新条目的名称、注入前的确认）有窗口也走窗口：Linux 是 zenity，Windows 是 CLI 的 dialog.exe；macOS 和没有桌面的机器退回宿主自己的输入框。取消不会再问第二遍；调用被取消时窗口跟着关。
+
 不想用 npm 也可以从仓库装：`pi install git:github.com/xiaolikt/ai-vault`。
 
 ## 工具

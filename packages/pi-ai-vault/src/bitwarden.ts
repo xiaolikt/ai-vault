@@ -572,7 +572,14 @@ async function bwStatus(session?: string, signal?: AbortSignal): Promise<any> {
 
 /** The Bitwarden master password, in a window or the host's input dialog. */
 async function askMasterPassword(ctx: ExtensionContext | undefined, signal?: AbortSignal): Promise<string> {
-	const pw = await promptSecret(ctx, tr("Bitwarden · master password", "Bitwarden · 主密码"), tr("unlock the Bitwarden vault", "解锁 Bitwarden 保险库"), signal);
+	const pw = await promptSecret(
+		ctx,
+		tr("Bitwarden · master password", "Bitwarden · 主密码"),
+		tr("unlock the Bitwarden vault", "解锁 Bitwarden 保险库"),
+		signal,
+		undefined,
+		{ reveal: true },
+	);
 	if (pw) return pw;
 	if (signal?.aborted) throw new Error("Cancelled.");
 	if (!hasDisplay() && !ctx?.hasUI) {

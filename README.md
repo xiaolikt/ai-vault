@@ -131,6 +131,31 @@ here must also report the version being published.
   a GNOME dialog; Cancel is text only. Microsoft YaHei UI or Segoe UI, with the
   shield as the icon. The confirm window has Deny and Allow of equal weight,
   and Enter is Deny.
+- **A window opens in front, with the keyboard.** Windows gives the foreground
+  only to the process that is in front, to one it started, or to the one the
+  last keystroke went to — never to a dialog started by an agent's CLI under a
+  terminal host (herdr, VS Code), which is several processes away from whatever
+  the user is looking at. Left alone, the window opened on top and inactive,
+  and the password waited for a click. Now the window asks for the foreground
+  plainly, then takes the two ways round the rule that still work (sharing the
+  foreground thread's input for an instant; a tap on Alt), tries again a moment
+  later if a menu closing elsewhere refused them, and failing all that flashes
+  its taskbar button until the user comes. Keystrokes typed elsewhere go to the
+  window from the moment it opens; the confirm window answers Deny to a stray
+  Enter.
+- **A long confirm message grows the window.** The message of a save (an entry
+  with its fields, a URI, notes) used to run into the buttons and cover them:
+  the text is drawn in front of them. The buttons now sit below the text,
+  however many lines it takes.
+- **What the extension asks for itself goes through the same window.**
+  Bitwarden's master password, a new entry's name, a yes/no before an
+  injection: on Linux these were zenity windows already, on macOS and Windows
+  the host's own dialogs (pi's input line in the terminal). On Windows they are
+  now the CLI's dialog program too, under the same rule: no screen, and the
+  host's dialog is used; a cancel is never a second prompt. A call cancelled
+  while its window is open takes the window down with it, instead of leaving
+  an input in the terminal that nobody is waiting for. `AI_VAULT_DIALOG` names
+  another program that speaks the dialog's stdin/stdout JSON.
 - **`bw` installed with npm works** (`bw.cmd` is unwrapped the same way).
   `bw_run` needs Git for Windows: `bash.exe` is looked up next to the `git.exe`
   on PATH. The clipboard goes through Windows PowerShell, as UTF-8 on stdin and

@@ -176,6 +176,32 @@ export function resolveBinary(): string | undefined {
 }
 
 /**
+ * The CLI's dialog program on Windows: `dialog.exe`, which `build.rs` puts
+ * beside `ai-vault.exe`. It is the window the CLI opens for the store's own
+ * master password, and the one the extension opens itself for prompts of its
+ * own (Bitwarden's master password, a name, a yes/no). `AI_VAULT_DIALOG` names
+ * another program speaking the same stdin/stdout JSON. Nothing on other
+ * platforms: there the extension runs zenity and osascript directly.
+ */
+export function resolveDialog(): string | undefined {
+	if (!WIN32) return undefined;
+	const explicit = process.env.AI_VAULT_DIALOG;
+	if (explicit) return existsSync(explicit) ? explicit : undefined;
+	const beside = (program: string) => join(dirname(program), "dialog.exe");
+	const launch = resolveLaunch();
+	if (launch && launch.pre.length === 0 && launch.program.toLowerCase().endsWith(".exe")) {
+		const found = beside(launch.program);
+		if (existsSync(found)) return found;
+	}
+	const bundled = platformBinary();
+	if (bundled) {
+		const found = beside(bundled.program);
+		if (existsSync(found)) return found;
+	}
+	return undefined;
+}
+
+/**
  * Start one CLI call. A program Node will not start is reported through
  * `CliError` like every other failure, not thrown from inside the promise.
  */

@@ -49,6 +49,99 @@ namespace AiVault
             internal int Reserved;
             internal uint Flags;
         }
+
+        [DllImport("user32.dll")] internal static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] internal static extern bool IsWindow(IntPtr hwnd);
+        [DllImport("user32.dll")] internal static extern bool SetForegroundWindow(IntPtr hwnd);
+        [DllImport("user32.dll")] internal static extern uint GetWindowThreadProcessId(IntPtr hwnd, IntPtr process);
+        [DllImport("kernel32.dll")] internal static extern uint GetCurrentThreadId();
+        [DllImport("user32.dll")] internal static extern bool AttachThreadInput(uint thread, uint other, bool attach);
+        [DllImport("user32.dll")] internal static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct Flash
+        {
+            internal uint Size;
+            internal IntPtr Window;
+            internal uint Flags;
+            internal uint Count;
+            internal uint Timeout;
+        }
+        [DllImport("user32.dll")] internal static extern bool FlashWindowEx(ref Flash flash);
+
+        internal static bool InFront(IntPtr window)
+        {
+            return GetForegroundWindow() == window;
+        }
+
+        /// Give a window that has just opened the foreground, and with it the
+        /// keyboard: a password window that nobody can type into until it is
+        /// clicked is not a prompt. Windows hands the foreground only to the
+        /// process already in front, to one that process started, or to the one
+        /// the last keystroke went to, and a dialog started by an agent's CLI
+        /// under a terminal host (herdr, VS Code, a shell behind a service) is
+        /// none of these, several processes away from whatever the user is
+        /// looking at. Left alone, such a window opens on top and inactive, and
+        /// its taskbar button blinks. So the plain call first, then the two ways
+        /// round the rule that still work; once more a moment later if a menu
+        /// closing or a window opening elsewhere refused them; and in the end the
+        /// button flashes until the user comes. What is typed elsewhere goes to
+        /// this window from the moment it opens: that is what it is for, and the
+        /// confirm window answers Deny to a stray Enter.
+        internal static void ToFront(IntPtr window)
+        {
+            TryFront(window, 0);
+        }
+
+        /// How long to wait before trying again, each time.
+        private static readonly int[] Again = { 150, 450 };
+
+        private static void TryFront(IntPtr window, int attempt)
+        {
+            if (!IsWindow(window)) return; // closed meanwhile
+            if (TakeFront(window)) return;
+            if (attempt < Again.Length)
+            {
+                var later = new Timer { Interval = Again[attempt] };
+                later.Tick += delegate { later.Stop(); later.Dispose(); TryFront(window, attempt + 1); };
+                later.Start();
+                return;
+            }
+            // Nothing took: the window in front runs elevated, or the desktop is
+            // not taking changes. Ask for attention without seizing it: the
+            // caption and the taskbar button flash until the window is in front.
+            var flash = new Flash();
+            flash.Size = (uint)Marshal.SizeOf(typeof(Flash));
+            flash.Window = window;
+            flash.Flags = 0xF; // FLASHW_ALL | FLASHW_TIMERNOFG
+            FlashWindowEx(ref flash);
+        }
+
+        /// One round: the plain call, then the two ways round the rule.
+        private static bool TakeFront(IntPtr window)
+        {
+            if (SetForegroundWindow(window) && InFront(window)) return true;
+
+            // Sharing the foreground thread's input for an instant: attached to
+            // the thread in front, this one may hand the foreground to its own
+            // window. Detached again whatever happens, or the two threads would
+            // keep typing as one.
+            uint me = GetCurrentThreadId();
+            uint front = GetWindowThreadProcessId(GetForegroundWindow(), IntPtr.Zero);
+            if (front != 0 && AttachThreadInput(me, front, true))
+            {
+                try { SetForegroundWindow(window); }
+                finally { AttachThreadInput(me, front, false); }
+                if (InFront(window)) return true;
+            }
+
+            // A tap on Alt: the system takes it as the user turning to the
+            // keyboard, and the next call goes through. A menu that was open in
+            // front closes with it, which is what refused the calls above.
+            keybd_event(0x12, 0, 0, UIntPtr.Zero); // VK_MENU down
+            SetForegroundWindow(window);
+            keybd_event(0x12, 0, 2, UIntPtr.Zero); // KEYEVENTF_KEYUP
+            return InFront(window);
+        }
     }
 
     internal sealed class Theme
@@ -386,13 +479,16 @@ namespace AiVault
             return b;
         }
 
-        private void Place(params Button[] buttons)
+        /// Buttons along the bottom right, below everything drawn so far.
+        /// The text is added before them and so lies in front of them: a long
+        /// message (an entry with its fields, a URI and notes) must grow the
+        /// window, never run into them. A short one keeps the 200 px the window
+        /// opens with.
+        private void Place(int below, params Button[] buttons)
         {
             int top = 0;
             foreach (var b in buttons) top = Math.Max(top, b.Top);
-            int y;
-            if (buttons.Length == 0) y = ClientSize.Height - theme.Px(24) - theme.Px(34);
-            else y = Math.Max(top, ClientSize.Height - theme.Px(24) - theme.Px(34));
+            int y = Math.Max(Math.Max(top, below + theme.Px(20)), ClientSize.Height - theme.Px(24) - theme.Px(34));
             int x = ClientSize.Width - theme.Px(24);
             for (int i = buttons.Length - 1; i >= 0; i--)
             {
@@ -412,8 +508,8 @@ namespace AiVault
                 var deny = NewButton(request.Deny, DialogResult.Cancel, "outline");
                 allow.Click += delegate { Accepted = true; };
                 AcceptButton = deny; CancelButton = deny;
-                Place(deny, allow);
-                Shown += delegate { deny.Focus(); };
+                Place(label.Bottom, deny, allow);
+                Shown += delegate { Native.ToFront(Handle); deny.Focus(); };
                 FormClosed += delegate { if (DialogResult != DialogResult.OK) Cancelled = true; };
                 return;
             }
@@ -499,7 +595,7 @@ namespace AiVault
                 b.Left = x - b.Width; b.Top = bottom;
                 x = b.Left - theme.Px(8);
             }
-            Shown += delegate { LayoutField(); box.Focus(); };
+            Shown += delegate { Native.ToFront(Handle); LayoutField(); box.Focus(); };
             FormClosed += delegate
             {
                 if (blink != null) blink.Stop();

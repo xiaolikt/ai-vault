@@ -195,7 +195,10 @@ async function ensureUnlocked(scope: Scope, ctx: Ctx, signal?: AbortSignal): Pro
 		title,
 		label,
 		promptSignal,
+		// A master password: the window offers to show what was typed (a typo is
+		// expensive), as the CLI's own window for it does.
 		(ask) => cli.withPromptLock(ask, { signal: promptSignal, current: () => !promptSignal.aborted }),
+		{ reveal: true },
 	);
 
 	const startUnlock = (attemptSignal: AbortSignal): Promise<UnlockModeName | false> => {
@@ -827,13 +830,13 @@ async function initStore(scope: Scope, ctx: Ctx, label: string): Promise<void> {
 		}
 	}
 	if (password === undefined && !binding.aborted) {
-		const pass = await promptSecret(dialogs(ctx), tr("ai-vault · set master password", "ai-vault · 创建主密码"), tr("at least 8 characters", "至少 8 位"), binding);
+		const pass = await promptSecret(dialogs(ctx), tr("ai-vault · set master password", "ai-vault · 创建主密码"), tr("at least 8 characters", "至少 8 位"), binding, undefined, { reveal: true });
 		if (scope.epoch !== epoch || binding.aborted) return;
 		if (!pass || pass.length < 8) {
 			note(ctx, tr("cancelled, or the password is shorter than 8 characters", "已取消，或密码短于 8 位"), "warning");
 			return;
 		}
-		const again = await promptSecret(dialogs(ctx), tr("ai-vault · confirm master password", "ai-vault · 确认主密码"), tr("type it again", "再输入一次"), binding);
+		const again = await promptSecret(dialogs(ctx), tr("ai-vault · confirm master password", "ai-vault · 确认主密码"), tr("type it again", "再输入一次"), binding, undefined, { reveal: true });
 		if (scope.epoch !== epoch || binding.aborted) return;
 		if (again !== pass) {
 			note(ctx, tr("the two passwords do not match; cancelled", "两次主密码不一致，已取消"), "warning");
@@ -994,7 +997,7 @@ function commandHandler(scope: Scope, bw: BwState) {
 				const turnOff = value === "off" || value === "false";
 				try {
 					const run = await cli.withPassword(["settings", "vault.confirm", turnOff ? "false" : "true", ...tokenArgs(auth)], () =>
-						promptSecret(dialogs(ctx), tr("ai-vault · master password", "ai-vault · 主密码"), tr("turn off the per-read confirmation", "关闭每次读取的确认窗"), auth.signal),
+						promptSecret(dialogs(ctx), tr("ai-vault · master password", "ai-vault · 主密码"), tr("turn off the per-read confirmation", "关闭每次读取的确认窗"), auth.signal, undefined, { reveal: true }),
 					callOpts(auth));
 					const updated = JSON.parse(run.stdout) as Settings;
 					note(
@@ -1031,7 +1034,7 @@ function commandHandler(scope: Scope, bw: BwState) {
 					// `vault.unlock` opens its own password window (or answers
 					// needs-ui); the other keys do not prompt at all.
 					const run = await cli.withPassword(["settings", key, value, ...tokenArgs(auth)], () =>
-						promptSecret(dialogs(ctx), tr("ai-vault · master password", "ai-vault · 主密码"), tr("changing the unlock policy needs verification", "改变解锁模式需要验证"), auth.signal),
+						promptSecret(dialogs(ctx), tr("ai-vault · master password", "ai-vault · 主密码"), tr("changing the unlock policy needs verification", "改变解锁模式需要验证"), auth.signal, undefined, { reveal: true }),
 					callOpts(auth));
 					const updated = JSON.parse(run.stdout) as Settings;
 					if (auth.current() && ["vault.unlock", "vault.mode", "unlock", "mode", "vault.hours", "hours", "vault.confirm", "confirm"].includes(key.trim().toLowerCase())) {
@@ -1073,7 +1076,7 @@ function commandHandler(scope: Scope, bw: BwState) {
 				const args = ["mode", "set", sub, ...tokenArgs(auth)];
 				if (hoursArg) args.push("--hours", hoursArg);
 				try {
-					const run = await cli.withPassword(args, () => promptSecret(dialogs(ctx), tr("ai-vault · master password", "ai-vault · 主密码"), tr("switch the unlock policy", "切换解锁模式"), auth.signal), callOpts(auth));
+					const run = await cli.withPassword(args, () => promptSecret(dialogs(ctx), tr("ai-vault · master password", "ai-vault · 主密码"), tr("switch the unlock policy", "切换解锁模式"), auth.signal, undefined, { reveal: true }), callOpts(auth));
 					const result = JSON.parse(run.stdout) as { mode: UnlockModeName; hours: number };
 					if (auth.current()) await lockNow(scope);
 					setStatus(ctx, scope);
@@ -1178,7 +1181,7 @@ function commandHandler(scope: Scope, bw: BwState) {
 				try {
 					// A standing grant costs the master password, like a mode change.
 					const run = await cli.withPassword(args, () =>
-						promptSecret(dialogs(ctx), tr("ai-vault · grant read", "ai-vault · 授权读取"), tr("master password (lets this entry be read without confirmation for N minutes)", "主密码（给这条条目 N 分钟免确认）"), auth.signal),
+						promptSecret(dialogs(ctx), tr("ai-vault · grant read", "ai-vault · 授权读取"), tr("master password (lets this entry be read without confirmation for N minutes)", "主密码（给这条条目 N 分钟免确认）"), auth.signal, undefined, { reveal: true }),
 						callOpts(auth));
 					const result = JSON.parse(run.stdout) as { name: string; minutes: number };
 					setStatus(ctx, scope, "·granted");

@@ -23,7 +23,7 @@ const PS_ARGS = ["-NoProfile", "-NonInteractive", "-STA"];
 const CSC = join(process.env.SystemRoot ?? "C:/", "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe");
 const windowsOnly = { skip: WIN32 ? false : "Windows only" };
 
-const { npmShimLaunch } = await import("../packages/pi-ai-vault/src/cli.ts");
+const { npmShimLaunch, resolveDialog } = await import("../packages/pi-ai-vault/src/cli.ts");
 
 /** npm's `.cmd` wrapper, byte for byte in the parts that matter. */
 function cmdShim(target) {
@@ -355,9 +355,11 @@ const DIALOG = join(ROOT, "target", "release", "dialog.exe");
 /**
  * Ask the dialog program exactly as the CLI does: one JSON request on stdin,
  * one JSON answer on stdout. A testing copy answers itself after a moment, so
- * the suite needs nobody at the keyboard; the windows are real.
+ * the suite needs nobody at the keyboard; the windows are real. `before` is
+ * C# that runs after the window is built and before it is shown: a test can
+ * subscribe to its events there.
  */
-function askProgram(request, { action = "dialog.DialogResult = DialogResult.Cancel", ms = 400 } = {}) {
+function askProgram(request, { action = "dialog.DialogResult = DialogResult.Cancel", ms = 400, before = "" } = {}) {
 	const dir = scratch();
 	const source = join(ROOT, "crates", "ai-vault", "windows", "dialog.cs");
 	const anchored = "            var dialog = new Dialog(theme, request);\n            var result = dialog.ShowDialog();";
@@ -367,6 +369,7 @@ function askProgram(request, { action = "dialog.DialogResult = DialogResult.Canc
 	const occurrences = text.split(anchored).length - 1;
 	assert.equal(occurrences, 1, "dialog.cs still shows the dialog the same way");
 	const script = text.replace(anchored, `${anchored.replace("var result = dialog.ShowDialog();", "")}
+${before}
             var auto = new Timer(); auto.Interval = ${ms};
             auto.Tick += delegate {
                 auto.Stop();
@@ -380,7 +383,12 @@ ${action.replace(/;?\s*$/, ";")}
 	const exe = join(dir, "auto.exe");
 	const build = spawnSync(CSC, ["/nologo", "/target:winexe", "/optimize+", `/out:${exe}`, "/r:System.Windows.Forms.dll", "/r:System.Drawing.dll", file], { encoding: "utf8", timeout: 120_000 });
 	assert.equal(build.status, 0, build.stderr || build.stdout);
-	const run = spawnSync(exe, [], { input: Buffer.from(JSON.stringify(request), "utf8"), timeout: 120_000, windowsHide: true });
+	// Not `windowsHide`: that puts SW_HIDE in the program's STARTUPINFO, and Windows
+	// applies it to the first window the process shows — here one of the dialog's
+	// controls, a different one each time, which then draws nothing and cannot be
+	// focused. (The CLI starts the program without it; so must the suite.) The
+	// program is a winexe, so no console comes up either way.
+	const run = spawnSync(exe, [], { input: Buffer.from(JSON.stringify(request), "utf8"), timeout: 120_000 });
 	// UTF-8 on the wire, checked as bytes: decoding a mojibake stream would hide
 	// exactly the bug this suite exists to catch.
 	const out = run.stdout.toString("utf8");
@@ -461,6 +469,249 @@ test("Windows: Deny is the default, and only Allow answers true", onDesktop, () 
 	assert.equal(none.json?.ok, false, "a closed window is never a yes");
 	const allow = askProgram(CONFIRM, { action: "dialog.DialogResult = DialogResult.OK" });
 	assert.equal(allow.json?.ok, true, "Allow");
+});
+
+test("Windows: the window takes the front and the keyboard, whoever was in front", onDesktop, () => {
+	// The CLI that opens the window is an agent's, several processes below whatever the user is looking
+	// at (a terminal host, an IDE), and Windows gives the foreground only to the process in front, to a
+	// process it started, or to the one the last keystroke went to. Left alone, the window opens on top
+	// and inactive and waits for a click. The testing copy records what is true the moment the window is
+	// shown and until the answer is due (the later attempts included), and exits 3 if the window was never
+	// in front with its control focused.
+	const watch = (focused) => `            bool front = false, keyboard = false;
+            Action seen = delegate { if (Native.InFront(dialog.Handle)) { front = true; if (${focused}) keyboard = true; } };
+            var watch = new Timer(); watch.Interval = 50;
+            watch.Tick += delegate { seen(); };
+            dialog.Shown += delegate { seen(); watch.Start(); };`;
+	const verdict = "auto.Stop(); watch.Stop(); if (!(front && keyboard)) Environment.Exit(3); dialog.DialogResult = DialogResult.Cancel";
+	const password = askProgram(PASSWORD, { ms: 1500, before: watch(`${BOX}.Focused`), action: verdict });
+	assert.equal(password.status, 0, "the password window was never in front with the box focused");
+	assert.equal(password.json?.cancelled, true, password.raw);
+	const confirm = askProgram(CONFIRM, { ms: 1500, before: watch("((Control)dialog.AcceptButton).Focused"), action: verdict });
+	assert.equal(confirm.status, 0, "the confirm window was never in front with Deny focused");
+	assert.equal(confirm.json?.cancelled, true, confirm.raw);
+});
+
+test("Windows: a long confirm message grows the window; the buttons stay below the text", onDesktop, () => {
+	// The text is added before the buttons, so it lies in front of them. With the buttons a fixed
+	// distance from the bottom of the 200 px the window opens with, the message of a save (an entry
+	// with its fields, a URI, notes) ran into them and covered them: nothing to answer with.
+	const long = {
+		...CONFIRM,
+		title: "ai-vault · 保存到本地库",
+		label: [
+			"新建登录条目「fengdedental hostinger」。",
+			"username kaysinyen",
+			"URI: https://hpanel.hostinger.com/websites/fengdedental-com/dashboard",
+			"备注: Hostinger 主机账号，域名第一年免费，之后 $19.99/年；验证邮件在 kaysinyen@gmail.com",
+			"接下来每个隐藏字段弹一个窗口。密码不会进入对话。",
+		].join("\n"),
+	};
+	const check = `            dialog.Shown += delegate {
+                Label text = null; int top = int.MaxValue;
+                foreach (Control c in dialog.Controls) { if (c is Label) text = (Label)c; if (c is Button) top = Math.Min(top, c.Top); }
+                if (text.Bottom > top) Environment.Exit(3);
+                if (dialog.ClientSize.Height <= theme.Px(200)) Environment.Exit(4);
+            };`;
+	const answer = askProgram(long, { ms: 600, before: check, action: "dialog.DialogResult = DialogResult.Cancel" });
+	assert.equal(answer.status, 0, "exit 3: the text ran into the buttons; exit 4: the window did not grow");
+	assert.equal(answer.json?.cancelled, true, answer.raw);
+});
+
+// ---------------------------------------------------------------- the extension's own windows
+
+// What the extension asks for itself (Bitwarden's master password, an entry's name, a yes/no)
+// goes through the same window on Windows: `resolveDialog()` names the CLI's dialog program, and
+// the host's dialog is asked only when no window could open. A testing copy of the program
+// answers from AV_MODE: `ok` types into the box and answers OK after a moment, `cancel` closes
+// with Cancel, `noscreen` says it has no screen, `garbage` answers nothing readable, `wait` never
+// answers. It writes the request it was given to the file AV_REQ names.
+function dialogDouble() {
+	const dir = scratch();
+	const anchored = "            var dialog = new Dialog(theme, request);\n            var result = dialog.ShowDialog();";
+	const text = readFileSync(join(ROOT, "crates", "ai-vault", "windows", "dialog.cs"), "utf8").replace(/\r\n/g, "\n");
+	assert.equal(text.split(anchored).length - 1, 1, "dialog.cs still shows the dialog the same way");
+	const script = text.replace(anchored, `            var dialog = new Dialog(theme, request);
+            string mode = Environment.GetEnvironmentVariable("AV_MODE") ?? "ok";
+            System.IO.File.WriteAllText(Environment.GetEnvironmentVariable("AV_REQ") ?? "nul", input ?? "");
+            if (mode == "noscreen") { WriteUtf8("{\\"on\\":\\"\\"}"); return 0; }
+            if (mode == "garbage") { WriteUtf8("not json"); return 0; }
+            if (mode != "wait") {
+                var auto = new Timer(); auto.Interval = 300;
+                auto.Tick += delegate {
+                    auto.Stop();
+                    if (mode == "ok") {
+                        Control[] box = dialog.Controls.Find("value", true);
+                        if (box.Length > 0) box[0].Text = "from-window";
+                        dialog.DialogResult = DialogResult.OK;
+                    } else {
+                        dialog.DialogResult = DialogResult.Cancel;
+                    }
+                    dialog.Close();
+                };
+                auto.Start();
+            }
+            var result = dialog.ShowDialog();`);
+	const file = join(dir, "double.cs");
+	writeFileSync(file, script);
+	const exe = join(dir, "double.exe");
+	const build = spawnSync(CSC, ["/nologo", "/target:winexe", "/optimize+", `/out:${exe}`, "/r:System.Windows.Forms.dll", "/r:System.Drawing.dll", file], { encoding: "utf8", timeout: 120_000 });
+	assert.equal(build.status, 0, build.stderr || build.stdout);
+	return { exe, dir };
+}
+
+/** A host whose dialogs only record that they were asked. */
+function tuiHost(calls) {
+	return {
+		hasUI: true,
+		ui: {
+			async input(title, placeholder) {
+				calls.push(["input", title, placeholder]);
+				return "from-tui";
+			},
+			async confirm(title) {
+				calls.push(["confirm", title]);
+				return true;
+			},
+		},
+	};
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+async function until(predicate, ms = 8000) {
+	const deadline = Date.now() + ms;
+	while (!predicate()) {
+		if (Date.now() > deadline) return false;
+		await sleep(50);
+	}
+	return true;
+}
+
+test("Windows: the extension's own prompts open the CLI's dialog program; the host's dialog only without a screen", onDesktop, async (t) => {
+	if (!WIN32) return t.skip();
+	const double = dialogDouble();
+	const names = ["DISPLAY", "WAYLAND_DISPLAY", "AI_VAULT_DIALOG", "AV_MODE", "AV_REQ"];
+	const saved = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+	try {
+		// No DISPLAY here: that would only send these prompts looking for zenity.
+		delete process.env.DISPLAY;
+		delete process.env.WAYLAND_DISPLAY;
+		process.env.AI_VAULT_DIALOG = double.exe;
+		const request = join(double.dir, "request.json");
+		process.env.AV_REQ = request;
+		const { confirmWindow, promptSecret, promptText } = await import("../packages/pi-ai-vault/src/prompt.ts");
+		const asked = () => JSON.parse(readFileSync(request, "utf8"));
+		const calls = [];
+
+		process.env.AV_MODE = "ok";
+		assert.equal(await promptSecret(tuiHost(calls), "Bitwarden · master password", "unlock the Bitwarden vault", undefined, undefined, { reveal: true }), "from-window");
+		const password = asked();
+		assert.equal(password.kind, "password");
+		assert.equal(password.mask, true);
+		assert.equal(password.reveal, true, "a master password can be shown");
+		assert.equal(password.title, "Bitwarden · master password");
+		assert.equal(password.label, "unlock the Bitwarden vault");
+		assert.equal(password.parent, process.pid, "the window closes when this process is gone");
+		assert.equal(await promptSecret(tuiHost(calls), "ai-vault · password", "github · password"), "from-window");
+		assert.equal(asked().reveal, false, "an entry's own password cannot");
+		assert.equal(await promptText(tuiHost(calls), "ai-vault · new entry", "name"), "from-window");
+		assert.equal(asked().kind, "text");
+		assert.equal(await confirmWindow(tuiHost(calls), "Bitwarden: run command with secret", "Item: github\nAllow?"), true);
+		const confirm = asked();
+		assert.equal(confirm.kind, "confirm");
+		assert.equal(confirm.label, "Item: github\nAllow?");
+		assert.equal(typeof confirm.allow, "string");
+		assert.deepEqual(calls, [], "the host was not asked while a window answered");
+
+		process.env.AV_MODE = "noscreen";
+		assert.equal(await promptSecret(tuiHost(calls), "Bitwarden · master password", "unlock the Bitwarden vault"), "from-tui");
+		assert.equal(await promptText(tuiHost(calls), "ai-vault · new entry", "name"), "from-tui");
+		assert.equal(await confirmWindow(tuiHost(calls), "Bitwarden: run", "Allow?"), true);
+		assert.deepEqual(calls.map((call) => call[0]), ["input", "input", "confirm"], "no screen: the host's dialogs, in order");
+
+		process.env.AV_MODE = "garbage";
+		calls.length = 0;
+		assert.equal(await promptText(tuiHost(calls), "ai-vault · new entry", "name"), "from-tui");
+		assert.deepEqual(calls.map((call) => call[0]), ["input"], "a program that answers nothing readable is no window");
+
+		process.env.AV_MODE = "cancel";
+		calls.length = 0;
+		assert.equal(await promptSecret(tuiHost(calls), "Bitwarden · master password", "unlock the Bitwarden vault"), undefined);
+		assert.equal(await confirmWindow(tuiHost(calls), "Bitwarden: run", "Allow?"), false);
+		assert.deepEqual(calls, [], "a cancel, a deny, is an answer: never a second prompt");
+	} finally {
+		for (const name of names) {
+			if (saved[name] === undefined) delete process.env[name];
+			else process.env[name] = saved[name];
+		}
+		removeScratch(double.dir);
+	}
+});
+
+test("Windows: a prompt cancelled while its window is open takes the window down with it", onDesktop, async (t) => {
+	if (!WIN32) return t.skip();
+	const double = dialogDouble();
+	const names = ["AI_VAULT_DIALOG", "AV_MODE", "AV_REQ"];
+	const saved = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+	const running = () => spawnSync(PS, [...PS_ARGS, "-Command", "(Get-Process -Name double -ErrorAction SilentlyContinue | Measure-Object).Count"], { encoding: "utf8", timeout: 20_000, windowsHide: true }).stdout.trim();
+	const controller = new AbortController();
+	try {
+		process.env.AI_VAULT_DIALOG = double.exe;
+		const request = join(double.dir, "request.json");
+		process.env.AV_REQ = request;
+		process.env.AV_MODE = "wait";
+		const { promptSecret } = await import("../packages/pi-ai-vault/src/prompt.ts");
+		const pending = promptSecret(tuiHost([]), "Bitwarden · master password", "unlock the Bitwarden vault", controller.signal);
+		assert.ok(await until(() => existsSync(request)), "the window program was started and asked");
+		await sleep(500); // the window is up by now
+		assert.equal(running(), "1");
+		controller.abort();
+		assert.equal(await pending, undefined);
+		assert.ok(await until(() => running() === "0"), "the window is gone, not left for a cancelled call");
+	} finally {
+		controller.abort();
+		for (const name of names) {
+			if (saved[name] === undefined) delete process.env[name];
+			else process.env[name] = saved[name];
+		}
+		removeScratch(double.dir);
+	}
+});
+
+test("Windows: the dialog program is the one beside the CLI, and AI_VAULT_DIALOG names another", windowsOnly, async (t) => {
+	if (!WIN32) return t.skip();
+	const dir = scratch();
+	const saved = { AI_VAULT_BIN: process.env.AI_VAULT_BIN, AI_VAULT_DIALOG: process.env.AI_VAULT_DIALOG };
+	try {
+		delete process.env.AI_VAULT_DIALOG;
+		process.env.AI_VAULT_BIN = CLI_BINARY;
+		const beside = join(dirname(CLI_BINARY), "dialog.exe");
+		assert.equal(resolveDialog(), beside);
+		assert.ok(existsSync(beside), "cargo build puts it there (build.rs)");
+
+		// A CLI with no program beside it (a platform package built before there was
+		// one): the package the extension itself brought, when that has one.
+		const tree = fakeNpm(dir);
+		const pkg = join(tree.nm, "@xiaolikt", `ai-vault-${process.platform}-${process.arch}`, "bin");
+		process.env.AI_VAULT_BIN = join(pkg, "ai-vault.exe");
+		const bundled = join(ROOT, "node_modules", "@xiaolikt", `ai-vault-${process.platform}-${process.arch}`, "bin", "dialog.exe");
+		assert.equal(resolveDialog(), existsSync(bundled) ? bundled : undefined, "the package's own program, or no window");
+		copyFileSync(beside, join(pkg, "dialog.exe"));
+		assert.equal(resolveDialog(), join(pkg, "dialog.exe"), "the one beside the CLI comes first");
+
+		const own = join(dir, "own.exe");
+		writeFileSync(own, "");
+		process.env.AI_VAULT_DIALOG = own;
+		assert.equal(resolveDialog(), own);
+		process.env.AI_VAULT_DIALOG = join(dir, "nowhere.exe");
+		assert.equal(resolveDialog(), undefined, "a program that is not there is no window");
+	} finally {
+		for (const [name, value] of Object.entries(saved)) {
+			if (value === undefined) delete process.env[name];
+			else process.env[name] = value;
+		}
+		removeScratch(dir);
+	}
 });
 
 test("Windows: a bw that exists but will not start is reported as such, not as missing", windowsOnly, async (t) => {

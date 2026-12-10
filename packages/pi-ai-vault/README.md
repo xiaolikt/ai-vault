@@ -21,6 +21,8 @@ Then, in that host's session:
 
 (A dialog asks for the master password, twice. With a desktop it is the CLI's own window; without one, the host's prompt.)
 
+The prompts the extension opens itself (Bitwarden's master password, a new entry's name, a yes/no before an injection) are windows too where there is one: zenity on Linux, the CLI's dialog program on Windows; macOS and a machine without a desktop use the host's prompt. A cancel is never asked twice, and a call cancelled while its window is open takes the window down with it.
+
 You can also install straight from the repository: `pi install git:github.com/xiaolikt/ai-vault`.
 
 Do not install `pi-bitwarden` or `omp-vault` as well: they register the same `bw_*` / `vault_*` tools. Both are archived.
