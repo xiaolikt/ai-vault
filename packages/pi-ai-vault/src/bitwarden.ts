@@ -303,18 +303,44 @@ const systemFile = (...parts: string[]): string => path.join(process.env.SystemR
  * process groups. Exported for tests.
  *
  * Asynchronous on purpose: this runs when a command times out or the user
- * cancels, which is a moment the host's UI must stay live. The promise is
- * unref'd, so a pending taskkill never holds the process open.
+ * cancels, which is a moment the host's UI must stay live.
  */
 export function killTree(pid: number): Promise<void> {
-	const taskkill = systemFile("System32", "taskkill.exe");
+	if (!WIN32) {
+		try {
+			process.kill(-pid, "SIGKILL");
+		} catch {
+			/* already gone */
+		}
+		return Promise.resolve();
+	}
 	return new Promise<void>((resolve) => {
 		try {
-			const child = spawn(taskkill, ["/PID", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+			// taskkill /T follows the Windows parent chain, but MSYS processes can
+			// be reparented while the tree is being walked and a grandchild is
+			// left behind. Snapshot the descendants first, then stop each one.
+			const script = `
+$all = Get-CimInstance Win32_Process
+$children = @{}
+foreach ($p in $all) {
+  if (-not $children.ContainsKey([int]$p.ParentProcessId)) { $children[[int]$p.ParentProcessId] = @() }
+  $children[[int]$p.ParentProcessId] += [int]$p.ProcessId
+}
+$queue = New-Object System.Collections.Queue
+$queue.Enqueue(${pid})
+$ids = @()
+while ($queue.Count -gt 0) {
+  $id = [int]$queue.Dequeue()
+  if ($ids -contains $id) { continue }
+  $ids += $id
+  if ($children.ContainsKey($id)) { foreach ($child in $children[$id]) { $queue.Enqueue($child) } }
+}
+for ($i = $ids.Count - 1; $i -ge 0; $i--) { Stop-Process -Id $ids[$i] -Force -ErrorAction SilentlyContinue }
+`;
+			const powershell = systemFile("System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+			const child = spawn(powershell, ["-NoProfile", "-NonInteractive", "-Command", script], { stdio: "ignore", windowsHide: true });
 			child.on("error", () => resolve());
 			child.on("close", () => resolve());
-			child.unref();
-			setTimeout(resolve, 5000).unref();
 		} catch {
 			resolve();
 		}
@@ -380,10 +406,10 @@ function exec(cmd: string, args: string[], opts: ExecOptions = {}): Promise<Exec
 		if (WIN32) {
 			// No process groups on Windows: take the whole tree down, or a command
 			// that timed out leaves what it started running with the secret in its
-			// environment. The child goes first and at once; the tree follows off
-			// the event loop, so a slow taskkill cannot freeze the host's UI.
-			child.kill("SIGKILL");
+			// environment. The tree must be enumerated while the parent is still
+			// alive; killing the parent first can orphan its children.
 			if (child.pid) void killTree(child.pid);
+			else child.kill("SIGKILL");
 			return;
 		}
 		if (opts.group && child.pid) {
@@ -1050,29 +1076,22 @@ const PS_CLEAR_CLIP =
 function commandExists(command: string): boolean {
 	for (const dir of (process.env.PATH ?? "").split(path.delimiter)) {
 		if (!dir) continue;
-		try {
-			accessSync(path.join(dir, command), fsConstants.X_OK);
-			return true;
-		} catch {
-			/* not in this directory */
+		for (const name of WIN32 ? [command, `${command}.exe`] : [command]) {
+			try {
+				accessSync(path.join(dir, name), fsConstants.X_OK);
+				return true;
+			} catch {
+				/* not in this directory */
+			}
 		}
 	}
 	return false;
 }
 
 export function clipboardBackend(): ClipboardBackend | undefined {
-	if (WIN32) {
-		const powershell = systemFile("System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-		return {
-			copy: [powershell, [...PS_CLIP_ARGS, PS_SET_CLIP]],
-			clear: [powershell, [...PS_CLIP_ARGS, PS_CLEAR_CLIP]],
-			read: [powershell, [...PS_CLIP_ARGS, PS_GET_CLIP]],
-			lingers: false,
-		};
-	}
-	if (process.platform === "darwin") {
-		return { copy: ["pbcopy", []], clear: ["pbcopy", []], read: ["pbpaste", []], lingers: false };
-	}
+	// An explicit Wayland/X11 display wins on every platform: WSLg and remote
+	// sessions can provide wl-clipboard/xclip on Windows too, and the tests use
+	// the same selection to exercise the lingering-copy path without a desktop.
 	if (process.env.WAYLAND_DISPLAY && commandExists("wl-copy") && commandExists("wl-paste")) {
 		return {
 			copy: ["wl-copy", []],
@@ -1088,6 +1107,18 @@ export function clipboardBackend(): ClipboardBackend | undefined {
 			read: ["xclip", ["-selection", "clipboard", "-o"]],
 			lingers: true,
 		};
+	}
+	if (WIN32) {
+		const powershell = systemFile("System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+		return {
+			copy: [powershell, [...PS_CLIP_ARGS, PS_SET_CLIP]],
+			clear: [powershell, [...PS_CLIP_ARGS, PS_CLEAR_CLIP]],
+			read: [powershell, [...PS_CLIP_ARGS, PS_GET_CLIP]],
+			lingers: false,
+		};
+	}
+	if (process.platform === "darwin") {
+		return { copy: ["pbcopy", []], clear: ["pbcopy", []], read: ["pbpaste", []], lingers: false };
 	}
 	return undefined;
 }

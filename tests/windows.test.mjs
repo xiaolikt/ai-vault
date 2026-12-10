@@ -9,10 +9,10 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { cleanUpOnExit, cliBinary, useMocks } from "./helpers.mjs";
+import { cleanUpOnExit, cliBinary, mockBin, useMocks } from "./helpers.mjs";
 
 const WIN32 = process.platform === "win32";
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -246,11 +246,20 @@ cleanUpOnExit(mocks);
 
 test("Windows: npm's bw.cmd is found and started through Node", windowsOnly, async (t) => {
 	if (!WIN32) return t.skip();
-	const bw = await resolveBw().catch(() => undefined);
-	if (!bw) return t.skip("no Bitwarden CLI on this machine");
-	const r = spawnSync(bw.program, [...bw.pre, "--version"], { encoding: "utf8", timeout: 60_000, windowsHide: true });
-	assert.equal(r.status, 0, r.stderr);
-	assert.match(r.stdout, /\d{4}\.\d+\.\d+/);
+	// useMocks() puts a cross-platform bw.exe first; this test is about the
+	// real npm-installed CLI, so take the double out of PATH for the probe.
+	const mockPath = mockBin(mocks);
+	const savedPath = process.env.PATH;
+	process.env.PATH = savedPath.split(delimiter).filter((dir) => dir !== mockPath).join(delimiter);
+	try {
+		const bw = await resolveBw().catch(() => undefined);
+		if (!bw) return t.skip("no Bitwarden CLI on this machine");
+		const r = spawnSync(bw.program, [...bw.pre, "--version"], { encoding: "utf8", timeout: 60_000, windowsHide: true });
+		assert.equal(r.status, 0, r.stderr);
+		assert.match(r.stdout, /\d{4}\.\d+\.\d+/);
+	} finally {
+		process.env.PATH = savedPath;
+	}
 });
 
 test("Windows: the clipboard carries a non-ASCII value byte for byte", windowsOnly, async (t) => {

@@ -224,7 +224,8 @@ ai-vault [--dir DIR] [--json] <command>
 | `import <bitwarden.json> [--yes]` | import an unencrypted Bitwarden export, every item type |
 
 The token can also come from `AI_VAULT_TOKEN`. The store directory is `--dir`,
-then `AI_VAULT_DIR`, then `~/.ai-vault`.
+then `AI_VAULT_DIR`, then `~/.ai-vault`. `AI_VAULT_NO_UI=1` makes every dialog
+answer `needs-ui` without opening a window (for automation and host-driven UIs).
 
 ### Exit codes (the host contract)
 

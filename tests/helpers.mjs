@@ -1,13 +1,51 @@
 // Shared setup for the ai-vault tests: a throwaway HOME and vault, a mock
 // `bw` CLI, and a mock `zenity` that answers from queue files.
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const MOCKS = join(dirname(fileURLToPath(import.meta.url)), "mocks", "bin");
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+let windowsMocks;
+
+/** Cargo under Git Bash inherits /usr/bin, whose `link.exe` is not MSVC's linker. */
+function cargoEnv() {
+	if (process.platform !== "win32") return process.env;
+	const keep = (process.env.PATH ?? "").split(delimiter).filter((dir) => {
+		const normalized = dir.replaceAll("/", "\\").toLowerCase();
+		return normalized !== "/usr/bin" && !normalized.endsWith("\\git\\usr\\bin");
+	});
+	return { ...process.env, PATH: keep.join(delimiter) };
+}
+
+/**
+ * The mock programs for this platform. POSIX uses the shell scripts in
+ * tests/mocks/bin. Windows compiles the equivalent C# doubles once per test
+ * process: Node cannot start a `#!/bin/sh` file, and a `.cmd` would need the
+ * shell parsing the extension deliberately avoids.
+ */
+export function mockBin(_dir) {
+	if (process.platform !== "win32") return MOCKS;
+	if (windowsMocks) return windowsMocks;
+	const dir = mkdtempSync(join(tmpdir(), "ai-vault-mocks-"));
+	const root = process.env.SystemRoot ?? "C:/Windows";
+	const framework64 = join(root, "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe");
+	const framework = join(root, "Microsoft.NET", "Framework", "v4.0.30319", "csc.exe");
+	const csc = existsSync(framework64) ? framework64 : framework;
+	const source = join(MOCKS, "mock.cs");
+	const exe = join(dir, "mock.exe");
+	const build = spawnSync(csc, ["/nologo", "/target:winexe", "/optimize+", `/out:${exe}`, "/r:System.Windows.Forms.dll", "/r:System.Drawing.dll", source], {
+		encoding: "utf8",
+		timeout: 120_000,
+	});
+	if (build.status !== 0) throw new Error(`cannot build Windows test mocks: ${build.stderr || build.stdout}`);
+	for (const name of ["bw", "ente", "zenity", "wl-copy", "wl-paste", "xdpyinfo"]) copyFileSync(exe, join(dir, `${name}.exe`));
+	windowsMocks = dir;
+	process.once("exit", () => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+	return dir;
+}
 
 /** The Rust binary the extension calls: $AI_VAULT_BIN, else a local build. */
 export function cliBinary() {
@@ -18,7 +56,7 @@ export function cliBinary() {
 		const candidate = join(ROOT, "target", profile, file);
 		if (existsSync(candidate)) return candidate;
 	}
-	const built = spawnSync("cargo", ["build", "--release"], { cwd: ROOT, stdio: "inherit" });
+	const built = spawnSync("cargo", ["build", "--release"], { cwd: ROOT, stdio: "inherit", env: cargoEnv() });
 	if (built.status !== 0) throw new Error("cannot build the ai-vault CLI; run `cargo build --release`");
 	return join(ROOT, "target", "release", file);
 }
@@ -32,14 +70,29 @@ export function useMocks() {
 	const dir = mkdtempSync(join(tmpdir(), "ai-vault-test-"));
 	mkdirSync(join(dir, "home"), { recursive: true });
 	process.env.HOME = join(dir, "home");
+	// os.homedir() on Windows follows USERPROFILE, not HOME.
+	process.env.USERPROFILE = join(dir, "home");
 	process.env.DISPLAY = ":99";
 	delete process.env.WAYLAND_DISPLAY;
-	process.env.PATH = `${MOCKS}${delimiter}${process.env.PATH}`;
+	const mocks = mockBin(dir);
+	process.env.PATH = `${mocks}${delimiter}${process.env.PATH}`;
 	process.env.OMP_VAULT_BW_MOCK_DIR = dir;
 	process.env.OMP_VAULT_MOCK = dir;
+	// The extension's own Windows prompts must use the zenity double in these
+	// tests, not the real dialog.exe that build.rs puts beside the CLI.
+	process.env.AI_VAULT_DIALOG = join(dir, "no-dialog-program");
+	// The CLI must answer `needs-ui` instead of opening its own native window;
+	// these tests drive the extension's zenity doubles.
+	process.env.AI_VAULT_NO_UI = "1";
 	// The ente mock keeps its own state directory, like the bw one.
 	process.env.ENTE_MOCK_DIR = dir;
 	process.env.AI_VAULT_DIR = join(dir, "vault");
+	const runtime = join(dir, "runtime");
+	mkdirSync(runtime, { recursive: true });
+	process.env.XDG_RUNTIME_DIR = runtime;
+	// Windows' paths.rs uses TEMP/TMP rather than XDG_RUNTIME_DIR.
+	process.env.TEMP = runtime;
+	process.env.TMP = runtime;
 	process.env.AI_VAULT_BIN = cliBinary();
 	// The extension resolves the CLI from PATH; the tests pass one explicitly.
 	// Put the same build first so both halves run the same version.
@@ -51,7 +104,7 @@ export function useMocks() {
 export function cleanUpOnExit(dir) {
 	// Registered after the extension's own exit handler, so that handler still
 	// finds its mock clipboard and the directory goes last.
-	process.on("exit", () => rmSync(dir, { recursive: true, force: true }));
+	process.on("exit", () => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
 }
 
 /**

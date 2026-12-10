@@ -1,11 +1,11 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { answers, bind, cleanUpOnExit, dialogTrace, makeCtx, setSetting, subCtx, textOf, useMocks } from "./helpers.mjs";
+import { answers, bind, cleanUpOnExit, dialogTrace, makeCtx, mockBin, setSetting, subCtx, textOf, useMocks } from "./helpers.mjs";
 
 // The extension is only a client: these drive the real ai-vault binary (built
 // by `npm test`) plus the mock zenity, with a throwaway store.
@@ -487,7 +487,7 @@ test("two processes on one machine share the host secret: a session opened in on
 		assert.equal(a.host.value, b.host.value, "both read the same <store>/.host");
 		const secret = readFileSync(join(store, ".host"), "utf8").trim();
 		assert.equal(secret, a.host.value);
-		assert.equal(statSync(join(store, ".host")).mode & 0o777, 0o600);
+		if (process.platform !== "win32") assert.equal(statSync(join(store, ".host")).mode & 0o777, 0o600);
 
 		// A session minted under a's secret is accepted by a call made under b's.
 		const init = await a.json(["init", "--requester", "tab-a", "--password-stdin"], { stdin: `${PW}\n` });
@@ -530,9 +530,11 @@ test("every mode keeps separate approvals and never opens overlapping desktop pr
 	const box = mkdtempSync(join(process.env.TMPDIR ?? "/tmp", "ai-vault-every-"));
 	const store = join(box, "store");
 	const runtime = join(box, "runtime");
-	const saved = Object.fromEntries(["AI_VAULT_DIR", "XDG_RUNTIME_DIR", "OMP_VAULT_MOCK", "DISPLAY", "WAYLAND_DISPLAY", "AI_VAULT_PASSWORD"].map((key) => [key, process.env[key]]));
+	const saved = Object.fromEntries(["AI_VAULT_DIR", "XDG_RUNTIME_DIR", "TEMP", "TMP", "OMP_VAULT_MOCK", "DISPLAY", "WAYLAND_DISPLAY", "AI_VAULT_PASSWORD"].map((key) => [key, process.env[key]]));
 	process.env.AI_VAULT_DIR = store;
 	process.env.XDG_RUNTIME_DIR = runtime;
+	process.env.TEMP = runtime;
+	process.env.TMP = runtime;
 	process.env.OMP_VAULT_MOCK = box;
 	const bin = process.env.AI_VAULT_BIN;
 	const env = { ...process.env, AI_VAULT_HOST: "", AI_VAULT_HOST_SECRET: "", AI_VAULT_PASSWORD: "" };
@@ -647,10 +649,12 @@ test("every mode keeps separate approvals and never opens overlapping desktop pr
 
 test("aborting a locked time-mode desktop unlock releases the window and mints no session", { timeout: 12_000 }, async () => {
 	const box = mkdtempSync(join(tmpdir(), "ai-vault-abort-"));
-	const keys = ["AI_VAULT_DIR", "XDG_RUNTIME_DIR", "OMP_VAULT_MOCK"];
+	const keys = ["AI_VAULT_DIR", "XDG_RUNTIME_DIR", "TEMP", "TMP", "OMP_VAULT_MOCK"];
 	const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
 	process.env.AI_VAULT_DIR = join(box, "store");
 	process.env.XDG_RUNTIME_DIR = join(box, "runtime");
+	process.env.TEMP = join(box, "runtime");
+	process.env.TMP = join(box, "runtime");
 	process.env.OMP_VAULT_MOCK = box;
 	const cli = (args, input) => spawnSync(process.env.AI_VAULT_BIN, args, { input, encoding: "utf8" });
 	const b = bind(aiVault, false);
@@ -689,33 +693,47 @@ test("aborting a locked time-mode desktop unlock releases the window and mints n
 test("an existing CLI client renegotiates capabilities after the binary is replaced", async () => {
 	const { VaultCli } = await import("../packages/pi-ai-vault/src/cli.ts");
 	const box = mkdtempSync(join(tmpdir(), "ai-vault-cli-version-"));
-	const executable = join(box, "ai-vault");
+	const windows = process.platform === "win32";
+	const executable = join(box, windows ? "ai-vault.exe" : "ai-vault");
 	const previous = process.env.AI_VAULT_BIN;
+	const previousVersion = process.env.AV_CLI_VERSION;
 	process.env.AI_VAULT_BIN = executable;
 	try {
-		writeFileSync(executable, `#!/bin/sh
+		if (windows) {
+			copyFileSync(join(mockBin(box), "mock.exe"), executable);
+			process.env.AV_CLI_VERSION = "legacy";
+		} else {
+			writeFileSync(executable, `#!/bin/sh
 case "$1:$2" in
 status:--requester) echo "error: unexpected argument '--requester' found" >&2; exit 2 ;;
 prompt-lock:*) echo "error: unrecognized subcommand 'prompt-lock'" >&2; exit 2 ;;
 status:*) echo '{"requester":"legacy"}' ;;
 esac
 `, { mode: 0o700 });
+		}
 		const client = new VaultCli();
 		assert.equal((await client.adoptStatus("binding")).requester, "legacy");
 		assert.equal(await client.withPromptLock(async () => "legacy", {}), "legacy");
-		const next = join(box, "next");
-		writeFileSync(next, `#!/bin/sh
+		if (windows) {
+			process.env.AV_CLI_VERSION = "next";
+			copyFileSync(join(mockBin(box), "mock.exe"), executable);
+		} else {
+			const next = join(box, "next");
+			writeFileSync(next, `#!/bin/sh
 case "$1:$2" in
 status:--requester) printf '{"requester":"%s"}\\n' "$3" ;;
 prompt-lock:*) printf 'ready\\n'; read -r unused; exit 0 ;;
 *) exit 1 ;;
 esac
 `, { mode: 0o700 });
-		renameSync(next, executable);
+			renameSync(next, executable);
+		}
 		assert.equal((await client.adoptStatus("binding")).requester, "binding");
 		assert.equal(await client.withPromptLock(async () => "locked", {}), "locked");
 	} finally {
 		process.env.AI_VAULT_BIN = previous;
+		if (previousVersion === undefined) delete process.env.AV_CLI_VERSION;
+		else process.env.AV_CLI_VERSION = previousVersion;
 		rmSync(box, { recursive: true, force: true });
 	}
 });
@@ -761,7 +779,7 @@ test("time mode: a second process with the store's secret adopts an existing unl
 	const runtime = join(box, "runtime");
 	const bin = process.env.AI_VAULT_BIN;
 	const secret = "a".repeat(64);
-	const asHost = (secret) => ({ ...process.env, AI_VAULT_DIR: store, XDG_RUNTIME_DIR: runtime, AI_VAULT_HOST: "1", AI_VAULT_HOST_SECRET: secret });
+	const asHost = (secret) => ({ ...process.env, AI_VAULT_DIR: store, XDG_RUNTIME_DIR: runtime, TEMP: runtime, TMP: runtime, AI_VAULT_HOST: "1", AI_VAULT_HOST_SECRET: secret });
 	const run = (env, args, input) => spawnSync(bin, args, { input, env, encoding: "utf8" });
 	try {
 		assert.equal(run(asHost(secret), ["init", "--password-stdin", "--json"], `${PW}\n`).status, 0);
@@ -799,7 +817,7 @@ test("time mode: a second process with the store's secret adopts an existing unl
 		assert.equal(run(asHost("0".repeat(64)), ["list", "--json"]).status, 5);
 		assert.equal(run(asHost("0".repeat(64)), ["status", "--token", token, "--json"]).status, 5);
 		// A human (the wrap key) cannot adopt a host's session either.
-		const human = { ...process.env, AI_VAULT_DIR: store, XDG_RUNTIME_DIR: runtime, AI_VAULT_HOST: "", AI_VAULT_HOST_SECRET: "" };
+		const human = { ...process.env, AI_VAULT_DIR: store, XDG_RUNTIME_DIR: runtime, TEMP: runtime, TMP: runtime, AI_VAULT_HOST: "", AI_VAULT_HOST_SECRET: "" };
 		assert.equal(run(human, ["list", "--json"]).status, 5);
 
 		if (process.platform === "linux") {
@@ -824,12 +842,14 @@ test("time mode: a second process with the store's secret adopts an existing unl
 test("/vault mode never from a time-mode binding reaches the window, not a 'locked' error", async () => {
 	// 0.14.1's review fix missed the mode-set call: it went out without --token,
 	// the CLI answered "vault is locked", and the user never saw a window.
-	const saved = { AI_VAULT_DIR: process.env.AI_VAULT_DIR, XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR };
+	const saved = { AI_VAULT_DIR: process.env.AI_VAULT_DIR, XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR, TEMP: process.env.TEMP, TMP: process.env.TMP };
 	const { mkdtempSync, rmSync } = await import("node:fs");
 	const { join } = await import("node:path");
 	const box = mkdtempSync(join(process.env.TMPDIR ?? "/tmp", "ai-vault-mode-"));
 	process.env.AI_VAULT_DIR = join(box, "store");
 	process.env.XDG_RUNTIME_DIR = join(box, "runtime");
+	process.env.TEMP = join(box, "runtime");
+	process.env.TMP = join(box, "runtime");
 	try {
 		const b = bind(aiVault, true);
 		const { ctx, notes } = makeCtx();

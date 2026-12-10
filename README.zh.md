@@ -159,7 +159,7 @@ ai-vault [--dir DIR] [--json] <命令>
 | `audit [n]` | 最近 n 条审计（默认 30） |
 | `import <bitwarden.json> [--yes]` | 从 Bitwarden 未加密导出导入 |
 
-令牌也可以走环境变量：`AI_VAULT_TOKEN`。库目录：`--dir` / `AI_VAULT_DIR` / `~/.ai-vault`。
+令牌也可以走环境变量：`AI_VAULT_TOKEN`。库目录：`--dir` / `AI_VAULT_DIR` / `~/.ai-vault`。`AI_VAULT_NO_UI=1` 让所有弹窗直接回 `needs-ui`，不开窗口（供自动化和宿主自己的 UI 使用）。
 
 ### 退出码（宿主集成契约）
 

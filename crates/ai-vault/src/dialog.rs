@@ -21,6 +21,11 @@ use std::process::{Command, Stdio};
 
 const DIALOG_SECONDS: u32 = 600;
 
+/// Automation and tests can force the host-UI path without hiding a desktop.
+fn no_ui() -> bool {
+    std::env::var("AI_VAULT_NO_UI").is_ok_and(|v| !v.is_empty() && v != "0")
+}
+
 pub enum Answer<T> {
     /// The user answered.
     Value(T),
@@ -51,6 +56,9 @@ fn wait_for_dialog(child: &mut std::process::Child, cancel: Option<&AtomicBool>)
 }
 
 pub fn has_display() -> bool {
+    if no_ui() {
+        return false;
+    }
     #[cfg(target_os = "linux")]
     {
         ["DISPLAY", "WAYLAND_DISPLAY"].iter().any(|name| env::var_os(name).is_some_and(|v| !v.is_empty()))
@@ -666,6 +674,9 @@ pub fn for_dialog(value: &str, max: usize) -> String {
 /// zenity and osascript have no such link, so the parameter is unused there.
 #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
 pub fn prompt_secret(title: &str, label: &str, revealable: bool) -> Answer<String> {
+    if no_ui() {
+        return Answer::NoUi;
+    }
     #[cfg(target_os = "macos")]
     {
         return mac::prompt_secret(title, label);
@@ -712,6 +723,9 @@ pub fn supervised_password(title: &str, label: &str, cancel: &AtomicBool) -> Ans
 
 /// Plain text entry. Cancel is `Cancelled`; confirming an empty field is `""`.
 pub fn prompt_text(title: &str, label: &str) -> Answer<String> {
+    if no_ui() {
+        return Answer::NoUi;
+    }
     #[cfg(target_os = "macos")]
     {
         return mac::prompt_text(title, label);
@@ -749,6 +763,9 @@ fn prompt_text_zenity(title: &str, label: &str) -> Answer<String> {
 
 /// Yes/no window. Deny and timeout are false and do not fall through.
 pub fn confirm(title: &str, message: &str) -> Answer<bool> {
+    if no_ui() {
+        return Answer::NoUi;
+    }
     #[cfg(target_os = "macos")]
     {
         return mac::confirm(title, message);

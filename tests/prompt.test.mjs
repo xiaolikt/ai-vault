@@ -4,6 +4,7 @@ import { mkdtempSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { confirmWindow, promptSecret, promptText } from "../packages/pi-ai-vault/src/prompt.ts";
+import { mockBin } from "./helpers.mjs";
 
 // The mock zenity and xdpyinfo are posix shell scripts; Windows cannot run them.
 const posix = process.platform !== "win32" ? {} : { skip: "posix shell mocks" };
@@ -17,12 +18,13 @@ const saved = {
 	ZENITY_STDERR: process.env.ZENITY_STDERR,
 	XDPYINFO_FAIL: process.env.XDPYINFO_FAIL,
 	AI_VAULT_DIALOG: process.env.AI_VAULT_DIALOG,
+	ZENITY_LOG: process.env.ZENITY_LOG,
 };
 
 function restore() {
 	const env = process.env;
 	env.PATH = saved.PATH;
-	for (const key of ["DISPLAY", "WAYLAND_DISPLAY", "ZENITY_CODE", "ZENITY_VALUE", "ZENITY_STDERR", "XDPYINFO_FAIL", "AI_VAULT_DIALOG"]) {
+	for (const key of ["DISPLAY", "WAYLAND_DISPLAY", "ZENITY_CODE", "ZENITY_VALUE", "ZENITY_STDERR", "XDPYINFO_FAIL", "AI_VAULT_DIALOG", "ZENITY_LOG"]) {
 		if (saved[key] === undefined) delete env[key];
 		else env[key] = saved[key];
 	}
@@ -31,31 +33,38 @@ function restore() {
 function mockZenity() {
 	const dir = mkdtempSync(join(tmpdir(), "ai-vault-zenity-"));
 	const log = join(dir, "log");
-	writeFileSync(
-		join(dir, "zenity"),
-		`#!/bin/sh
+	if (process.platform === "win32") {
+		// The compiled doubles understand the same direct-answer environment as
+		// the shell mock below; Windows cannot execute a `#!/bin/sh` file.
+		process.env.PATH = `${mockBin(dir)};${saved.PATH}`;
+	} else {
+		writeFileSync(
+			join(dir, "zenity"),
+			`#!/bin/sh
 printf '%s\\n' "$*" >> "${log}"
 if [ -n "$ZENITY_STDERR" ]; then printf '%s\\n' "$ZENITY_STDERR" >&2; fi
 if [ -n "$ZENITY_CODE" ]; then exit "$ZENITY_CODE"; fi
 printf '%s\\n' "$ZENITY_VALUE"
 `,
-		{ mode: 0o755 },
-	);
-	// A deterministic X display probe: the tests run without a real X server.
-	writeFileSync(
-		join(dir, "xdpyinfo"),
-		`#!/bin/sh
+			{ mode: 0o755 },
+		);
+		// A deterministic X display probe: the tests run without a real X server.
+		writeFileSync(
+			join(dir, "xdpyinfo"),
+			`#!/bin/sh
 if [ -n "$XDPYINFO_FAIL" ]; then exit 1; fi
 exit 0
 `,
-		{ mode: 0o755 },
-	);
-	process.env.PATH = `${dir}:${saved.PATH}`;
+			{ mode: 0o755 },
+		);
+		process.env.PATH = `${dir}:${saved.PATH}`;
+	}
 	process.env.DISPLAY = ":99";
 	delete process.env.WAYLAND_DISPLAY;
 	// These tests are about zenity: on Windows, where the extension asks the CLI's
 	// dialog program first, a program that is not there leaves zenity the only window.
 	process.env.AI_VAULT_DIALOG = join(dir, "no-dialog-program");
+	process.env.ZENITY_LOG = log;
 	return { dir, log };
 }
 

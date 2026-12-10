@@ -130,7 +130,16 @@ test("only bash's own temp output artifact can be scrubbed or removed", async ()
 	const target = join(targetDir, "target");
 	writeFileSync(target, `target ${SECRET}`);
 	const link = join(tmpdir(), `pi-bash-${randomBytes(8).toString("hex")}.log`);
-	symlinkSync(target, link);
+	try {
+		symlinkSync(target, link);
+	} catch (error) {
+		// Creating a file symlink on Windows needs Developer Mode or elevation.
+		if (process.platform === "win32" && error?.code === "EPERM") {
+			rmSync(targetDir, { recursive: true, force: true });
+			return;
+		}
+		throw error;
+	}
 	try {
 		await b.fire("tool_result", {
 			toolName: "bash",
@@ -261,9 +270,24 @@ test("bw_run stops buffering runaway output instead of growing without bound", a
 
 test("a timed-out bw_run takes the processes it spawned down with it", async () => {
 	const b = bind(ompVault, true);
-	await assert.rejects(b.tool("bw_run", { item: "TestService", command: "sleep 987 & wait", timeout: 1 }), /timed out/);
-	await new Promise((resolve) => setTimeout(resolve, 200));
-	assert.equal(spawnSync("pgrep", ["-f", "sleep 987"]).status, 1, "the spawned sleep outlived the command");
+	const windows = process.platform === "win32";
+	// MSYS can reparent its own `sleep` outside the Windows process tree; a
+	// PowerShell child is an ordinary descendant and exercises the same contract.
+	const command = windows ? 'powershell.exe -NoProfile -Command "Start-Sleep 987"' : "sleep 987 & wait";
+	await assert.rejects(b.tool("bw_run", { item: "TestService", command, timeout: 1 }), /timed out/);
+	const count = windows
+		? () => spawnSync(
+			join(process.env.SystemRoot ?? "C:/Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+			["-NoProfile", "-NonInteractive", "-Command", "(Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.Name -eq 'powershell.exe' -and $_.CommandLine -like '*Start-Sleep 987*' } | Measure-Object).Count"],
+			{ encoding: "utf8", timeout: 20_000, windowsHide: true },
+		).stdout.trim()
+		: () => String(spawnSync("pgrep", ["-f", "sleep 987"]).status);
+	let left = count();
+	for (let i = 0; i < 50 && left !== (windows ? "0" : "1"); i++) {
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		left = count();
+	}
+	assert.equal(left, windows ? "0" : "1", "the spawned sleep outlived the command");
 });
 
 test("bw_clipboard copies the value without it entering the result, and registers it for scrubbing", async () => {
