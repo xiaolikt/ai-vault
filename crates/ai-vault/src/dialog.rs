@@ -709,6 +709,11 @@ fn prompt_secret_zenity(title: &str, label: &str) -> Answer<String> {
 /// A host controls the lifetime of a native master-password window.
 #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(unused_variables))]
 pub fn supervised_password(title: &str, label: &str, cancel: &AtomicBool) -> Answer<String> {
+    // Like every other window: automation and a host with its own UI get
+    // `needs-ui` here instead of a native window they cannot answer.
+    if no_ui() {
+        return Answer::NoUi;
+    }
     #[cfg(target_os = "macos")]
     {
         return mac::supervised_password(title, label, cancel);
@@ -804,6 +809,27 @@ fn confirm_zenity(title: &str, message: &str) -> Answer<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `AI_VAULT_NO_UI` is read from the environment, which is process-wide:
+    /// the check itself runs in a child copy of this test binary.
+    #[test]
+    fn no_ui_reaches_the_supervised_password_window() {
+        const CHILD: &str = "AI_VAULT_TEST_NO_UI_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let cancel = AtomicBool::new(false);
+            // Not `Cancelled`: a host driving its own UI must learn that no
+            // window opened, not that one was dismissed.
+            assert!(matches!(supervised_password("a title", "a label", &cancel), Answer::NoUi));
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "dialog::tests::no_ui_reaches_the_supervised_password_window"])
+            .env(CHILD, "1")
+            .env("AI_VAULT_NO_UI", "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
 
     #[cfg(unix)]
     #[test]
