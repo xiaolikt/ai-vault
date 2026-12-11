@@ -196,7 +196,7 @@ ai-vault get <条目> --token <T> --answer-stdin --approval <hex> <<< 'y'
 | `bw_clipboard` | 复制到剪贴板，到时清除 | write | 否 |
 | `bw_reveal` | 明文返回（默认关闭，每次确认） | exec | 是，用户当场允许 |
 | `ente_list` | Ente Auth 条目元数据（名称/签发方/账号/类型） | read | 否 |
-| `ente_code` | 读一条当前 TOTP/Steam 验证码，每次弹窗确认 | write | 是，用户当场允许 |
+| `ente_code` | 读一条当前 TOTP/Steam 验证码，默认每次弹窗确认 | write | 是，除非 `ente.confirm` 关闭 |
 
 Ente 的会话由 `ente` 自己管（登录一次）；`ente.unlock` 只决定那把 `ENTE_CLI_VAULT_KEY` 要不要由 ai-vault 加密封存。
 
@@ -287,6 +287,7 @@ ai-vault mode set never            # 降低保护：要主密码
 | | `never` | 落盘，用库的 wrap key 封存（`~/.ai-vault/bitwarden.session.json` / `ente.session.json`，0600），不过期 |
 | `bitwarden.import` | `ask`（默认）/ `always` / `never` | 本地没命中、Bitwarden 命中时：问、直接导入、只读一次 |
 | `bitwarden.confirm` | `true`（默认）/ `false` | 每次直接用 `bw_run`、`bw_inject`、`bw_clipboard` 前的 `Allow` 窗口。关闭要主密码；`bw_reveal` 因为会把明文送进模型上下文，仍然每次确认 |
+| `ente.confirm` | `true`（默认）/ `false` | 每次 `ente_code` 前的 `Allow` 窗口。关闭要主密码 |
 
 `bitwarden.import = always` 只控制本地没命中时的导入提议，**不会**关闭
 Bitwarden 工具每次使用前的 `Allow`。要关的是
@@ -376,7 +377,9 @@ pi-ai-vault 只是这套 CLI 的客户端，本身不保存 Ente 的任何密钥
 | `ente_list` | 列出条目（name / issuer / accountName / type），**不含验证码** |
 | `ente_code <名字>` | 弹窗显示实际命中的条目，允许后返回当前验证码和过期时间 |
 
-安全上和 `bw_*` 一套规则：列表只给元数据；读码每次确认；拒绝后不重试；允许/拒绝都写审计（`~/.bw/pi-extension/audit.log`，`ente.code` 事件，不含码本身）；条目名/签发方进窗口前会被压成一行，防伪造。
+`ente.confirm = false` 可关闭每次读码窗口。本地库锁着、读不到策略时，Ente 会保守地继续弹窗。
+
+安全上和 `bw_*` 一套规则：列表只给元数据；读码按 `ente.confirm`（默认开）；拒绝后不重试；允许/拒绝都写审计（`~/.bw/pi-extension/audit.log`，`ente.code` 事件，不含码本身）；条目名/签发方进窗口前会被压成一行，防伪造。
 
 插件启动的 bash 会剔除 `ENTE_CLI_VAULT_KEY` / `ENTE_CLI_PASSWORD`，避免你 shell 里导出的免密 key 漏进模型自己的命令环境。**注意**：`ente` 二进制本身也在 PATH 上，模型直接跑 `ente auth code view` 仍能绕过这个扩展的确认窗——要收紧要靠 `ENTE_CLI_VAULT_KEY` + 把模型的 `ENTE_CLI_HOME` 指到别处，或者干脆不让 agent 有 shell。
 

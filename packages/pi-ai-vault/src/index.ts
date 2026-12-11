@@ -868,6 +868,7 @@ function settingsText(s: Settings): string {
 		tr(`bitwarden persisted session: ${persisted}`, `bitwarden 已落盘的会话: ${persisted}`),
 		`ente.unlock: ${s.ente.unlock}    (never | time)`,
 		`ente.hours: ${s.ente.hours}`,
+		`ente.confirm: ${s.ente.confirm}    (Allow before each code)`,
 		tr(`ente persisted key: ${s.ente.persisted ? "yes" : "no"}`, `ente 已落盘的密钥: ${s.ente.persisted ? "有" : "无"}`),
 	].join("\n");
 }

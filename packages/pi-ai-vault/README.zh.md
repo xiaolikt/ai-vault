@@ -34,7 +34,7 @@ omp plugin install npm:pi-ai-vault  # omp，同一个包
 | `bw_list` / `bw_run` / `bw_clipboard` / `bw_reveal` | 在线 Bitwarden（`bw` CLI） | 否，`bw_reveal` 除外 |
 | `bw_inject` | 注入 bash 环境（**仅 pi**，omp 不注册） | 否 |
 | `ente_list` | Ente Auth 条目元数据 | 否 |
-| `ente_code` | 当前 TOTP/Steam 验证码（每次确认） | 是，用户当场允许 |
+| `ente_code` | 当前 TOTP/Steam 验证码（默认每次确认） | 是，除非 `ente.confirm` 关闭 |
 
 ## 命令
 
@@ -74,7 +74,7 @@ omp plugin install npm:pi-ai-vault  # omp，同一个包
 
 ## Ente
 
-`ente` CLI 自己登录一次（`ente account login --app auth`），插件只是它的客户端：`ente_list` 只给元数据，`ente_code` 每次弹窗确认。
+`ente` CLI 自己登录一次（`ente account login --app auth`），插件只是它的客户端：`ente_list` 只给元数据，`ente_code` 默认每次弹窗确认。可用 `/vault settings ente.confirm false` 关闭（需要主密码）；本地库锁着、读不到策略时仍会弹窗。
 
 想完全免钥匙串：`ente vault key generate` → `/vault settings ente.unlock never` → 用 `/vault ente-key` 粘贴密钥。密钥由 ai-vault 加密封存。详见仓库 README。
 

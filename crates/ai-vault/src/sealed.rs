@@ -433,7 +433,7 @@ mod tests {
             serde_json::from_str(r#"{"bitwarden":{"unlock":"every"},"ente":{"unlock":"time"}}"#).unwrap();
         reconcile(&paths, Kind::Bitwarden, config::StorePolicy { unlock: UnlockMode::Session, hours: 8 }).unwrap();
         assert!(load(&paths, Kind::Bitwarden).unwrap().is_none());
-        reconcile(&paths, Kind::Ente, recovered.ente).unwrap();
+        reconcile(&paths, Kind::Ente, recovered.ente.store).unwrap();
         let upgraded = load(&paths, Kind::Ente).unwrap().unwrap();
         assert!(!upgraded.needs_policy_check());
         assert_eq!(upgraded.expires_at, old.expires_at);

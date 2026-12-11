@@ -244,7 +244,7 @@ cannot sign an "allow".
 | `bw_clipboard` | copy to the clipboard, cleared after a delay | write | no |
 | `bw_reveal` | plain text (off by default, confirmed per call) | exec | yes, user-approved on the spot |
 | `ente_list` | Ente Auth entry metadata (name/issuer/account/type) | read | no |
-| `ente_code` | one current TOTP/Steam code, confirmed per call | write | yes, user-approved on the spot |
+| `ente_code` | one current TOTP/Steam code, confirmed per call | write | yes, unless `ente.confirm` is off |
 
 Ente's login is managed by `ente` itself (once); `ente.unlock` only decides
 whether ai-vault keeps `ENTE_CLI_VAULT_KEY` sealed for it.
@@ -378,6 +378,7 @@ call is the approval.
 | | `never` | kept on disk, sealed under the store's wrap key (`~/.ai-vault/bitwarden.session.json` / `ente.session.json`, 0600), with no expiry |
 | `bitwarden.import` | `ask` (default) / `always` / `never` | a Bitwarden hit on a local miss: ask, import silently, or read once only |
 | `bitwarden.confirm` | `true` (default) / `false` | the `Allow` window before each direct `bw_run`, `bw_inject`, or `bw_clipboard` use. Turning it off costs the master password; `bw_reveal` always asks because it puts the plaintext in the model context |
+| `ente.confirm` | `true` (default) / `false` | the `Allow` window before each `ente_code`. Turning it off costs the master password |
 
 `bitwarden.import = always` only controls the local-miss import offer; it
 does **not** disable the direct Bitwarden tools' per-use `Allow` window. Use
@@ -505,8 +506,11 @@ pi-ai-vault is only a client of that CLI and keeps no Ente key of its own:
 | `ente_list` | list entries (name / issuer / accountName / type); **no codes** |
 | `ente_code <name>` | show the entry actually matched in a window; on allow, return the current code and its expiry |
 
-Same rules as `bw_*`: listing is metadata only; reading a code is confirmed
-every time; a deny is final; both outcomes are audited (`~/.bw/pi-extension/audit.log`,
+`ente.confirm = false` removes the per-code window. If the local vault is
+locked and the policy cannot be read, Ente fails closed and still asks.
+
+Same rules as `bw_*`: listing is metadata only; reading a code follows
+`ente.confirm` (default on); a deny is final; both outcomes are audited (`~/.bw/pi-extension/audit.log`,
 `ente.code` events, never the code itself); names and issuers are flattened to one
 line before they reach a window.
 

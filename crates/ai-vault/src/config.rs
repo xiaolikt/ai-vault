@@ -220,9 +220,28 @@ fn default_bw_confirm() -> bool {
     true
 }
 
+fn default_ente_confirm() -> bool {
+    true
+}
+
 impl Default for BitwardenPolicy {
     fn default() -> Self {
         BitwardenPolicy { store: StorePolicy::default(), import: default_import(), confirm: default_bw_confirm() }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntePolicy {
+    #[serde(flatten)]
+    pub store: StorePolicy,
+    /// Ask before returning an Ente Auth code to the conversation.
+    #[serde(default = "default_ente_confirm")]
+    pub confirm: bool,
+}
+
+impl Default for EntePolicy {
+    fn default() -> Self {
+        EntePolicy { store: StorePolicy::default(), confirm: default_ente_confirm() }
     }
 }
 
@@ -235,7 +254,7 @@ pub struct Config {
     /// Ente's `ENTE_CLI_VAULT_KEY`: `time` expires the sealed key, while
     /// `never` keeps it without an expiry.
     #[serde(default)]
-    pub ente: StorePolicy,
+    pub ente: EntePolicy,
     /// Rotated when the vault revokes all cached unlocks. Not a user setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_epoch: Option<u64>,
@@ -245,8 +264,8 @@ pub struct Config {
 /// store. Returned once so the next unlock can carry it in; then the file
 /// is removed. Only the *defaults-safe* keys migrate; the two that lower
 /// protection (`vault.unlock = never`, `vault.confirm = false`,
-/// `bitwarden.confirm = false`) do not, so an edit made while the file was
-/// still plain text grants nothing.
+/// `bitwarden.confirm = false`, `ente.confirm = false`) do not, so an edit
+/// made while the file was still plain text grants nothing.
 pub fn take_legacy(paths: &Paths) -> Option<Config> {
     let text = fs::read_to_string(paths.config()).ok()?;
     let _ = fs::remove_file(paths.config());
@@ -260,6 +279,7 @@ pub fn take_legacy(paths: &Paths) -> Option<Config> {
     }
     config.unlock.confirm = true;
     config.bitwarden.confirm = true;
+    config.ente.confirm = true;
     Some(config)
 }
 
@@ -288,7 +308,8 @@ mod tests {
         assert_eq!(config.unlock.mode, UnlockMode::Time);
         assert_eq!(config.unlock.hours, 4);
         assert_eq!(config.bitwarden.store.unlock, UnlockMode::Time);
-        assert_eq!(config.ente.unlock, UnlockMode::Time);
+        assert_eq!(config.ente.store.unlock, UnlockMode::Time);
+        assert!(config.ente.confirm);
         assert_eq!(config.bitwarden.import, ImportPolicy::Ask);
         assert!(config.bitwarden.confirm);
     }
@@ -301,9 +322,11 @@ mod tests {
         assert_eq!(recovered.unlock.mode, UnlockMode::Every);
         assert_eq!(recovered.bitwarden.store.unlock, UnlockMode::Time);
         assert_eq!(recovered.bitwarden.import, ImportPolicy::Never);
-        assert_eq!(recovered.ente.unlock, UnlockMode::Time);
+        assert_eq!(recovered.ente.store.unlock, UnlockMode::Time);
+        assert!(recovered.ente.confirm);
         let ok = serde_json::from_str::<Config>(r#"{"ente":{"unlock":"time","hours":2}}"#).unwrap();
-        assert_eq!(ok.ente.unlock, UnlockMode::Time);
+        assert_eq!(ok.ente.store.unlock, UnlockMode::Time);
+        assert!(ok.ente.confirm);
     }
 
     #[test]

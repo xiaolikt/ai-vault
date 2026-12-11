@@ -120,6 +120,8 @@ setting_default vault.confirm >"$TMP/cf"
 [[ "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["value"])' "$TMP/cf")" == "false" ]] && ok "a fresh store reads vault.confirm as false" || bad "default is not false: $(head -c 160 "$TMP/cf")"
 setting_default bitwarden.confirm >"$TMP/bwcf"
 [[ "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["value"])' "$TMP/bwcf")" == "true" ]] && ok "a fresh store reads bitwarden.confirm as true" || bad "Bitwarden confirm default is not true: $(head -c 160 "$TMP/bwcf")"
+setting_default ente.confirm >"$TMP/entecf"
+[[ "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["value"])' "$TMP/entecf")" == "true" ]] && ok "a fresh store reads ente.confirm as true" || bad "Ente confirm default is not true: $(head -c 160 "$TMP/entecf")"
 export AI_VAULT_DIR="$TMP/store"
 
 echo "== add / list =="
@@ -410,6 +412,11 @@ check "set bitwarden.confirm off" 0 setting bitwarden.confirm false
 setting bitwarden.confirm >"$TMP/bwcf-off"
 [[ "$(setting_value "$TMP/bwcf-off")" == "false" ]] && ok "the Bitwarden confirm policy was stored" || bad "bitwarden.confirm was not stored"
 check "turning bitwarden.confirm back on needs no password" 0 bash -c "env -u AI_VAULT_HOST -u AI_VAULT_HOST_SECRET '$BIN' settings bitwarden.confirm true --token '$TOKEN_HUMAN' --json"
+check "ente.confirm off with a wrong password is refused" 5 bash -c "printf 'wrong\n' | env -u AI_VAULT_HOST -u AI_VAULT_HOST_SECRET '$BIN' settings ente.confirm false --password-stdin --token '$TOKEN_HUMAN'"
+check "set ente.confirm off" 0 setting ente.confirm false
+setting ente.confirm >"$TMP/entecf-off"
+[[ "$(setting_value "$TMP/entecf-off")" == "false" ]] && ok "the Ente confirm policy was stored" || bad "ente.confirm was not stored"
+check "turning ente.confirm back on needs no password" 0 bash -c "env -u AI_VAULT_HOST -u AI_VAULT_HOST_SECRET '$BIN' settings ente.confirm true --token '$TOKEN_HUMAN' --json"
 setting bitwarden.import >"$TMP/set1"
 python3 - "$TMP/set1" <<'PY' && ok "the import policy was stored" || bad "the import policy was not stored"
 import json,sys

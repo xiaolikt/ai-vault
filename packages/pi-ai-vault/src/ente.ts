@@ -9,8 +9,8 @@ import { tr } from "./i18n.js";
  * only run the CLI and parse its JSON.
  *
  * What this module adds on top of the bare CLI is the extension's rules:
- * metadata listing returns no secrets, reading one current code always passes
- * through a confirm window that names the entry, and every read is audited.
+ * metadata listing returns no secrets, reading one current code follows the
+ * machine-wide `ente.confirm` policy, and every read is audited.
  *
  * JSON contract (ente.com/help/cli/auth):
  *   `auth code list --json` -> [{ id, name, issuer, accountName, type }]
@@ -26,7 +26,7 @@ import { Type } from "typebox";
 import { auditEvent } from "./bitwarden.js";
 import { confirmWindow, forDialog } from "./prompt.js";
 import { withTier } from "./host.js";
-import { settingsCli } from "./settings.js";
+import { getSettingsSafe, settingsCli } from "./settings.js";
 
 export interface EnteCodeMeta {
 	id: string;
@@ -221,7 +221,7 @@ export function registerEnte(pi: ExtensionAPI): void {
 		label: "Ente: list Auth codes",
 		description:
 			"List the entries saved in Ente Auth through the `ente` CLI: name, issuer, account name, type (totp/hotp/steam). " +
-			"NEVER returns codes or secrets. Use ente_code to read one; the user must approve a window first. " +
+			"NEVER returns codes or secrets. Use ente_code to read one; confirmation follows ente.confirm (default on). " +
 			"Sessions come from `ente account login --app auth` (and optionally ENTE_CLI_VAULT_KEY), not from the master password of ai-vault.",
 		promptSnippet: "List Ente Auth entries (metadata only).",
 		parameters: listParams,
@@ -246,7 +246,7 @@ export function registerEnte(pi: ExtensionAPI): void {
 		name: "ente_code",
 		label: "Ente: show a current code",
 		description:
-			"Return the current TOTP/Steam code for one Ente Auth entry. The user approves a window that names the entry; the code is short-lived. " +
+			"Return the current TOTP/Steam code for one Ente Auth entry. Confirmation follows ente.confirm (default on); the code is short-lived. " +
 			"If the user denies, do not retry. Codes go into the conversation — prefer passing them on in the same turn.",
 		promptSnippet: "Read one current Ente Auth code after the user approves a window.",
 		parameters: codeParams,
@@ -259,15 +259,19 @@ export function registerEnte(pi: ExtensionAPI): void {
 					const names = items.slice(0, 15).map((i) => `${i.name}${i.issuer ? ` (${i.issuer})` : ""}`);
 					return fail(`no single Ente entry matches "${params.name}". candidates: ${names.join(", ") || "(none)"}`);
 				}
-				const ok = await confirmWindow(
-					ctx as unknown as Parameters<typeof confirmWindow>[0],
-					tr("pi-ai-vault · Ente Auth code", "pi-ai-vault · Ente Auth 验证码"),
-					tr(`Entry: ${item.name}\n签发方: ${item.issuer || "-"}\n账号: ${item.accountName || "-"}\n\nRead the current code? (It enters the conversation.)`, `条目: ${item.name}\n签发方: ${item.issuer || "-"}\n账号: ${item.accountName || "-"}\n\n读取当前验证码？（会进入对话）`),
-					signal,
-				);
-				if (!ok) {
-					await auditEvent("ente.code", `deny item="${item.name}"`, sessionLabelOf(ctx));
-					return fail(`user denied reading the code for "${item.name}" — do not retry`, true);
+				const settings = await getSettingsSafe(signal);
+				if (signal?.aborted) return fail("cancelled", true);
+				if (settings.ente.confirm) {
+					const ok = await confirmWindow(
+						ctx as unknown as Parameters<typeof confirmWindow>[0],
+						tr("pi-ai-vault · Ente Auth code", "pi-ai-vault · Ente Auth 验证码"),
+						tr(`Entry: ${item.name}\n签发方: ${item.issuer || "-"}\n账号: ${item.accountName || "-"}\n\nRead the current code? (It enters the conversation.)`, `条目: ${item.name}\n签发方: ${item.issuer || "-"}\n账号: ${item.accountName || "-"}\n\n读取当前验证码？（会进入对话）`),
+						signal,
+					);
+					if (!ok) {
+						await auditEvent("ente.code", `deny item="${item.name}"`, sessionLabelOf(ctx));
+						return fail(`user denied reading the code for "${item.name}" — do not retry`, true);
+					}
 				}
 				const code = await viewCode(item.name, signal);
 				await auditEvent("ente.code", `allow item="${item.name}"`, sessionLabelOf(ctx));

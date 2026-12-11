@@ -22,13 +22,13 @@ export interface Settings {
 		expiresAt: number | null;
 	};
 	/** Ente's ENTE_CLI_VAULT_KEY: time expires the sealed key; never keeps it. */
-	ente: { unlock: UnlockModeName; hours: number; persisted: boolean; expiresAt: number | null };
+	ente: { unlock: UnlockModeName; hours: number; confirm: boolean; persisted: boolean; expiresAt: number | null };
 }
 
 export const DEFAULT_SETTINGS: Settings = {
 	vault: { unlock: "time", hours: 4, confirm: false, auto: false },
 	bitwarden: { unlock: "time", hours: 8, import: "ask", confirm: true, persisted: false, expiresAt: null },
-	ente: { unlock: "time", hours: 8, persisted: false, expiresAt: null },
+	ente: { unlock: "time", hours: 8, confirm: true, persisted: false, expiresAt: null },
 };
 
 /**

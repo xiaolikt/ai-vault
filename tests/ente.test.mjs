@@ -52,6 +52,22 @@ test("ente_code asks a window naming the entry, then returns the code", async ()
 	assert.equal(codePrompts(), before + 1);
 });
 
+test("ente.confirm=false reads without a window; turning it on restores the window", async () => {
+	const off = setSetting("ente.confirm", "false");
+	assert.equal(off.status, 0, off.stderr);
+	const b = bind(aiVault, true);
+	const before = codePrompts();
+	const result = await b.tool("ente_code", { name: "github" }, makeCtx().ctx);
+	assert.equal(result.isError, undefined, textOf(result));
+	assert.equal(codePrompts(), before, "ente.confirm=false still opened the code window");
+
+	const on = setSetting("ente.confirm", "true");
+	assert.equal(on.status, 0, on.stderr);
+	answers.questions(dir, "y");
+	await b.tool("ente_code", { name: "github" }, makeCtx().ctx);
+	assert.equal(codePrompts(), before + 1, "turning confirmation back on did not restore the window");
+});
+
 test("ente_code denial is reported and not retried", async () => {
 	const b = bind(aiVault, true);
 	answers.questions(dir, "n");

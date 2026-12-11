@@ -1148,7 +1148,7 @@ fn unlock(paths: &Paths, out: &Out, password_stdin: bool, requester: &str, idle_
     }
     // A damaged provider file must not stop the local vault from unlocking.
     let _ = sealed::reconcile(paths, Kind::Bitwarden, payload.config.bitwarden.store);
-    let _ = sealed::reconcile(paths, Kind::Ente, payload.config.ente);
+    let _ = sealed::reconcile(paths, Kind::Ente, payload.config.ente.store);
     session::ensure_session_dir(paths)?;
     session::sweep(paths);
     let (idle, deadline, policy) = policy(idle_min, &payload.config);
@@ -1195,6 +1195,7 @@ fn setting_key(raw: &str) -> Option<&'static str> {
         "bitwarden.confirm" | "bw.confirm" => Some("bitwarden.confirm"),
         "ente.unlock" | "ente.mode" => Some("ente.unlock"),
         "ente.hours" => Some("ente.hours"),
+        "ente.confirm" => Some("ente.confirm"),
         _ => None,
     }
 }
@@ -1219,8 +1220,9 @@ fn settings_value(config: &config::Config, paths: &Paths) -> serde_json::Value {
             "expiresAt": bw_saved.as_ref().and_then(|s| s.expires_at),
         },
         "ente": {
-            "unlock": config.ente.unlock.as_str(),
-            "hours": config.ente.hours,
+            "unlock": config.ente.store.unlock.as_str(),
+            "hours": config.ente.store.hours,
+            "confirm": config.ente.confirm,
             "persisted": ente_saved.is_some(),
             "expiresAt": ente_saved.as_ref().and_then(|s| s.expires_at),
         },
@@ -1263,8 +1265,13 @@ fn settings_human(config: &config::Config, paths: &Paths) -> String {
             };
             format!("{} {}", tr("bitwarden persisted session:", "bitwarden 已落盘的会话:"), bw)
         },
-        format!("ente.unlock: {}   (never | time)", config.ente.unlock.as_str()),
-        format!("ente.hours: {}", config.ente.hours),
+        format!("ente.unlock: {}   (never | time)", config.ente.store.unlock.as_str()),
+        format!("ente.hours: {}", config.ente.store.hours),
+        format!(
+            "ente.confirm: {}{}",
+            config.ente.confirm,
+            tr("   (Allow before each code)", "   （每次读取验证码前弹 Allow）")
+        ),
         format!(
             "{} {}",
             tr("ente persisted key:", "ente 已落盘的密钥:"),
@@ -1298,7 +1305,7 @@ fn settings(
     };
     let key = setting_key(raw_key).ok_or_else(|| {
         Fault::Usage(format!(
-            "unknown setting \"{raw_key}\" — vault.unlock, vault.hours, bitwarden.unlock, bitwarden.hours, bitwarden.import, bitwarden.confirm"
+            "unknown setting \"{raw_key}\" — vault.unlock, vault.hours, bitwarden.unlock, bitwarden.hours, bitwarden.import, bitwarden.confirm, ente.unlock, ente.hours, ente.confirm"
         ))
     })?;
 
@@ -1311,8 +1318,9 @@ fn settings(
             "bitwarden.hours" => config.bitwarden.store.hours.to_string(),
             "bitwarden.import" => config.bitwarden.import.as_str().to_string(),
             "bitwarden.confirm" => config.bitwarden.confirm.to_string(),
-            "ente.unlock" => config.ente.unlock.as_str().to_string(),
-            "ente.hours" => config.ente.hours.to_string(),
+            "ente.unlock" => config.ente.store.unlock.as_str().to_string(),
+            "ente.hours" => config.ente.store.hours.to_string(),
+            "ente.confirm" => config.ente.confirm.to_string(),
             _ => config.bitwarden.import.as_str().to_string(),
         };
         out.value(json!({ "ok": true, "key": key, "value": shown }), || format!("{key}: {shown}"));
@@ -1376,16 +1384,16 @@ fn settings(
             let mode = UnlockMode::parse_provider(raw_value)
                 .ok_or_else(|| Fault::Usage(format!("unknown mode \"{raw_value}\" — never or time (provider credentials are machine-wide, not per-session)")))?;
             verify_master(paths, &store, password_stdin, tr("keeping the Ente key on disk", "把 Ente 密钥落盘"))?;
-            config.ente.unlock = mode;
+            config.ente.store.unlock = mode;
             if let Some(hours) = hours {
-                config.ente.hours = hours.clamp(1, 24 * 90);
+                config.ente.store.hours = hours.clamp(1, 24 * 90);
             }
             config_write(paths, &session, &previous, &config, Some(Kind::Ente))?;
         }
         "ente.hours" => {
             let hours: i64 =
                 raw_value.parse().map_err(|_| Fault::Usage(format!("\"{raw_value}\" is not a number of hours")))?;
-            config.ente.hours = hours.clamp(1, 24 * 90);
+            config.ente.store.hours = hours.clamp(1, 24 * 90);
             config_write(paths, &session, &previous, &config, Some(Kind::Ente))?;
         }
         "bitwarden.confirm" => {
@@ -1411,6 +1419,31 @@ fn settings(
                 "settings",
                 None,
                 Some(if on { "bitwarden.confirm=on" } else { "bitwarden.confirm=off" }),
+            );
+        }
+        "ente.confirm" => {
+            let on = matches!(raw_value, "true" | "1" | "yes" | "on" | "ask")
+                || if matches!(raw_value, "false" | "0" | "no" | "off") {
+                    false
+                } else {
+                    return Err(Fault::Usage(format!("\"{raw_value}\" is not true or false")));
+                };
+            if !on {
+                verify_master(
+                    paths,
+                    &store,
+                    password_stdin,
+                    tr("turn off Ente per-code confirmation", "关闭 Ente 每次验证码确认"),
+                )?;
+            }
+            config.ente.confirm = on;
+            config_write(paths, &session, &previous, &config, None)?;
+            audit::append(
+                &paths.audit(),
+                "cli",
+                "settings",
+                None,
+                Some(if on { "ente.confirm=on" } else { "ente.confirm=off" }),
             );
         }
         _ => {
@@ -1554,7 +1587,7 @@ fn mode(
 fn provider_policy(config: &config::Config, kind: Kind) -> config::StorePolicy {
     match kind {
         Kind::Bitwarden => config.bitwarden.store,
-        Kind::Ente => config.ente,
+        Kind::Ente => config.ente.store,
     }
 }
 
