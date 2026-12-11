@@ -66,7 +66,7 @@ omp plugin install npm:pi-ai-vault  # omp，同一个包
 | `always` | 命中直接导入并返回，不开窗口 |
 | `never` | 只读一次，永不写入本地库 |
 
-所以默认情况下 **只有你同意导入的密码才会进 ai-vault**。Bitwarden 自己的主密码请求频率也有单独设置（`bitwarden.unlock`：`never` / `time` / `session`），用 `/vault settings` 查看和修改。
+所以默认情况下 **只有你同意导入的密码才会进 ai-vault**。Bitwarden 自己的主密码请求频率也有单独设置（`bitwarden.unlock`：`never` / `time`），用 `/vault settings` 查看和修改。
 
 ## Ente
 

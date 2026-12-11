@@ -127,8 +127,8 @@ check_json "settings ente.unlock never --json" 0 bash -c "printf '%s\n' '$PW' | 
 check_json "ente-session put --json" 0 bash -c "printf 'EK' | '$BIN' ente-session put --token '$TOKEN' --json"
 check_json "ente-session get --json" 0 "$BIN" ente-session get --json
 check_json "ente-session clear --json" 0 "$BIN" ente-session clear --json
-printf '%s\n' "$PW" | "$BIN" settings bitwarden.unlock session --password-stdin --token "$TOKEN" --json >/dev/null
-printf '%s\n' "$PW" | "$BIN" settings ente.unlock session --password-stdin --token "$TOKEN" --json >/dev/null
+printf '%s\n' "$PW" | "$BIN" settings bitwarden.unlock time --password-stdin --token "$TOKEN" --json >/dev/null
+printf '%s\n' "$PW" | "$BIN" settings ente.unlock time --password-stdin --token "$TOKEN" --json >/dev/null
 
 echo "== import, rekey, lock =="
 cat >"$TMP/export.json" <<'JSON'

@@ -142,8 +142,8 @@ ai-vault [--dir DIR] [--json] <命令>
 | `unlock [--password-stdin] [--requester ID]` | 按当前模式解锁，stdout 一个令牌 |
 | `mode [get]` / `mode set every\|time\|never [--hours N]` | 查看/切换解锁模式（往 `never` 走要主密码；`--password-stdin`，宿主用 `AI_VAULT_PASSWORD`） |
 | `settings [键] [值]` | 全部设置：`vault.*` `bitwarden.*` `ente.*` |
-| `bw-session get\|put\|clear` | Bitwarden 会话密钥的落盘副本（`bitwarden.unlock != session` 时用，加密封存） |
-| `ente-session get\|put\|clear` | Ente 的 `ENTE_CLI_VAULT_KEY`（`ente.unlock != session` 时用，同样加密封存） |
+| `bw-session get\|put\|clear` | Bitwarden 会话密钥的落盘副本（加密封存） |
+| `ente-session get\|put\|clear` | Ente 的 `ENTE_CLI_VAULT_KEY`（同样加密封存） |
 | `rekey` | 把旧库的 scrypt 参数升到当前默认（要主密码） |
 | `status [--token T] [--requester ID]` | 条目数、过期时间、有效的读授权。不传令牌时，指定 `--requester` 可从共享的 `time` 解锁状态创建独立会话；否则只查询，不创建会话 |
 | `lock --token T \| --all` | 丢掉令牌（`--all` 清空本机所有会话） |
@@ -283,12 +283,11 @@ ai-vault mode set never            # 降低保护：要主密码
 
 | 设置 | 值 | 行为 |
 |---|---|---|
-| `bitwarden.unlock` / `ente.unlock` | `session`（默认） | `bw` 会话密钥 / Ente 密钥留在 CLI 自己的内存或钥匙串里；什么都不写 |
-| | `never` | 落盘，用库的 wrap key 封存（`~/.ai-vault/bitwarden.session.json` / `ente.session.json`，0600），不再要密码或钥匙串 |
-| | `time` | 同上，`bitwarden.hours` / `ente.hours` 后失效 |
+| `bitwarden.unlock` / `ente.unlock` | `time`（默认） | 落盘，用库的 wrap key 封存，`bitwarden.hours` / `ente.hours` 后失效 |
+| | `never` | 落盘，用库的 wrap key 封存（`~/.ai-vault/bitwarden.session.json` / `ente.session.json`，0600），不过期 |
 | `bitwarden.import` | `ask`（默认）/ `always` / `never` | 本地没命中、Bitwarden 命中时：问、直接导入、只读一次 |
 
-这些密钥没有 `every`：它们的 CLI 自己管会话，「每次都问」对 `bw` 会话做不到。降低它们（`never`、`time`、`import = always`）要主密码。
+Provider 密钥是机器级的，所以只有 `time` 和 `never`：没有按进程/对话生效的 `session`，也没有每次调用都要密码的 `every`。降到 `never` 要主密码。
 
 ### 设置存在哪里
 
@@ -349,7 +348,7 @@ ente vault key generate              # 打印一个 key
 export ENTE_CLI_VAULT_KEY=<那个 key> # 之后连钥匙串都不用
 ```
 
-所以在 `session` 这种日常形态下，**每次查看不会再要你的密码**，最多要一次系统钥匙串解锁。
+所以在 `time` 这种日常形态下，**每次查看不会再要你的密码**，封存的密钥到期前会直接复用。
 
 想连钥匙串都不要（无人值守）：
 
@@ -358,7 +357,7 @@ ente vault key generate                  # 打印一个 key，拿一次就固定
 /vault settings ente.unlock never        # 允许封存密钥
 /vault ente-key                          # 在弹窗里粘进去，ai-vault 把它加密封存
 ```
-`ente.unlock` 和 `bitwarden.unlock` 是同一套三档（`never`/`time`/`session`），`ente-session get|put|clear` 是它的 CLI 入口；密钥用库目录的 wrap key 封存（0600），单独拷走 `ente.session.json` 解不开。插件永远不会把你 shell 里导出的 `ENTE_CLI_VAULT_KEY` 传给子进程——只有它自己封存的那把会。
+`ente.unlock` 和 `bitwarden.unlock` 一样只有机器级的 `never`/`time` 两档，`ente-session get|put|clear` 是它的 CLI 入口；密钥用库目录的 wrap key 封存（0600），单独拷走 `ente.session.json` 解不开。插件永远不会把你 shell 里导出的 `ENTE_CLI_VAULT_KEY` 传给子进程——只有它自己封存的那把会。
 
 升级后先运行一次 `ai-vault unlock`，让 CLI 按各自的策略检查旧版保存的 Ente 和 Bitwarden 密钥。迁移或收紧策略可能缩短已保存密钥的有效期，但不会延长。
 

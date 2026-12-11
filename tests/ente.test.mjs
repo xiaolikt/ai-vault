@@ -105,9 +105,10 @@ const enteEnv = () => {
 	}
 };
 
-test("session mode passes no vault key: the OS keychain stays in charge", async () => {
+test("time mode without a saved key passes no vault key", async () => {
 	const bin = process.env.AI_VAULT_BIN;
-	setSetting("ente.unlock", "session");
+	assert.equal(setSetting("ente.unlock", "time").status, 0);
+	spawnSync(bin, ["ente-session", "clear"], { env: process.env });
 	const b = bind(aiVault, true);
 	await b.tool("ente_list", {}, makeCtx().ctx);
 	assert.match(enteEnv(), /^key=$/m);
@@ -136,9 +137,9 @@ test("a fresh binding uses the sealed Ente key in every mode", async () => {
 	}
 });
 
-test("an inherited ENTE_CLI_VAULT_KEY is not trusted in session mode", async () => {
+test("an inherited ENTE_CLI_VAULT_KEY is not trusted in time mode", async () => {
 	const bin = process.env.AI_VAULT_BIN;
-	setSetting("ente.unlock", "session");
+	assert.equal(setSetting("ente.unlock", "time").status, 0);
 	spawnSync(bin, ["ente-session", "clear"], { env: process.env });
 	const previous = process.env.ENTE_CLI_VAULT_KEY;
 	process.env.ENTE_CLI_VAULT_KEY = "LEAKED_FROM_SHELL";

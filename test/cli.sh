@@ -199,11 +199,11 @@ grep -q 'BW_BEARER_TOKEN_PLAINTEXT' "$AI_VAULT_DIR/bitwarden.session.json" && ba
 mv "$AI_VAULT_DIR/.wrap" "$TMP/wrap.bak"
 check "without the wrap key the session does not open" 1 "$BIN" bw-session get
 mv "$TMP/wrap.bak" "$AI_VAULT_DIR/.wrap"
-setting bitwarden.unlock session >/dev/null
+setting bitwarden.unlock time >/dev/null
 
 echo "== ente sealed key (M4 pattern) =="
 check "ente.unlock is readable" 0 setting ente.unlock
-check "ente-session put refused in session mode" 1 bash -c "printf 'K' | '$BIN' ente-session put --token '$TOKEN_HUMAN'"
+check "ente-session put works in time mode" 0 bash -c "printf 'K' | '$BIN' ente-session put --token '$TOKEN_HUMAN'"
 check "switch ente.unlock to never" 0 setting ente.unlock never
 check "store the Ente vault key" 0 bash -c "printf 'ENTE_KEY_PLAINTEXT' | '$BIN' ente-session put --token '$TOKEN_HUMAN' --json"
 grep -q 'ENTE_KEY_PLAINTEXT' "$AI_VAULT_DIR/ente.session.json" && bad "the ente key is plaintext on disk" || ok "the ente key is sealed at rest"
@@ -222,8 +222,8 @@ check "save a new Ente key under the longer duration" 0 bash -c "printf 'NEW_TES
 ENTE_SAVED=$("$BIN" ente-session get --json | json savedAt)
 ENTE_EXPIRY=$("$BIN" ente-session get --json | json expiresAt)
 [[ "$ENTE_EXPIRY" == "$((ENTE_SAVED + 24 * 3600000))" ]] && ok "fresh key inherits the new duration" || bad "unexpected fresh Ente expiry: $ENTE_EXPIRY"
-setting ente.unlock session >/dev/null
-check "switching back to session clears the ente key" 5 "$BIN" ente-session get
+check "ente.unlock session is rejected" 2 setting ente.unlock session
+check "the sealed Ente key survives rejected session mode" 0 "$BIN" ente-session get --json
 
 echo "== item types =="
 # The tamper block consumed the earlier host token; open a fresh host session.
@@ -409,17 +409,17 @@ import json,sys
 assert json.load(open(sys.argv[1]))["value"] == "never"
 PY
 check "an unknown setting is a usage error" 2 bash -c "printf 'correct horse\n' | env -u AI_VAULT_HOST -u AI_VAULT_HOST_SECRET '$BIN' unlock --password-stdin --json | python3 -c 'import json,sys;print(json.load(sys.stdin)[\"token\"])' >'$TMP/tk'; printf 'correct horse\n' | env -u AI_VAULT_HOST -u AI_VAULT_HOST_SECRET '$BIN' settings nope.value 1 --password-stdin --token \"\$(cat '$TMP/tk')\""
-check "bw-session put is refused in session mode" 1 bash -c "printf 'K' | '$BIN' bw-session put --token '$TOKEN_HUMAN'"
+check "bw-session put works in time mode" 0 bash -c "printf 'K' | '$BIN' bw-session put --token '$TOKEN_HUMAN'"
 check "switch bitwarden.unlock to never" 0 setting bitwarden.unlock never
 check "bw-session put stores the key" 0 bash -c "printf 'GOOD_SESSION' | '$BIN' bw-session put --token '$TOKEN_HUMAN' --json"
 [[ "$(mode_of "$AI_VAULT_DIR/bitwarden.session.json")" == "600" ]] && ok "the bw session file is 0600" || bad "the bw session file is not 0600"
 check "bw-session get returns it" 0 "$BIN" bw-session get --json
-check "switch back to session" 0 setting bitwarden.unlock session
-check "the stored key is gone" 5 "$BIN" bw-session get
+check "switch back to session is rejected" 2 setting bitwarden.unlock session
+check "the stored key survives rejected session mode" 0 "$BIN" bw-session get --json
 check "bitwarden.unlock time keeps an expiry" 0 setting bitwarden.unlock time
 check "bw-session put in time mode" 0 bash -c "printf 'K2' | '$BIN' bw-session put --token '$TOKEN_HUMAN' --json"
 grep -q '"expiresAt": *[0-9]' "$AI_VAULT_DIR/bitwarden.session.json" && ok "time mode writes a deadline" || bad "time mode wrote no deadline"
-setting bitwarden.unlock session >/dev/null
+setting bitwarden.unlock time >/dev/null
 
 echo "== two stores share the sessions dir =="
 # A second store in another directory uses the same XDG_RUNTIME_DIR sessions

@@ -349,10 +349,13 @@ test("a fresh binding uses the sealed Bitwarden key in every mode", async () => 
 		assert.equal(set("vault.unlock", "time").status, 0);
 	}
 
-	// Restoring the session policy drops the key from disk.
-	assert.equal(set("bitwarden.unlock", "session").status, 0);
-	const get = spawnSync(bin, ["bw-session", "get"], { env: process.env, encoding: "utf8" });
-	assert.equal(get.status, 5, "switching back to session must remove the stored key");
+	// Provider policies are machine-wide: `time` keeps the key with an expiry,
+	// while the removed per-process `session` mode is rejected.
+	assert.equal(set("bitwarden.unlock", "session").status, 2);
+	assert.equal(set("bitwarden.unlock", "time").status, 0);
+	const get = spawnSync(bin, ["bw-session", "get", "--json"], { env: process.env, encoding: "utf8" });
+	assert.equal(get.status, 0, "time mode must keep the stored key");
+	assert.ok(JSON.parse(get.stdout).expiresAt > Date.now(), "time mode must give the key a deadline");
 });
 
 test("a relayed read approval is signed by the host: the raw CLI refuses a bare 'y'", async () => {

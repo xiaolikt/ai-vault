@@ -857,11 +857,11 @@ function settingsText(s: Settings): string {
 		`vault.unlock: ${s.vault.unlock}    (never | time | every)`,
 		tr(`vault.hours: ${s.vault.hours}    (time mode)`, `vault.hours: ${s.vault.hours}    (time 模式用)`),
 		tr(`vault machine-wide session: ${s.vault.auto ? "yes (no password)" : "no"}`, `vault 机器级会话: ${s.vault.auto ? "有（免密）" : "无"}`),
-		`bitwarden.unlock: ${s.bitwarden.unlock}    (never | time | session)`,
+		`bitwarden.unlock: ${s.bitwarden.unlock}    (never | time)`,
 		`bitwarden.hours: ${s.bitwarden.hours}`,
 		`bitwarden.import: ${s.bitwarden.import}    (ask | always | never)`,
 		tr(`bitwarden persisted session: ${persisted}`, `bitwarden 已落盘的会话: ${persisted}`),
-		`ente.unlock: ${s.ente.unlock}    (never | time | session)`,
+		`ente.unlock: ${s.ente.unlock}    (never | time)`,
 		`ente.hours: ${s.ente.hours}`,
 		tr(`ente persisted key: ${s.ente.persisted ? "yes" : "no"}`, `ente 已落盘的密钥: ${s.ente.persisted ? "有" : "无"}`),
 	].join("\n");

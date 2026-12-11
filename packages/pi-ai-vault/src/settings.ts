@@ -7,7 +7,7 @@
  */
 import { VaultCli } from "./cli.js";
 
-export type UnlockModeName = "never" | "time" | "session";
+export type UnlockModeName = "never" | "time";
 export type ImportPolicy = "ask" | "always" | "never";
 
 export interface Settings {
@@ -19,14 +19,14 @@ export interface Settings {
 		persisted: boolean;
 		expiresAt: number | null;
 	};
-	/** Ente's ENTE_CLI_VAULT_KEY: session leaves it to the OS keychain. */
+	/** Ente's ENTE_CLI_VAULT_KEY: time expires the sealed key; never keeps it. */
 	ente: { unlock: UnlockModeName; hours: number; persisted: boolean; expiresAt: number | null };
 }
 
 export const DEFAULT_SETTINGS: Settings = {
 	vault: { unlock: "time", hours: 4, confirm: false, auto: false },
-	bitwarden: { unlock: "session", hours: 8, import: "ask", persisted: false, expiresAt: null },
-	ente: { unlock: "session", hours: 8, persisted: false, expiresAt: null },
+	bitwarden: { unlock: "time", hours: 8, import: "ask", persisted: false, expiresAt: null },
+	ente: { unlock: "time", hours: 8, persisted: false, expiresAt: null },
 };
 
 /**

@@ -153,13 +153,13 @@ impl Stored {
     }
 }
 
-/// Store a key, honouring the current `bitwarden.unlock` policy. `session`
+/// Store a key, honouring the current provider policy. Legacy `session`
 /// means "do not persist": the caller keeps it in memory instead.
 pub fn save(paths: &Paths, kind: Kind, secret: &str, policy: config::StorePolicy) -> Result<Option<i64>, String> {
     if matches!(policy.unlock, UnlockMode::Session | UnlockMode::Every) {
         clear_checked(paths, kind)?;
         return Err(format!(
-            "{}.unlock is \"session\": nothing is kept on disk",
+            "{}.unlock does not allow persistence",
             match kind {
                 Kind::Bitwarden => "bitwarden",
                 Kind::Ente => "ente",
@@ -167,8 +167,7 @@ pub fn save(paths: &Paths, kind: Kind, secret: &str, policy: config::StorePolicy
         ));
     }
     let now = now_ms();
-    // The Bitwarden and Ente keys have no `every`: their CLI keeps its own
-    // session, and "ask on every call" is not a thing a bw session can do.
+    // Provider credentials are machine-wide: only `never` and `time` persist.
     let expires_at = match policy.unlock {
         UnlockMode::Never => None,
         UnlockMode::Time => Some(time_deadline(now, policy)),
@@ -367,7 +366,7 @@ mod tests {
         crypto::write_atomic(&paths.store(), b"old test ciphertext").unwrap();
         save(&paths, kind, "test key", never).unwrap();
         let original = fs::read(paths.dir.join(kind.file())).unwrap();
-        let change = policy_change(&paths, kind, config::StorePolicy::default()).unwrap().unwrap();
+        let change = policy_change(&paths, kind, config::StorePolicy { unlock: UnlockMode::Session, hours: 8 }).unwrap().unwrap();
         change.stage(&paths, b"new test ciphertext").unwrap();
         assert!(load(&paths, kind).unwrap().is_none());
         drop(crate::session::StoreLock::acquire(&paths).unwrap());
@@ -419,7 +418,7 @@ mod tests {
         let recovered: config::Config = serde_json::from_str(
             r#"{"bitwarden":{"unlock":"every"},"ente":{"unlock":"time"}}"#,
         ).unwrap();
-        reconcile(&paths, Kind::Bitwarden, recovered.bitwarden.store).unwrap();
+        reconcile(&paths, Kind::Bitwarden, config::StorePolicy { unlock: UnlockMode::Session, hours: 8 }).unwrap();
         assert!(load(&paths, Kind::Bitwarden).unwrap().is_none());
         reconcile(&paths, Kind::Ente, recovered.ente).unwrap();
         let upgraded = load(&paths, Kind::Ente).unwrap().unwrap();

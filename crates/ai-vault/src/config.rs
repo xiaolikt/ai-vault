@@ -2,8 +2,8 @@
 //! the Bitwarden side asks, and whether a Bitwarden hit may be imported
 //! without asking.
 //!
-//! Stored in `<dir>/config.json` (0600, written atomically). A missing or
-//! broken file means the defaults: ask once per session, offer imports.
+//! Stored inside the encrypted store. A missing or broken file means the
+//! defaults: ask after a few hours, offer imports.
 
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -47,6 +47,17 @@ impl UnlockMode {
             // honest meaning is "ask again, but not on every call".
             "session" => Some(UnlockMode::Time),
             other => UnlockMode::parse(other).filter(|m| *m != UnlockMode::Session),
+        }
+    }
+
+    /// The modes a persisted provider key accepts. Provider credentials are
+    /// machine-wide, so there is no per-process `session` mode and no
+    /// password-on-every-call `every` mode.
+    pub fn parse_provider(text: &str) -> Option<UnlockMode> {
+        match UnlockMode::parse(text)? {
+            UnlockMode::Never => Some(UnlockMode::Never),
+            UnlockMode::Time => Some(UnlockMode::Time),
+            UnlockMode::Every | UnlockMode::Session => None,
         }
     }
 
@@ -137,7 +148,7 @@ fn default_hours() -> i64 {
     4
 }
 
-/// The Bitwarden and Ente keys: their session outlives a work sitting.
+/// Provider keys are machine-wide: expire them after a work sitting.
 fn default_key_hours() -> i64 {
     8
 }
@@ -153,7 +164,7 @@ impl Default for UnlockPolicy {
 pub struct StorePolicy {
     /// `never` keeps the credential in the store directory (sealed), so the
     /// CLI needs no keychain or password; `time` does the same with a
-    /// deadline; `session` (default) leaves it in the CLI's own keychain.
+    /// deadline. Provider credentials are machine-wide, never per-process.
     pub unlock: UnlockMode,
     pub hours: i64,
 }
@@ -164,9 +175,9 @@ impl Default for StorePolicy {
     }
 }
 
-/// The Bitwarden and Ente keys have no `every`. A file that says otherwise is
-/// not accepted as "keep it forever", which is what a plain `UnlockMode`
-/// would have made of it: the whole entry falls back to the default.
+/// Provider keys have only `never` and `time`. Legacy `session` settings are
+/// read as `time`; an invalid `every` falls back to the default rather than
+/// silently becoming an unlimited key.
 impl<'de> Deserialize<'de> for StorePolicy {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
@@ -177,11 +188,12 @@ impl<'de> Deserialize<'de> for StorePolicy {
             hours: i64,
         }
         let raw = Raw::deserialize(deserializer)?;
-        Ok(if raw.unlock == UnlockMode::Every {
-            StorePolicy::default()
-        } else {
-            StorePolicy { unlock: raw.unlock, hours: raw.hours }
-        })
+        let unlock = match raw.unlock {
+            UnlockMode::Never => UnlockMode::Never,
+            UnlockMode::Time | UnlockMode::Session => UnlockMode::Time,
+            UnlockMode::Every => default_bw_mode(),
+        };
+        Ok(StorePolicy { unlock, hours: raw.hours })
     }
 }
 
@@ -194,7 +206,7 @@ pub struct BitwardenPolicy {
 }
 
 fn default_bw_mode() -> UnlockMode {
-    UnlockMode::Session
+    UnlockMode::Time
 }
 
 fn default_import() -> ImportPolicy {
@@ -213,8 +225,8 @@ pub struct Config {
     pub unlock: UnlockPolicy,
     #[serde(default)]
     pub bitwarden: BitwardenPolicy,
-    /// Ente's `ENTE_CLI_VAULT_KEY`: `session` leaves it to the OS keychain,
-    /// `never`/`time` keep it sealed next to the store.
+    /// Ente's `ENTE_CLI_VAULT_KEY`: `time` expires the sealed key, while
+    /// `never` keeps it without an expiry.
     #[serde(default)]
     pub ente: StorePolicy,
     /// Rotated when the vault revokes all cached unlocks. Not a user setting.
@@ -250,6 +262,10 @@ mod tests {
         assert_eq!(UnlockMode::parse("every"), Some(UnlockMode::Every));
         assert_eq!(UnlockMode::parse_store("session"), Some(UnlockMode::Time), "an old store setting is read as time");
         assert_eq!(UnlockMode::parse_store("every-time"), Some(UnlockMode::Every));
+        assert_eq!(UnlockMode::parse_provider("never"), Some(UnlockMode::Never));
+        assert_eq!(UnlockMode::parse_provider("time"), Some(UnlockMode::Time));
+        assert_eq!(UnlockMode::parse_provider("session"), None);
+        assert_eq!(UnlockMode::parse_provider("every"), None);
         assert_eq!(UnlockMode::parse("2h"), None);
         assert_eq!(ImportPolicy::parse("auto"), Some(ImportPolicy::Always));
         assert_eq!(ImportPolicy::parse("off"), Some(ImportPolicy::Never));
@@ -260,20 +276,20 @@ mod tests {
         let config = Config::default();
         assert_eq!(config.unlock.mode, UnlockMode::Time);
         assert_eq!(config.unlock.hours, 4);
-        assert_eq!(config.bitwarden.store.unlock, UnlockMode::Session);
-        assert_eq!(config.ente.unlock, UnlockMode::Session);
+        assert_eq!(config.bitwarden.store.unlock, UnlockMode::Time);
+        assert_eq!(config.ente.unlock, UnlockMode::Time);
         assert_eq!(config.bitwarden.import, ImportPolicy::Ask);
     }
 
     #[test]
-    fn the_keys_refuse_every() {
+    fn the_keys_refuse_every_and_migrate_session_to_time() {
         let recovered = serde_json::from_str::<Config>(
-            r#"{"unlock":{"mode":"every"},"bitwarden":{"unlock":"every","import":"never"},"ente":{"unlock":"every"}}"#,
+            r#"{"unlock":{"mode":"every"},"bitwarden":{"unlock":"every","import":"never"},"ente":{"unlock":"session"}}"#,
         ).unwrap();
         assert_eq!(recovered.unlock.mode, UnlockMode::Every);
-        assert_eq!(recovered.bitwarden.store.unlock, UnlockMode::Session);
+        assert_eq!(recovered.bitwarden.store.unlock, UnlockMode::Time);
         assert_eq!(recovered.bitwarden.import, ImportPolicy::Never);
-        assert_eq!(recovered.ente.unlock, UnlockMode::Session);
+        assert_eq!(recovered.ente.unlock, UnlockMode::Time);
         let ok = serde_json::from_str::<Config>(r#"{"ente":{"unlock":"time","hours":2}}"#).unwrap();
         assert_eq!(ok.ente.unlock, UnlockMode::Time);
     }

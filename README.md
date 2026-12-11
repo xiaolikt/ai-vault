@@ -184,8 +184,8 @@ ai-vault [--dir DIR] [--json] <command>
 | `unlock [--password-stdin] [--requester ID]` | unlock under the current policy; prints a token |
 | `mode [get]` / `mode set every\|time\|never [--hours N]` | show / switch the unlock policy (moving towards `never` needs the master password; `--password-stdin`, or `AI_VAULT_PASSWORD` for a host, supplies it) |
 | `settings [key] [value]` | every setting: `vault.*` `bitwarden.*` `ente.*` |
-| `bw-session get\|put\|clear` | the persisted `bw` session key (used when `bitwarden.unlock != session`; sealed at rest) |
-| `ente-session get\|put\|clear` | Ente's `ENTE_CLI_VAULT_KEY` (used when `ente.unlock != session`; sealed the same way) |
+| `bw-session get\|put\|clear` | the persisted `bw` session key (sealed at rest) |
+| `ente-session get\|put\|clear` | Ente's `ENTE_CLI_VAULT_KEY` (sealed the same way) |
 | `rekey` | raise an old store's scrypt parameters to the current default (needs the master password) |
 | `status [--token T] [--requester ID]` | item count, expiry, live read grants. Without a token, pass `--requester` to adopt a shared `time` unlock in a separate session; otherwise status creates no session |
 | `lock --token T \| --all` | drop a token (`--all` ends every session on the machine) |
@@ -374,14 +374,13 @@ call is the approval.
 
 | Setting | Value | Behaviour |
 |---|---|---|
-| `bitwarden.unlock` / `ente.unlock` | `session` (default) | the `bw` session key / Ente key stays in the CLI's own memory or keychain; nothing is written |
-| | `never` | kept on disk, sealed under the store's wrap key (`~/.ai-vault/bitwarden.session.json` / `ente.session.json`, 0600), so no password or keychain is needed |
-| | `time` | the same, expired after `bitwarden.hours` / `ente.hours` |
+| `bitwarden.unlock` / `ente.unlock` | `time` (default) | kept on disk, sealed under the store's wrap key, and expired after `bitwarden.hours` / `ente.hours` |
+| | `never` | kept on disk, sealed under the store's wrap key (`~/.ai-vault/bitwarden.session.json` / `ente.session.json`, 0600), with no expiry |
 | `bitwarden.import` | `ask` (default) / `always` / `never` | a Bitwarden hit on a local miss: ask, import silently, or read once only |
 
-These keys have no `every`: their CLI keeps its own session, and "ask on
-every call" is not a thing a `bw` session can do. Lowering them (`never`,
-`time`, `import = always`) costs the master password.
+Provider credentials are machine-wide, so these keys have only `time` and
+`never`: there is no per-process `session` mode and no password-on-every-call
+`every` mode. Lowering them to `never` costs the master password.
 
 ### Where the settings live
 
@@ -469,11 +468,11 @@ ente vault key generate              # prints a key; generate it once
 /vault ente-key                      # paste it into the dialog; ai-vault seals it
 ```
 
-So in the everyday `session` form, **looking up a code never asks for your
-password** — at most one keychain unlock.
+So in the everyday `time` form, **looking up a code never asks for your
+password** — the sealed key is reused until its deadline.
 
-`ente.unlock` is the same three-way switch as `bitwarden.unlock`
-(`never`/`time`/`session`); `ente-session get|put|clear` is its CLI handle. The
+`ente.unlock` has the same two machine-wide modes as `bitwarden.unlock`
+(`never`/`time`); `ente-session get|put|clear` is its CLI handle. The
 key is sealed under the store directory's wrap key (0600); copying
 `ente.session.json` away yields nothing. The extension never passes an
 `ENTE_CLI_VAULT_KEY` exported in your shell to a child — only its own sealed copy.

@@ -1226,7 +1226,7 @@ fn settings_human(config: &config::Config, paths: &Paths) -> String {
             tr("   (a window per read while unlocked)", "   （解锁后每次读取弹确认窗）")
         ),
         format!("{} {}", tr("vault machine-wide session:", "vault 机器级会话:"), if paths.auto_session().exists() { tr("yes (no password)", "有（免密）") } else { tr("no", "无") }),
-        format!("bitwarden.unlock: {}   (never | time | session)", config.bitwarden.store.unlock.as_str()),
+        format!("bitwarden.unlock: {}   (never | time)", config.bitwarden.store.unlock.as_str()),
         format!("bitwarden.hours: {}", config.bitwarden.store.hours),
         format!("bitwarden.import: {}   (ask | always | never)", config.bitwarden.import.as_str()),
         {
@@ -1242,7 +1242,7 @@ fn settings_human(config: &config::Config, paths: &Paths) -> String {
             };
             format!("{} {}", tr("bitwarden persisted session:", "bitwarden 已落盘的会话:"), bw)
         },
-        format!("ente.unlock: {}   (never | time | session)", config.ente.unlock.as_str()),
+        format!("ente.unlock: {}   (never | time)", config.ente.unlock.as_str()),
         format!("ente.hours: {}", config.ente.hours),
         format!("{} {}", tr("ente persisted key:", "ente 已落盘的密钥:"), yes_no(sealed::load(paths, Kind::Ente).ok().flatten().is_some())),
     ]
@@ -1320,13 +1320,10 @@ fn settings(
             audit::append(&paths.audit(), "cli", "settings", None, Some(if on { "confirm=on" } else { "confirm=off" }));
         }
         "bitwarden.unlock" => {
-            let mode = UnlockMode::parse(raw_value)
-                .filter(|m| *m != UnlockMode::Every)
-                .ok_or_else(|| Fault::Usage(format!("unknown mode \"{raw_value}\" — never, time or session (the Bitwarden and Ente keys have no `every`: their CLI keeps its own session)")))?;
+            let mode = UnlockMode::parse_provider(raw_value)
+                .ok_or_else(|| Fault::Usage(format!("unknown mode \"{raw_value}\" — never or time (provider credentials are machine-wide, not per-session)")))?;
             // Keeping the bw session key on disk is a downgrade of its own.
-            if mode != UnlockMode::Session {
-                verify_master(paths, &store, password_stdin, tr("keeping the Bitwarden session on disk", "把 Bitwarden 会话落盘"))?;
-            }
+            verify_master(paths, &store, password_stdin, tr("keeping the Bitwarden session on disk", "把 Bitwarden 会话落盘"))?;
             config.bitwarden.store.unlock = mode;
             if let Some(hours) = hours {
                 config.bitwarden.store.hours = hours.clamp(1, 24 * 90);
@@ -1341,12 +1338,9 @@ fn settings(
             config_write(paths, &session, &previous, &config, Some(Kind::Bitwarden))?;
         }
         "ente.unlock" => {
-            let mode = UnlockMode::parse(raw_value)
-                .filter(|m| *m != UnlockMode::Every)
-                .ok_or_else(|| Fault::Usage(format!("unknown mode \"{raw_value}\" — never, time or session (the Bitwarden and Ente keys have no `every`: their CLI keeps its own session)")))?;
-            if mode != UnlockMode::Session {
-                verify_master(paths, &store, password_stdin, tr("keeping the Ente key on disk", "把 Ente 密钥落盘"))?;
-            }
+            let mode = UnlockMode::parse_provider(raw_value)
+                .ok_or_else(|| Fault::Usage(format!("unknown mode \"{raw_value}\" — never or time (provider credentials are machine-wide, not per-session)")))?;
+            verify_master(paths, &store, password_stdin, tr("keeping the Ente key on disk", "把 Ente 密钥落盘"))?;
             config.ente.unlock = mode;
             if let Some(hours) = hours {
                 config.ente.hours = hours.clamp(1, 24 * 90);
