@@ -5,7 +5,7 @@ import { copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, renam
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { answers, bind, cleanUpOnExit, dialogTrace, makeCtx, mockBin, setSetting, subCtx, textOf, useMocks } from "./helpers.mjs";
+import { answers, bind, cleanUpOnExit, dialogTrace, makeCtx, mockBin, runtimeEnv, setSetting, subCtx, textOf, useFakeCli, useMocks } from "./helpers.mjs";
 
 // The extension is only a client: these drive the real ai-vault binary (built
 // by `npm test`) plus the mock zenity, with a throwaway store.
@@ -740,12 +740,8 @@ esac
 test("a tokenless legacy status is re-probed with --requester (the binary may have been replaced)", async () => {
 	const { VaultCli } = await import("../packages/pi-ai-vault/src/cli.ts");
 	const box = mkdtempSync(join(tmpdir(), "ai-vault-reprobe-"));
-	const executable = join(box, "ai-vault");
 	const marker = join(box, "probed");
-	const previous = process.env.AI_VAULT_BIN;
-	process.env.AI_VAULT_BIN = executable;
-	try {
-		writeFileSync(executable, `#!/bin/sh
+	const fake = useFakeCli(box, "reprobe", `#!/bin/sh
 case "$1:$2" in
 status:--requester)
 	if [ ! -f "${marker}" ]; then : > "${marker}"; echo "error: unexpected argument '--requester' found" >&2; exit 2; fi
@@ -753,7 +749,8 @@ status:--requester)
 status:*) printf '{"mode":"time","requester":"legacy","token":null}\\n' ;;
 *) exit 1 ;;
 esac
-`, { mode: 0o700 });
+`);
+	try {
 		const client = new VaultCli();
 		// v0.15 minted a token on a plain status; a legacy answer with no token
 		// may also mean the binary was replaced between probe and fallback, so
@@ -762,7 +759,7 @@ esac
 		assert.equal(adopted.requester, "binding");
 		assert.equal(adopted.token, "t-new");
 	} finally {
-		process.env.AI_VAULT_BIN = previous;
+		fake.restore();
 		rmSync(box, { recursive: true, force: true });
 	}
 });
@@ -881,11 +878,10 @@ test("/vault mode never from a time-mode binding reaches the window, not a 'lock
 
 test("two callers share one unlock; cancelling the first leaves the second alive", { timeout: 15_000 }, async () => {
 	const box = mkdtempSync(join(tmpdir(), "ai-vault-shared-unlock-"));
-	const keys = ["AI_VAULT_DIR", "XDG_RUNTIME_DIR", "OMP_VAULT_MOCK"];
+	const env = { AI_VAULT_DIR: join(box, "store"), ...runtimeEnv(join(box, "runtime")), OMP_VAULT_MOCK: box };
+	const keys = Object.keys(env);
 	const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
-	process.env.AI_VAULT_DIR = join(box, "store");
-	process.env.XDG_RUNTIME_DIR = join(box, "runtime");
-	process.env.OMP_VAULT_MOCK = box;
+	Object.assign(process.env, env);
 	const cli = (args, input) => spawnSync(process.env.AI_VAULT_BIN, args, { input, encoding: "utf8" });
 	const b = bind(aiVault, true);
 	const ctx = makeCtx().ctx;
@@ -919,11 +915,10 @@ test("two callers share one unlock; cancelling the first leaves the second alive
 
 test("a session shutdown is awaited: the binding's token is revoked when the event returns", { timeout: 12_000 }, async () => {
 	const box = mkdtempSync(join(tmpdir(), "ai-vault-shutdown-"));
-	const keys = ["AI_VAULT_DIR", "XDG_RUNTIME_DIR", "OMP_VAULT_MOCK"];
+	const env = { AI_VAULT_DIR: join(box, "store"), ...runtimeEnv(join(box, "runtime")), OMP_VAULT_MOCK: box };
+	const keys = Object.keys(env);
 	const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
-	process.env.AI_VAULT_DIR = join(box, "store");
-	process.env.XDG_RUNTIME_DIR = join(box, "runtime");
-	process.env.OMP_VAULT_MOCK = box;
+	Object.assign(process.env, env);
 	const cli = (args, input) => spawnSync(process.env.AI_VAULT_BIN, args, { input, encoding: "utf8" });
 	const b = bind(aiVault, false);
 	const ctx = makeCtx().ctx;
@@ -949,11 +944,10 @@ test("a session shutdown is awaited: the binding's token is revoked when the eve
 
 test("an external switch to never drops the stale token; reads use the machine session", { timeout: 12_000 }, async () => {
 	const box = mkdtempSync(join(tmpdir(), "ai-vault-never-"));
-	const keys = ["AI_VAULT_DIR", "XDG_RUNTIME_DIR", "OMP_VAULT_MOCK"];
+	const env = { AI_VAULT_DIR: join(box, "store"), ...runtimeEnv(join(box, "runtime")), OMP_VAULT_MOCK: box };
+	const keys = Object.keys(env);
 	const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
-	process.env.AI_VAULT_DIR = join(box, "store");
-	process.env.XDG_RUNTIME_DIR = join(box, "runtime");
-	process.env.OMP_VAULT_MOCK = box;
+	Object.assign(process.env, env);
 	const bin = process.env.AI_VAULT_BIN;
 	const cli = (args, input) => spawnSync(bin, args, { input, encoding: "utf8" });
 	const b = bind(aiVault, true);
@@ -1063,15 +1057,12 @@ test("prompt-password stays host-only and a closed control pipe mints nothing", 
 test("a garbled CLI answer is a clean error, not a parse exception", async () => {
 	const { VaultCli } = await import("../packages/pi-ai-vault/src/cli.ts");
 	const box = mkdtempSync(join(tmpdir(), "ai-vault-garbled-"));
-	const executable = join(box, "ai-vault");
-	const previous = process.env.AI_VAULT_BIN;
-	process.env.AI_VAULT_BIN = executable;
+	const fake = useFakeCli(box, "garbled", "#!/bin/sh\nprintf 'not json\\n'\n");
 	try {
-		writeFileSync(executable, "#!/bin/sh\nprintf 'not json\\n'\n", { mode: 0o700 });
 		const client = new VaultCli();
 		await assert.rejects(() => client.json(["status"]), /non-JSON/);
 	} finally {
-		process.env.AI_VAULT_BIN = previous;
+		fake.restore();
 		rmSync(box, { recursive: true, force: true });
 	}
 });

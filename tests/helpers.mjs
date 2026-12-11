@@ -62,6 +62,46 @@ export function cliBinary() {
 }
 
 /**
+ * Where paths.rs puts the session directory, as environment to set: Linux
+ * reads $XDG_RUNTIME_DIR, macOS $TMPDIR, Windows %TEMP% and %TMP%. A test
+ * that wants the sessions under its own directory sets what this returns.
+ */
+export const RUNTIME_KEYS = ["XDG_RUNTIME_DIR", "TMPDIR", "TEMP", "TMP"];
+export function runtimeEnv(runtime) {
+	if (process.platform === "linux") return { XDG_RUNTIME_DIR: runtime };
+	if (process.platform === "win32") return { TEMP: runtime, TMP: runtime };
+	return { TMPDIR: runtime };
+}
+
+/**
+ * A stand-in for the CLI, for one test: on POSIX the `#!/bin/sh` program
+ * `sh`, on Windows a copy of the compiled double playing the program `name`
+ * (TestCli in mock.cs mirrors those programs). Points AI_VAULT_BIN at it;
+ * `restore` puts the environment back.
+ */
+export function useFakeCli(box, name, sh) {
+	const windows = process.platform === "win32";
+	const executable = join(box, windows ? "ai-vault.exe" : "ai-vault");
+	const previous = { AI_VAULT_BIN: process.env.AI_VAULT_BIN, AV_FAKE_CLI: process.env.AV_FAKE_CLI };
+	if (windows) {
+		copyFileSync(join(mockBin(box), "mock.exe"), executable);
+		process.env.AV_FAKE_CLI = name;
+	} else {
+		writeFileSync(executable, sh, { mode: 0o700 });
+	}
+	process.env.AI_VAULT_BIN = executable;
+	return {
+		executable,
+		restore() {
+			for (const [key, value] of Object.entries(previous)) {
+				if (value === undefined) delete process.env[key];
+				else process.env[key] = value;
+			}
+		},
+	};
+}
+
+/**
  * Point the process at the mocks and at a private HOME, so nothing touches the
  * user's real vault, Bitwarden config, or audit log. Call before importing
  * anything under src/: module state is created at import time.
@@ -89,10 +129,10 @@ export function useMocks() {
 	process.env.AI_VAULT_DIR = join(dir, "vault");
 	const runtime = join(dir, "runtime");
 	mkdirSync(runtime, { recursive: true });
-	process.env.XDG_RUNTIME_DIR = runtime;
-	// Windows' paths.rs uses TEMP/TMP rather than XDG_RUNTIME_DIR.
-	process.env.TEMP = runtime;
-	process.env.TMP = runtime;
+	// Every platform's variable: Windows' paths.rs reads TEMP/TMP, not
+	// XDG_RUNTIME_DIR, and macOS reads TMPDIR. The sessions are then this
+	// process's own, whichever CLI build runs.
+	for (const key of RUNTIME_KEYS) process.env[key] = runtime;
 	process.env.AI_VAULT_BIN = cliBinary();
 	// The extension resolves the CLI from PATH; the tests pass one explicitly.
 	// Put the same build first so both halves run the same version.

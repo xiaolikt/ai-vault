@@ -316,8 +316,41 @@ internal static class Mock
         return 0;
     }
 
+    // The ad-hoc CLI of one test, chosen with AV_FAKE_CLI. Each mirrors the
+    // `#!/bin/sh` program that test writes on POSIX; keep the two in sync.
+    private static int TestCli(string[] args)
+    {
+        if (Env("AV_FAKE_CLI", "") == "garbled")
+        {
+            Out("not json\n");
+            return 0;
+        }
+        // "a tokenless legacy status is re-probed with --requester": refused
+        // once, as an old binary would, then answered; a marker beside the
+        // program tells the two apart, as it does in the shell program.
+        string marker = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(Environment.GetCommandLineArgs()[0])), "probed");
+        if (args.Length > 1 && args[0] == "status" && args[1] == "--requester")
+        {
+            if (!Has(marker))
+            {
+                File.WriteAllText(marker, "");
+                Err("error: unexpected argument '--requester' found\n");
+                return 2;
+            }
+            Out("{\"mode\":\"time\",\"requester\":\"" + (args.Length > 2 ? args[2] : "") + "\",\"token\":\"t-new\"}\n");
+            return 0;
+        }
+        if (args.Length > 0 && args[0] == "status")
+        {
+            Out("{\"mode\":\"time\",\"requester\":\"legacy\",\"token\":null}\n");
+            return 0;
+        }
+        return 1;
+    }
+
     private static int FakeCli(string[] args)
     {
+        if (Env("AV_FAKE_CLI", "") != "") return TestCli(args);
         bool next = Env("AV_CLI_VERSION", "legacy") == "next";
         string command = string.Join(" ", args);
         if (args.Length > 1 && args[0] == "status" && args[1] == "--requester")
