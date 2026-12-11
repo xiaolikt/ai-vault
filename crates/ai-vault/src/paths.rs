@@ -18,9 +18,8 @@ pub struct Paths {
 impl Paths {
     /// `--dir`, else `$AI_VAULT_DIR`, else `~/.ai-vault`.
     pub fn resolve(dir: Option<PathBuf>) -> Self {
-        let dir = dir
-            .or_else(|| env::var_os("AI_VAULT_DIR").map(PathBuf::from))
-            .unwrap_or_else(|| home().join(".ai-vault"));
+        let dir =
+            dir.or_else(|| env::var_os("AI_VAULT_DIR").map(PathBuf::from)).unwrap_or_else(|| home().join(".ai-vault"));
         Paths { dir }
     }
 
@@ -66,9 +65,10 @@ impl Paths {
         #[cfg(target_os = "linux")]
         {
             if let Some(runtime) = env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-                return PathBuf::from(runtime).join("ai-vault").join("sessions");
+                PathBuf::from(runtime).join("ai-vault").join("sessions")
+            } else {
+                self.dir.join("sessions")
             }
-            return self.dir.join("sessions");
         }
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         {

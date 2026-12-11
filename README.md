@@ -235,7 +235,7 @@ cannot sign an "allow".
 | Tool | What it does | Tier | Model sees the secret? |
 |---|---|---|---|
 | `vault_list` | local store metadata | read | no |
-| `vault_get` | read one, any type: **local store first, Bitwarden second**; a Bitwarden hit follows `bitwarden.import` (ask / import / read once) | exec | yes, user-approved on the spot |
+| `vault_get` | read one, any type: **local store first, Bitwarden second**; a Bitwarden hit follows `bitwarden.import` (ask / import / read once) | exec | yes, unless `bitwarden.confirm` is off |
 | `vault_add` | store one, any type; secret fields are typed in a dialog | write | no |
 | `vault_import` | copy Bitwarden items of every type into the local store, field for field (asks first) | write | no |
 | `bw_list` | live Bitwarden metadata | read | no |
@@ -377,6 +377,12 @@ call is the approval.
 | `bitwarden.unlock` / `ente.unlock` | `time` (default) | kept on disk, sealed under the store's wrap key, and expired after `bitwarden.hours` / `ente.hours` |
 | | `never` | kept on disk, sealed under the store's wrap key (`~/.ai-vault/bitwarden.session.json` / `ente.session.json`, 0600), with no expiry |
 | `bitwarden.import` | `ask` (default) / `always` / `never` | a Bitwarden hit on a local miss: ask, import silently, or read once only |
+| `bitwarden.confirm` | `true` (default) / `false` | the `Allow` window before each direct `bw_run`, `bw_inject`, or `bw_clipboard` use. Turning it off costs the master password; `bw_reveal` always asks because it puts the plaintext in the model context |
+
+`bitwarden.import = always` only controls the local-miss import offer; it
+does **not** disable the direct Bitwarden tools' per-use `Allow` window. Use
+`bitwarden.confirm = false` for that. If the local vault is locked and its
+policy cannot be read, Bitwarden fails closed and still asks.
 
 Provider credentials are machine-wide, so these keys have only `time` and
 `never`: there is no per-process `session` mode and no password-on-every-call

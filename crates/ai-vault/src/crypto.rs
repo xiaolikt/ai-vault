@@ -142,7 +142,13 @@ fn store_aad(version: u32) -> Result<&'static [u8], OpenError> {
     }
 }
 
-pub fn seal(salt: &[u8], kdf: Kdf, key: &[u8; 32], items: &[Item], config: &crate::config::Config) -> Result<StoreFile, String> {
+pub fn seal(
+    salt: &[u8],
+    kdf: Kdf,
+    key: &[u8; 32],
+    items: &[Item],
+    config: &crate::config::Config,
+) -> Result<StoreFile, String> {
     let v = if config.session_epoch.is_some() { 2 } else { 1 };
     let plaintext = serde_json::to_vec(&Payload { items: items.to_vec(), config: *config })
         .map_err(|e| format!("cannot serialize vault: {e}"))?;
@@ -165,16 +171,15 @@ pub fn seal(salt: &[u8], kdf: Kdf, key: &[u8; 32], items: &[Item], config: &crat
 
 pub fn open_with_key(store: &StoreFile, key: &[u8; 32]) -> Result<Payload, OpenError> {
     let aad = store_aad(store.v)?;
-    let blob = B64
-        .decode(store.ct.as_bytes())
-        .map_err(|_| OpenError::Broken("vault file is not valid base64".into()))?;
+    let blob =
+        B64.decode(store.ct.as_bytes()).map_err(|_| OpenError::Broken("vault file is not valid base64".into()))?;
     if blob.len() < 12 + 16 {
         return Err(OpenError::Broken("vault file is truncated".into()));
     }
     let (iv, body) = blob.split_at(12);
     let cipher = ChaCha20Poly1305::new_from_slice(key).map_err(|_| OpenError::Broken("bad key".into()))?;
-    let plaintext = cipher
-        .decrypt(Nonce::from_slice(iv), AeadPayload { msg: body, aad }).map_err(|_| OpenError::WrongPassword)?;
+    let plaintext =
+        cipher.decrypt(Nonce::from_slice(iv), AeadPayload { msg: body, aad }).map_err(|_| OpenError::WrongPassword)?;
     // A bare array is a v1 store written before settings lived inside; the
     // defaults apply to it. A wrong password cannot reach here (the tag
     // fails first), so a parse error really is a format problem.
@@ -199,20 +204,15 @@ pub fn open_with_passphrase(store: &StoreFile, passphrase: &str) -> Result<(Payl
 }
 
 pub fn hex_to_bytes(text: &str) -> Option<Vec<u8>> {
-    if text.len() % 2 != 0 {
+    if !text.len().is_multiple_of(2) {
         return None;
     }
-    (0..text.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok())
-        .collect()
+    (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok()).collect()
 }
 
 pub fn read_store(path: &Path) -> Result<Option<StoreFile>, String> {
     match fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str(&text)
-            .map(Some)
-            .map_err(|e| format!("cannot parse {}: {e}", path.display())),
+        Ok(text) => serde_json::from_str(&text).map(Some).map_err(|e| format!("cannot parse {}: {e}", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("cannot read {}: {e}", path.display())),
     }
@@ -330,9 +330,9 @@ mod tests {
 
     #[test]
     fn a_v1_bare_array_store_still_opens() {
+        use base64::Engine as _;
         use chacha20poly1305::aead::{Aead, KeyInit};
         use chacha20poly1305::{ChaCha20Poly1305, Nonce};
-        use base64::Engine as _;
         let salt = random_bytes::<16>();
         let kdf = fast();
         let key = derive_key("pw", &salt, kdf).unwrap();
@@ -342,7 +342,13 @@ mod tests {
         let body = cipher.encrypt(Nonce::from_slice(&iv), plain.as_slice()).unwrap();
         let mut blob = iv.to_vec();
         blob.extend_from_slice(&body);
-        let v1 = StoreFile { v: 1, salt: salt.iter().map(|b| format!("{b:02x}")).collect(), kdf: Some(kdf), ask_every: false, ct: base64::engine::general_purpose::STANDARD.encode(blob) };
+        let v1 = StoreFile {
+            v: 1,
+            salt: salt.iter().map(|b| format!("{b:02x}")).collect(),
+            kdf: Some(kdf),
+            ask_every: false,
+            ct: base64::engine::general_purpose::STANDARD.encode(blob),
+        };
         let (payload, _) = open_with_passphrase(&v1, "pw").unwrap();
         assert_eq!(payload.items[0].name, "GitHub");
         // A store from before the switch carries no `confirm`; it reads as the

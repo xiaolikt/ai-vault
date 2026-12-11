@@ -118,6 +118,8 @@ grep -q '"reason": *"confirm-off"' "$AI_VAULT_DIR/audit.log" && ok "the read is 
 setting_default() { printf 'correct horse\n' | env -u AI_VAULT_HOST -u AI_VAULT_HOST_SECRET "$BIN" settings "$@" --password-stdin --token "$TD" --json; }
 setting_default vault.confirm >"$TMP/cf"
 [[ "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["value"])' "$TMP/cf")" == "false" ]] && ok "a fresh store reads vault.confirm as false" || bad "default is not false: $(head -c 160 "$TMP/cf")"
+setting_default bitwarden.confirm >"$TMP/bwcf"
+[[ "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["value"])' "$TMP/bwcf")" == "true" ]] && ok "a fresh store reads bitwarden.confirm as true" || bad "Bitwarden confirm default is not true: $(head -c 160 "$TMP/bwcf")"
 export AI_VAULT_DIR="$TMP/store"
 
 echo "== add / list =="
@@ -403,6 +405,11 @@ check "back in time: a bare call adopts the existing unlock" 0 bash -c "env -u A
 echo "== settings =="
 check "settings prints everything" 0 bash -c "printf 'correct horse\n' | env -u AI_VAULT_HOST -u AI_VAULT_HOST_SECRET '$BIN' settings --password-stdin --token '$TOKEN_HUMAN' --json"
 check "set bitwarden.import" 0 setting bitwarden.import never
+check "bitwarden.confirm off with a wrong password is refused" 5 bash -c "printf 'wrong\n' | env -u AI_VAULT_HOST -u AI_VAULT_HOST_SECRET '$BIN' settings bitwarden.confirm false --password-stdin --token '$TOKEN_HUMAN'"
+check "set bitwarden.confirm off" 0 setting bitwarden.confirm false
+setting bitwarden.confirm >"$TMP/bwcf-off"
+[[ "$(setting_value "$TMP/bwcf-off")" == "false" ]] && ok "the Bitwarden confirm policy was stored" || bad "bitwarden.confirm was not stored"
+check "turning bitwarden.confirm back on needs no password" 0 bash -c "env -u AI_VAULT_HOST -u AI_VAULT_HOST_SECRET '$BIN' settings bitwarden.confirm true --token '$TOKEN_HUMAN' --json"
 setting bitwarden.import >"$TMP/set1"
 python3 - "$TMP/set1" <<'PY' && ok "the import policy was stored" || bad "the import policy was not stored"
 import json,sys

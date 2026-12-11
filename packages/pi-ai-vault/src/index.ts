@@ -398,24 +398,28 @@ async function bitwardenFallback(
 		return asValue("imported-from-bitwarden");
 	};
 
-	const policy = (await getSettingsSafe(signal, auth)).bitwarden.import;
+	const settings = await getSettingsSafe(signal, auth);
+	const policy = settings.bitwarden.import;
+	const confirmRead = settings.bitwarden.confirm;
 	if (!auth.current()) return cancelled();
 	if (policy === "always") {
 		// bitwarden.import = always: the user opted into pulling hits in silently.
 		return importIt();
 	}
 
-	const allow = await confirmWindow(
-		dialogs(ctx),
-		tr("pi-ai-vault · found in Bitwarden", "pi-ai-vault · Bitwarden 里找到"),
-		tr(
-			`Not in the local store as "${forDialog(name)}", but Bitwarden has:\n${forDialog(hit.label)}\n\nRead it this once?`,
-			`本地库没有「${forDialog(name)}」，Bitwarden 里有：\n${forDialog(hit.label)}\n\n读取这一次吗？`,
-		),
-		signal,
-	);
-	if (!auth.current()) return cancelled();
-	if (!allow) return fail(`user denied reading "${draft.name}" from Bitwarden — do not retry`, true);
+	if (confirmRead) {
+		const allow = await confirmWindow(
+			dialogs(ctx),
+			tr("pi-ai-vault · found in Bitwarden", "pi-ai-vault · Bitwarden 里找到"),
+			tr(
+				`Not in the local store as "${forDialog(name)}", but Bitwarden has:\n${forDialog(hit.label)}\n\nRead it this once?`,
+				`本地库没有「${forDialog(name)}」，Bitwarden 里有：\n${forDialog(hit.label)}\n\n读取这一次吗？`,
+			),
+			signal,
+		);
+		if (!auth.current()) return cancelled();
+		if (!allow) return fail(`user denied reading "${draft.name}" from Bitwarden — do not retry`, true);
+	}
 	if (policy === "never") return asValue("bitwarden-once");
 
 	const confirmed = await confirmWindow(
@@ -444,7 +448,7 @@ function vaultGetTool(scope: Scope, bw: BwState): ToolDefinition<typeof vaultGet
 		label: "Vault: read a secret (local first, Bitwarden second)",
 		description:
 			"Read one secret. The machine-wide ai-vault store is asked first; that is the vault the agent may use freely, and in `never` unlock mode it answers without any window. " +
-			"If the entry is not local, Bitwarden is searched: the user is shown the hit, then asked whether to read it once or import it into ai-vault. " +
+			"If the entry is not local, Bitwarden is searched: the user is shown the hit, then asked whether to read it once or import it into ai-vault (the read prompt is skipped when bitwarden.confirm is off). " +
 			"If the user denies, do not retry. Use bw_run when the value must never enter the chat.",
 		promptSnippet: "Read a secret: local vault first, then Bitwarden (with an import offer).",
 		parameters: vaultGetParams,
@@ -860,6 +864,7 @@ function settingsText(s: Settings): string {
 		`bitwarden.unlock: ${s.bitwarden.unlock}    (never | time)`,
 		`bitwarden.hours: ${s.bitwarden.hours}`,
 		`bitwarden.import: ${s.bitwarden.import}    (ask | always | never)`,
+		`bitwarden.confirm: ${s.bitwarden.confirm}    (Allow before each direct secret use)`,
 		tr(`bitwarden persisted session: ${persisted}`, `bitwarden 已落盘的会话: ${persisted}`),
 		`ente.unlock: ${s.ente.unlock}    (never | time)`,
 		`ente.hours: ${s.ente.hours}`,

@@ -187,7 +187,7 @@ ai-vault get <条目> --token <T> --answer-stdin --approval <hex> <<< 'y'
 | 工具 | 作用 | 等级 | 模型看到密码？ |
 |---|---|---|---|
 | `vault_list` | 本地库元数据 | read | 否 |
-| `vault_get` | 读一条，任意类型：**先本地库，再 Bitwarden**；命中后按 `bitwarden.import` 处理 | exec | 是，用户当场允许 |
+| `vault_get` | 读一条，任意类型：**先本地库，再 Bitwarden**；命中后按 `bitwarden.import` 处理 | exec | 是，除非 `bitwarden.confirm` 关闭 |
 | `vault_add` | 存一条，任意类型；秘密字段在弹窗里输 | write | 否 |
 | `vault_import` | 把 Bitwarden 每种类型的条目按字段抄进本地库（先确认） | write | 否 |
 | `bw_list` | 查在线 Bitwarden 元数据 | read | 否 |
@@ -286,6 +286,12 @@ ai-vault mode set never            # 降低保护：要主密码
 | `bitwarden.unlock` / `ente.unlock` | `time`（默认） | 落盘，用库的 wrap key 封存，`bitwarden.hours` / `ente.hours` 后失效 |
 | | `never` | 落盘，用库的 wrap key 封存（`~/.ai-vault/bitwarden.session.json` / `ente.session.json`，0600），不过期 |
 | `bitwarden.import` | `ask`（默认）/ `always` / `never` | 本地没命中、Bitwarden 命中时：问、直接导入、只读一次 |
+| `bitwarden.confirm` | `true`（默认）/ `false` | 每次直接用 `bw_run`、`bw_inject`、`bw_clipboard` 前的 `Allow` 窗口。关闭要主密码；`bw_reveal` 因为会把明文送进模型上下文，仍然每次确认 |
+
+`bitwarden.import = always` 只控制本地没命中时的导入提议，**不会**关闭
+Bitwarden 工具每次使用前的 `Allow`。要关的是
+`bitwarden.confirm = false`。如果本地库锁着、读不到这条策略，Bitwarden
+会保守地继续弹确认。
 
 Provider 密钥是机器级的，所以只有 `time` 和 `never`：没有按进程/对话生效的 `session`，也没有每次调用都要密码的 `every`。降到 `never` 要主密码。
 

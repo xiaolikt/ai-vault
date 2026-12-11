@@ -16,6 +16,8 @@ export interface Settings {
 		unlock: UnlockModeName;
 		hours: number;
 		import: ImportPolicy;
+		/** Ask before each direct Bitwarden secret use; reveal always asks. */
+		confirm: boolean;
 		persisted: boolean;
 		expiresAt: number | null;
 	};
@@ -25,7 +27,7 @@ export interface Settings {
 
 export const DEFAULT_SETTINGS: Settings = {
 	vault: { unlock: "time", hours: 4, confirm: false, auto: false },
-	bitwarden: { unlock: "time", hours: 8, import: "ask", persisted: false, expiresAt: null },
+	bitwarden: { unlock: "time", hours: 8, import: "ask", confirm: true, persisted: false, expiresAt: null },
 	ente: { unlock: "time", hours: 8, persisted: false, expiresAt: null },
 };
 

@@ -8,7 +8,10 @@
 //! the directory that already holds the ai-vault store. It is never printed
 //! unless `bw-session get` is asked for it.
 
-use std::{fs, path::{Path, PathBuf}};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -33,7 +36,6 @@ impl Kind {
             Kind::Ente => "ente.session.json",
         }
     }
-
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -147,9 +149,11 @@ impl Stored {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(format!("cannot read wrap key: {e}")),
         };
-        Ok(bytes.as_slice().try_into().ok().and_then(|key| {
-            unseal(&crypto::Key::new(key), &self.sealed, self.aad(kind).as_bytes()).ok()
-        }))
+        Ok(bytes
+            .as_slice()
+            .try_into()
+            .ok()
+            .and_then(|key| unseal(&crypto::Key::new(key), &self.sealed, self.aad(kind).as_bytes()).ok()))
     }
 }
 
@@ -251,13 +255,15 @@ fn exists(path: &Path) -> Result<bool, String> {
 /// ciphertext. The new store's digest determines whether to keep the change.
 pub fn recover_policy(paths: &Paths) -> Result<(), String> {
     let journal = journal(paths);
-    let Some(bytes) = read(&journal)? else { return Ok(()) };
-    let pending: PendingPolicy = serde_json::from_slice(&bytes)
-        .map_err(|e| format!("cannot read pending provider policy change: {e}"))?;
+    let Some(bytes) = read(&journal)? else {
+        return Ok(());
+    };
+    let pending: PendingPolicy =
+        serde_json::from_slice(&bytes).map_err(|e| format!("cannot read pending provider policy change: {e}"))?;
     let backup = backup(paths);
     if exists(&backup)? {
-        let committed = read(&paths.store())?
-            .is_some_and(|bytes| <[u8; 32]>::from(Sha256::digest(bytes)) == pending.store_digest);
+        let committed =
+            read(&paths.store())?.is_some_and(|bytes| <[u8; 32]>::from(Sha256::digest(bytes)) == pending.store_digest);
         if committed {
             remove(&backup)?;
         } else {
@@ -279,14 +285,16 @@ impl PolicyChange {
 
     fn stage(&self, paths: &Paths, store_bytes: &[u8]) -> Result<(), String> {
         let pending = PendingPolicy { kind: self.kind, store_digest: Sha256::digest(store_bytes).into() };
-        let bytes = serde_json::to_vec(&pending).map_err(|e| format!("cannot serialize pending provider policy: {e}"))?;
+        let bytes =
+            serde_json::to_vec(&pending).map_err(|e| format!("cannot serialize pending provider policy: {e}"))?;
         write_private(&journal(paths), &bytes)?;
         rename(&paths.dir.join(self.kind.file()), &backup(paths))?;
         self.apply(paths)
     }
 
     pub fn commit(self, paths: &Paths, store_bytes: &[u8]) -> Result<(), String> {
-        if let Err(err) = self.stage(paths, store_bytes).and_then(|_| crypto::write_atomic(&paths.store(), store_bytes)) {
+        if let Err(err) = self.stage(paths, store_bytes).and_then(|_| crypto::write_atomic(&paths.store(), store_bytes))
+        {
             recover_policy(paths).map_err(|restore| format!("{err}; could not recover provider file: {restore}"))?;
             return Err(err);
         }
@@ -299,7 +307,9 @@ impl PolicyChange {
 pub fn policy_change(paths: &Paths, kind: Kind, policy: config::StorePolicy) -> Result<Option<PolicyChange>, String> {
     let path = paths.dir.join(kind.file());
     let replacement = if matches!(policy.unlock, UnlockMode::Time | UnlockMode::Never) {
-        let Some(previous) = read(&path)? else { return Ok(None) };
+        let Some(previous) = read(&path)? else {
+            return Ok(None);
+        };
         let Ok(mut stored) = serde_json::from_slice::<Stored>(&previous) else {
             return Ok(Some(PolicyChange { kind, replacement: None }));
         };
@@ -322,7 +332,9 @@ pub fn policy_change(paths: &Paths, kind: Kind, policy: config::StorePolicy) -> 
             return Ok(None);
         }
     } else {
-        if !exists(&path)? { return Ok(None) }
+        if !exists(&path)? {
+            return Ok(None);
+        }
         None
     };
     Ok(Some(PolicyChange { kind, replacement }))
@@ -366,7 +378,9 @@ mod tests {
         crypto::write_atomic(&paths.store(), b"old test ciphertext").unwrap();
         save(&paths, kind, "test key", never).unwrap();
         let original = fs::read(paths.dir.join(kind.file())).unwrap();
-        let change = policy_change(&paths, kind, config::StorePolicy { unlock: UnlockMode::Session, hours: 8 }).unwrap().unwrap();
+        let change = policy_change(&paths, kind, config::StorePolicy { unlock: UnlockMode::Session, hours: 8 })
+            .unwrap()
+            .unwrap();
         change.stage(&paths, b"new test ciphertext").unwrap();
         assert!(load(&paths, kind).unwrap().is_none());
         drop(crate::session::StoreLock::acquire(&paths).unwrap());
@@ -415,9 +429,8 @@ mod tests {
             assert!(load(&paths, kind).unwrap().unwrap().needs_policy_check());
         }
 
-        let recovered: config::Config = serde_json::from_str(
-            r#"{"bitwarden":{"unlock":"every"},"ente":{"unlock":"time"}}"#,
-        ).unwrap();
+        let recovered: config::Config =
+            serde_json::from_str(r#"{"bitwarden":{"unlock":"every"},"ente":{"unlock":"time"}}"#).unwrap();
         reconcile(&paths, Kind::Bitwarden, config::StorePolicy { unlock: UnlockMode::Session, hours: 8 }).unwrap();
         assert!(load(&paths, Kind::Bitwarden).unwrap().is_none());
         reconcile(&paths, Kind::Ente, recovered.ente).unwrap();

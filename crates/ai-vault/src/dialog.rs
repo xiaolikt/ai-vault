@@ -53,9 +53,7 @@ fn wait_for_dialog(child: &mut std::process::Child, cancel: Option<&AtomicBool>)
 pub fn has_display() -> bool {
     #[cfg(target_os = "linux")]
     {
-        return ["DISPLAY", "WAYLAND_DISPLAY"]
-            .iter()
-            .any(|name| env::var_os(name).is_some_and(|v| !v.is_empty()));
+        ["DISPLAY", "WAYLAND_DISPLAY"].iter().any(|name| env::var_os(name).is_some_and(|v| !v.is_empty()))
     }
     // macOS always has a window server for an interactive user.
     #[cfg(target_os = "macos")]
@@ -111,11 +109,10 @@ mod mac {
     }
 
     fn failed(out: &Out) -> bool {
-        !out.spawned
-            || {
-                let e = out.stderr.to_lowercase();
-                e.contains("not allowed") || e.contains("application isn")
-            }
+        !out.spawned || {
+            let e = out.stderr.to_lowercase();
+            e.contains("not allowed") || e.contains("application isn")
+        }
     }
 
     pub fn prompt_secret(title: &str, label: &str) -> Answer<String> {
@@ -133,13 +130,7 @@ mod mac {
         if !out.stdout.contains("text returned:") {
             return Answer::Cancelled;
         }
-        let value = out
-            .stdout
-            .split("text returned:")
-            .nth(1)
-            .unwrap_or("")
-            .trim()
-            .to_string();
+        let value = out.stdout.split("text returned:").nth(1).unwrap_or("").trim().to_string();
         if value.is_empty() {
             Answer::Cancelled
         } else {
@@ -156,12 +147,20 @@ mod mac {
             quote(label), quote(title), crate::i18n::tr("Cancel", "取消"), DIALOG_SECONDS
         );
         let Ok(mut child) = Command::new("osascript")
-            .args(["-e", &script]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
-        else { return Answer::NoUi };
+            .args(["-e", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        else {
+            return Answer::NoUi;
+        };
         if !super::wait_for_dialog(&mut child, Some(cancel)) {
             return Answer::Cancelled;
         }
-        let Ok(output) = child.wait_with_output() else { return Answer::NoUi };
+        let Ok(output) = child.wait_with_output() else {
+            return Answer::NoUi;
+        };
         if !output.status.success() {
             return if String::from_utf8_lossy(&output.stderr).contains("(-128)") {
                 Answer::Cancelled
@@ -170,7 +169,11 @@ mod mac {
             };
         }
         let password = String::from_utf8_lossy(&output.stdout).trim_end_matches(['\r', '\n']).to_string();
-        if password.is_empty() { Answer::Cancelled } else { Answer::Value(password) }
+        if password.is_empty() {
+            Answer::Cancelled
+        } else {
+            Answer::Value(password)
+        }
     }
 
     pub fn prompt_text(title: &str, label: &str) -> Answer<String> {
@@ -188,14 +191,7 @@ mod mac {
         if !out.stdout.contains("text returned:") {
             return Answer::Cancelled;
         }
-        Answer::Value(
-            out.stdout
-                .split("text returned:")
-                .nth(1)
-                .unwrap_or("")
-                .trim()
-                .to_string(),
-        )
+        Answer::Value(out.stdout.split("text returned:").nth(1).unwrap_or("").trim().to_string())
     }
 
     pub fn confirm(title: &str, message: &str) -> Answer<bool> {
@@ -368,17 +364,19 @@ mod win {
 
     /// Ask the dialog program. `Ok(None)` means it could not run or reported no
     /// screen: the caller decides what to do instead.
-    fn ask(kind: Kind, w: &Words, mask: bool, reveal: bool, cancel: Option<&AtomicBool>) -> Option<super::Answer<String>> {
+    fn ask(
+        kind: Kind,
+        w: &Words,
+        mask: bool,
+        reveal: bool,
+        cancel: Option<&AtomicBool>,
+    ) -> Option<super::Answer<String>> {
+        use super::Answer;
         use std::io::{Read, Write};
         use std::process::{Command, Stdio};
-        use super::Answer;
         let program = program()?;
-        let mut child = Command::new(&program)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .ok()?;
+        let mut child =
+            Command::new(&program).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
         let body = request(kind, w, mask, reveal);
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(body.as_bytes());
@@ -536,12 +534,7 @@ struct Zenity {
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn zenity(args: &[String]) -> Zenity {
-    match Command::new("zenity")
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
+    match Command::new("zenity").args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).output()
     {
         Ok(out) => Zenity {
             spawned: true,
@@ -583,12 +576,7 @@ fn display_reachable() -> bool {
     if env::var_os("DISPLAY").is_none_or(|v| v.is_empty()) {
         return false;
     }
-    match Command::new("xdpyinfo")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-    {
+    match Command::new("xdpyinfo").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status() {
         Ok(status) => status.success(),
         // If the probe itself cannot run, do not turn a normal cancel into a
         // second prompt.
@@ -613,24 +601,27 @@ fn failed_to_open(z: &Zenity) -> bool {
         return !display_reachable();
     }
     let lower = z.stderr.to_lowercase();
-    if lower.contains("cannot open display") || lower.contains("unable to open") || lower.contains("unable to init")
-        || lower.contains("failed to open") || lower.contains("failed to init")
+    if lower.contains("cannot open display")
+        || lower.contains("unable to open")
+        || lower.contains("unable to init")
+        || lower.contains("failed to open")
+        || lower.contains("failed to init")
     {
         return true;
     }
-    z.stderr
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .any(|line| !is_gtk_diagnostic(line))
+    z.stderr.lines().map(str::trim).filter(|line| !line.is_empty()).any(|line| !is_gtk_diagnostic(line))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn is_gtk_diagnostic(line: &str) -> bool {
     // (zenity:1234): Gtk-WARNING **: ...
     let line = line.trim_start_matches('*');
-    let Some(rest) = line.strip_prefix('(') else { return false };
-    let Some((program, rest)) = rest.split_once(')') else { return false };
+    let Some(rest) = line.strip_prefix('(') else {
+        return false;
+    };
+    let Some((program, rest)) = rest.split_once(')') else {
+        return false;
+    };
     if !program.contains(':') {
         return false;
     }
@@ -642,10 +633,8 @@ fn is_gtk_diagnostic(line: &str) -> bool {
 /// no control characters. A name or reason that carries newlines could
 /// otherwise forge a second message inside the confirm dialog.
 pub fn for_dialog(value: &str, max: usize) -> String {
-    let flat: String = value
-        .chars()
-        .map(|c| if c.is_control() || c == '\u{2028}' || c == '\u{2029}' { ' ' } else { c })
-        .collect();
+    let flat: String =
+        value.chars().map(|c| if c.is_control() || c == '\u{2028}' || c == '\u{2029}' { ' ' } else { c }).collect();
     let mut out = String::with_capacity(flat.len());
     let mut last_space = false;
     for c in flat.chars() {
@@ -694,12 +683,7 @@ fn prompt_secret_zenity(title: &str, label: &str) -> Answer<String> {
     if !has_display() {
         return Answer::NoUi;
     }
-    let z = zenity(&[
-        arg("--password"),
-        arg(format!("--title={title} — {label}")),
-        arg("--width=420"),
-        timeout_arg(),
-    ]);
+    let z = zenity(&[arg("--password"), arg(format!("--title={title} — {label}")), arg("--width=420"), timeout_arg()]);
     if failed_to_open(&z) {
         return Answer::NoUi;
     }

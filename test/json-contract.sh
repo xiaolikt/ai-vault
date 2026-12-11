@@ -104,6 +104,7 @@ echo "== settings and mode (the shapes that broke) =="
 check_json "settings --json (all)" 0 "$BIN" settings --token "$TOKEN" --json
 check_json "settings KEY --json" 0 "$BIN" settings vault.unlock --token "$TOKEN" --json
 check_json "settings KEY VAL --json" 0 bash -c "printf '%s\n' '$PW' | '$BIN' settings bitwarden.import never --password-stdin --token '$TOKEN' --json"
+check_json "settings bitwarden.confirm false --json" 0 bash -c "printf '%s\n' '$PW' | '$BIN' settings bitwarden.confirm false --password-stdin --token '$TOKEN' --json"
 check_json "mode --json (get)" 0 "$BIN" mode --token "$TOKEN" --json
 check_json "mode set --json" 0 bash -c "printf '%s\n' '$PW' | '$BIN' mode set time --hours 6 --password-stdin --token '$TOKEN' --json"
 # Both must carry the same keys: the extension reads one shape for either.

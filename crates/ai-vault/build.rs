@@ -9,7 +9,7 @@
 //! has no way to ask for a password, so the build stops and says why. Other
 //! targets emit nothing at all.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
@@ -21,7 +21,9 @@ fn main() {
     }
 
     let source = PathBuf::from("windows").join("dialog.cs");
-    let Some(out_dir) = std::env::var_os("OUT_DIR") else { return };
+    let Some(out_dir) = std::env::var_os("OUT_DIR") else {
+        return;
+    };
     // OUT_DIR is <target>/<profile>/build/<pkg>-<hash>/out: four levels up is
     // <target>/<profile>, the directory the binaries go in, which is where the
     // CLI looks for it. (Nth is counted from zero, "out" being the first.)
@@ -54,7 +56,7 @@ fn main() {
     }
 }
 
-fn compile(source: &PathBuf, output: &PathBuf) -> Result<(), String> {
+fn compile(source: &Path, output: &Path) -> Result<(), String> {
     let csc = std::env::var_os("CSC")
         .map(PathBuf::from)
         .or_else(|| {

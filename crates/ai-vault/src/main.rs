@@ -7,7 +7,6 @@
 //! token back on every later call.
 
 mod audit;
-mod sealed;
 mod cli;
 mod config;
 mod crypto;
@@ -16,6 +15,7 @@ mod i18n;
 mod import;
 mod paths;
 mod perms;
+mod sealed;
 mod session;
 mod store;
 

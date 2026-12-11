@@ -7,7 +7,6 @@ use crate::store::{Draft, Field, ItemType, Source};
 
 const MAX_NAME: usize = 200;
 
-
 fn sanitized_name(raw: &str) -> String {
     let cleaned = raw.replace(['\r', '\n'], " ");
     let cleaned = cleaned.trim();
@@ -40,7 +39,9 @@ pub fn from_bitwarden(raw: &Value) -> Result<Vec<Draft>, String> {
 
     let mut drafts: Vec<Draft> = Vec::new();
     for item in items {
-        let Some(rec) = item.as_object() else { continue };
+        let Some(rec) = item.as_object() else {
+            continue;
+        };
         let kind = ItemType::from_code(rec.get("type").and_then(Value::as_u64).unwrap_or(1) as u8)
             .ok_or_else(|| format!("unsupported item type {}", rec.get("type").and_then(Value::as_u64).unwrap_or(0)))?;
         let source = rec
@@ -117,11 +118,13 @@ pub fn from_bitwarden(raw: &Value) -> Result<Vec<Draft>, String> {
     }
 
     drafts.sort_by(|a, b| {
-        a.name
-            .to_lowercase()
-            .cmp(&b.name.to_lowercase())
-            .then_with(|| a.r#type.cmp(&b.r#type))
-            .then_with(|| a.username.clone().unwrap_or_default().to_lowercase().cmp(&b.username.clone().unwrap_or_default().to_lowercase()))
+        a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.r#type.cmp(&b.r#type)).then_with(|| {
+            a.username
+                .clone()
+                .unwrap_or_default()
+                .to_lowercase()
+                .cmp(&b.username.clone().unwrap_or_default().to_lowercase())
+        })
     });
     let mut seen: std::collections::HashMap<(String, ItemType), usize> = std::collections::HashMap::new();
     for item in &mut drafts {

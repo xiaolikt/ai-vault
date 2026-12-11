@@ -588,7 +588,13 @@ async function confirmAction(
 	title: string,
 	message: string,
 	signal?: AbortSignal,
+	force = false,
 ): Promise<boolean> {
+	if (!force) {
+		const settings = await getSettingsSafe(signal);
+		if (signal?.aborted) throw new Error("Cancelled.");
+		if (!settings.bitwarden.confirm) return true;
+	}
 	const ok = await confirmWindow(ctx, title, message, signal);
 	if (signal?.aborted) throw new Error("Cancelled.");
 	return ok;
@@ -895,7 +901,7 @@ async function approveItem(
 	const item = await resolveItem(st, session, itemRef, signal);
 	const name = item.name || "?";
 	const user = item.username ? ` (user: ${item.username})` : "";
-	const ok = await confirmAction(ctx, title, `Item:   ${name}${user}\nField:  ${field}\n${detail}\n\nAllow?`, signal);
+	const ok = await confirmAction(ctx, title, `Item:   ${name}${user}\nField:  ${field}\n${detail}\n\nAllow?`, signal, event === "reveal");
 	if (!ok) {
 		await auditEvent(event, `deny item="${name}" field=${field}`, st.sessionLabel);
 		return undefined;
@@ -1374,7 +1380,7 @@ export function registerBitwarden(pi: ExtensionAPI, st: BwState, ompHost: boolea
 			description:
 				"Fetch a Bitwarden secret and inject it as an environment variable into bash tool commands. " +
 				"The VALUE IS NEVER SHOWN to you nor stored in the conversation; reference it as $VAR in later bash commands. " +
-				"Requires user confirmation per injection. Use when a command needs a credential (API token, docker login, git push, ...). " +
+				"Requires user confirmation per injection when bitwarden.confirm is on (the default). Use when a command needs a credential (API token, docker login, git push, ...). " +
 				"Browser filling: agent-browser fill @ref \"$VAR\" types it into a form without the value entering the conversation. " +
 				"Prefer this over bw_reveal. field: 'password' (default) | 'totp' (seed) | 'code' (rotating TOTP code) | 'notes' | 'field:<customFieldName>'.",
 			promptSnippet: "Pass a Bitwarden secret to bash via env var (value hidden from model)",
@@ -1446,7 +1452,7 @@ export function registerBitwarden(pi: ExtensionAPI, st: BwState, ompHost: boolea
 		label: "Bitwarden run",
 		description:
 			"Run a shell command with a Bitwarden secret in its environment as $VAULT_SECRET (or a chosen env name). " +
-			"The value never enters the conversation; stdout/stderr are scrubbed. Requires confirmation per call. " +
+			"The value never enters the conversation; stdout/stderr are scrubbed. Confirmation follows bitwarden.confirm (default on). " +
 			"Use this on OMP (where bw_inject is unavailable) or when the secret should live for exactly one command. " +
 			"field: 'password' (default) | 'totp' (seed) | 'code' (rotating TOTP) | 'notes' | 'field:<customFieldName>'.",
 		promptSnippet: "Run one command with a Bitwarden secret in its env (value hidden)",
@@ -1520,7 +1526,7 @@ export function registerBitwarden(pi: ExtensionAPI, st: BwState, ompHost: boolea
 		description:
 			"Copy a Bitwarden secret to the system clipboard; " +
 			CLIPBOARD_CLEAR_TEXT +
-			". The value never enters the conversation. Requires user confirmation. " +
+			". The value never enters the conversation. Confirmation follows bitwarden.confirm (default on). " +
 			"field: 'password' (default) | 'totp' (seed) | 'code' (rotating TOTP code) | 'notes' | 'field:<customFieldName>'.",
 		promptSnippet: "Copy a Bitwarden secret to clipboard (auto-clear)",
 		parameters: bwSecretParams,

@@ -66,6 +66,10 @@ omp plugin install npm:pi-ai-vault  # omp，同一个包
 | `always` | 命中直接导入并返回，不开窗口 |
 | `never` | 只读一次，永不写入本地库 |
 
+`bitwarden.import = always` 不会关掉 `bw_run` / `bw_inject` / `bw_clipboard`
+每次使用前的 `Allow`。要关这个窗口，用 `/vault settings bitwarden.confirm false`
+（需要主密码）；`bw_reveal` 仍然每次确认。本地库锁着、读不到策略时也会继续弹窗。
+
 所以默认情况下 **只有你同意导入的密码才会进 ai-vault**。Bitwarden 自己的主密码请求频率也有单独设置（`bitwarden.unlock`：`never` / `time`），用 `/vault settings` 查看和修改。
 
 ## Ente

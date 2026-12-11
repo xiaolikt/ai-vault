@@ -50,6 +50,28 @@ test("one machine-wide store, reported by /vault status", async () => {
 	assert.match(notes.at(-1).message, new RegExp(process.env.AI_VAULT_DIR.replace(/[.\\/]/g, "\\$&")));
 });
 
+test("bitwarden.confirm=false skips the direct Allow window; turning it on restores it", async () => {
+	const b = bind(aiVault, true);
+	const ctx = makeCtx().ctx;
+	answers.master(dir, PW);
+	await b.cmd("unlock", ctx);
+
+	const off = setSetting("bitwarden.confirm", "false", { password: PW });
+	assert.equal(off.status, 0, off.stderr);
+	answers.master(dir, "testmaster");
+	const before = prompts("--question");
+	const ran = await b.tool("bw_run", { item: "TestService", command: "true" }, ctx);
+	assert.equal(ran.isError, undefined, textOf(ran));
+	assert.equal(prompts("--question"), before, "bitwarden.confirm=false still opened Allow");
+
+	const on = setSetting("bitwarden.confirm", "true", { password: PW });
+	assert.equal(on.status, 0, on.stderr);
+	answers.deny(dir, false);
+	await b.tool("bw_run", { item: "TestService", command: "true" }, ctx);
+	assert.equal(prompts("--question"), before + 1, "turning confirmation back on did not restore Allow");
+	await b.cmd("lock", ctx);
+});
+
 test("add stores an entry without a password in the tool call", async () => {
 	const b = bind(aiVault, true);
 	const ctx = makeCtx().ctx;

@@ -81,7 +81,6 @@ pub enum SessionKind {
     Every,
 }
 
-
 /// Who signs a session file: the host process's in-memory secret, or the
 /// store's wrap key when a human runs `ai-vault` by hand.
 pub enum Signer {
@@ -102,7 +101,8 @@ impl Signer {
         let key = match self {
             Signer::Host(k) | Signer::Wrap(k) => k.as_str(),
         };
-        let mut hasher = <Hmac<sha2::Sha256> as Mac>::new_from_slice(key.as_bytes()).expect("HMAC takes any key length");
+        let mut hasher =
+            <Hmac<sha2::Sha256> as Mac>::new_from_slice(key.as_bytes()).expect("HMAC takes any key length");
         hasher.update(body);
         hasher.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect()
     }
@@ -122,7 +122,13 @@ fn mac_body(session: &Session, legacy: bool) -> Vec<u8> {
 }
 
 impl Session {
-    pub fn new(requester: &str, idle_ms: i64, expires_at: Option<i64>, store: &crypto::StoreFile, key: &[u8; 32]) -> Self {
+    pub fn new(
+        requester: &str,
+        idle_ms: i64,
+        expires_at: Option<i64>,
+        store: &crypto::StoreFile,
+        key: &[u8; 32],
+    ) -> Self {
         let now = now_ms();
         Session {
             token: crate::store::random_id() + &crate::store::random_id(),
@@ -178,7 +184,9 @@ impl Session {
     /// True when the file was written by whoever it says signed it, checked
     /// with *that* key — never whichever one happens to be in the environment.
     pub fn verifies(&self, host_secret: Option<&str>, wrap_key: Option<&str>) -> bool {
-        let Some(mac) = self.mac.as_deref() else { return false };
+        let Some(mac) = self.mac.as_deref() else {
+            return false;
+        };
         let keys = match self.signed_by.as_deref() {
             Some("host") => [host_secret, None],
             Some("wrap") => [wrap_key, None],
@@ -189,8 +197,7 @@ impl Session {
             let signer = Signer::Host(key.to_string());
             let verifies = |legacy| {
                 let expected = signer.hmac(&mac_body(self, legacy));
-                expected.len() == mac.len()
-                    && expected.bytes().zip(mac.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0
+                expected.len() == mac.len() && expected.bytes().zip(mac.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0
             };
             verifies(false) || (self.kind == SessionKind::Normal && self.epoch.is_none() && verifies(true))
         })
@@ -228,10 +235,7 @@ impl Session {
     }
 
     pub fn grant(&self, name: &str, now: i64) -> Option<i64> {
-        self.grants
-            .get(&name.to_lowercase())
-            .copied()
-            .filter(|until| *until > now)
+        self.grants.get(&name.to_lowercase()).copied().filter(|until| *until > now)
     }
 
     pub fn save(&self, paths: &Paths, signer: &Signer) -> Result<(), String> {
@@ -256,8 +260,8 @@ pub fn load(paths: &Paths, token: &str, host_secret: Option<&str>, wrap_key: Opt
         }
         Err(e) => return Err(format!("cannot read session {}: {e}", path.display())),
     };
-    let session: Session = serde_json::from_str(&text)
-        .map_err(|_| "session token is corrupt — unlock again".to_string())?;
+    let session: Session =
+        serde_json::from_str(&text).map_err(|_| "session token is corrupt — unlock again".to_string())?;
     let now = now_ms();
     if session.expired(now) {
         let _ = fs::remove_file(&path);
@@ -308,10 +312,17 @@ pub fn find_live(
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
-            let Ok(text) = fs::read_to_string(&path) else { continue };
-            let Ok(session) = serde_json::from_str::<Session>(&text) else { continue };
-            if session.store_id != current || session.expired(now) || session.kind != SessionKind::Normal
-                || session.mac.is_none() || path != paths.session_file(&session.token)
+            let Ok(text) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(session) = serde_json::from_str::<Session>(&text) else {
+                continue;
+            };
+            if session.store_id != current
+                || session.expired(now)
+                || session.kind != SessionKind::Normal
+                || session.mac.is_none()
+                || path != paths.session_file(&session.token)
                 || session.kdf.is_some_and(|kdf| kdf != store.kdf())
             {
                 continue;
@@ -319,7 +330,7 @@ pub fn find_live(
             if !session.verifies(keys.0.as_deref(), keys.1.as_deref()) {
                 continue;
             }
-            let newer = best.as_ref().map_or(true, |b| session.last_active > b.last_active);
+            let newer = best.as_ref().is_none_or(|b| session.last_active > b.last_active);
             if newer && usable(&session) {
                 best = Some(session);
             }
@@ -395,7 +406,8 @@ fn sweep_sessions(paths: &Paths, current: Option<&str>) -> usize {
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
-            let dead = match fs::read_to_string(&path).ok().and_then(|text| serde_json::from_str::<Session>(&text).ok()) {
+            let dead = match fs::read_to_string(&path).ok().and_then(|text| serde_json::from_str::<Session>(&text).ok())
+            {
                 // Unparseable junk opens nothing; drop it.
                 None => true,
                 // Only this store's files are ours to judge. Another store's
@@ -478,6 +490,7 @@ impl StoreLock {
         let path = paths.store_lock();
         let file = fs::OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(&path)
@@ -517,6 +530,7 @@ impl PromptLock {
         let path = paths.dir.join("prompt.lock");
         let file = fs::OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(&path)

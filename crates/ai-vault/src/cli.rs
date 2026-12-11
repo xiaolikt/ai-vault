@@ -8,15 +8,15 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 use serde_json::json;
 
-use crate::sealed::{self, Kind};
 use crate::config::{self, ImportPolicy, UnlockMode, UnlockPolicy};
 use crate::crypto::{self, Kdf};
 use crate::dialog::{self, Answer};
 use crate::i18n::{tr, tr_owned};
 use crate::import;
 use crate::paths::{Paths, GRANT_MS_DEFAULT, GRANT_MS_MAX, IDLE_MS_DEFAULT};
+use crate::sealed::{self, Kind};
 use crate::session::{self, Session, StoreLock};
-use crate::store::{Draft, Item, ItemType, self};
+use crate::store::{self, Draft, Item, ItemType};
 use crate::{audit, store::ItemSummary};
 
 #[derive(Parser, Debug)]
@@ -75,7 +75,8 @@ enum Cmd {
     /// Show or change machine-wide settings
     Settings {
         /// Dotted key (vault.unlock, vault.hours, vault.confirm,
-        /// bitwarden.unlock, bitwarden.hours, bitwarden.import, ente.*); omit
+        /// bitwarden.unlock, bitwarden.hours, bitwarden.import,
+        /// bitwarden.confirm, ente.*); omit
         /// to print everything
         key: Option<String>,
         /// New value; omit to print the current one
@@ -352,11 +353,7 @@ fn migrate_legacy(paths: &Paths) {
     if legacy.join("audit.log").exists() && !paths.audit().exists() {
         let _ = std::fs::copy(legacy.join("audit.log"), paths.audit());
     }
-    eprintln!(
-        "ai-vault: 已把共享库从 {} 复制到 {}（旧文件保留）",
-        legacy.display(),
-        paths.dir.display()
-    );
+    eprintln!("ai-vault: 已把共享库从 {} 复制到 {}（旧文件保留）", legacy.display(), paths.dir.display());
 }
 
 fn dispatch(cmd: Cmd, paths: &Paths, json: bool) -> Outcome {
@@ -369,9 +366,7 @@ fn dispatch(cmd: Cmd, paths: &Paths, json: bool) -> Outcome {
         }
         Cmd::Rekey { password_stdin } => rekey(paths, &out, password_stdin),
         Cmd::Doctor => doctor(paths, &out),
-        Cmd::Init { password_stdin, requester, idle_min } => {
-            init(paths, &out, password_stdin, &requester, idle_min)
-        }
+        Cmd::Init { password_stdin, requester, idle_min } => init(paths, &out, password_stdin, &requester, idle_min),
         Cmd::Unlock { password_stdin, requester, idle_min } => {
             unlock(paths, &out, password_stdin, &requester, idle_min)
         }
@@ -391,12 +386,17 @@ fn dispatch(cmd: Cmd, paths: &Paths, json: bool) -> Outcome {
         Cmd::Get { name, token, reason, answer_stdin, approval } => {
             get(paths, &out, token, &name, reason.as_deref(), answer_stdin, approval)
         }
-        Cmd::Add { name, r#type, username, uri, notes, fields, secrets, password_stdin, yes, token } => {
-            add(paths, &out, token, AddRequest { name, r#type, username, uri, notes, fields, secrets, password_stdin, yes })
-        }
+        Cmd::Add { name, r#type, username, uri, notes, fields, secrets, password_stdin, yes, token } => add(
+            paths,
+            &out,
+            token,
+            AddRequest { name, r#type, username, uri, notes, fields, secrets, password_stdin, yes },
+        ),
         Cmd::Save { token, file, yes } => save(paths, &out, token, file, yes),
         Cmd::Remove { name, yes, token } => remove(paths, &out, token, &name, yes),
-        Cmd::Grant { name, minutes, password_stdin, token } => grant(paths, &out, token, &name, minutes, password_stdin),
+        Cmd::Grant { name, minutes, password_stdin, token } => {
+            grant(paths, &out, token, &name, minutes, password_stdin)
+        }
         Cmd::Revoke { name, all, token } => revoke(paths, &out, token, name.as_deref(), all),
         Cmd::Audit { n } => audit_entries(paths, &out, n),
         Cmd::Import { file, yes, token } => import_file(paths, &out, token, &file, yes),
@@ -504,18 +504,13 @@ fn read_password() -> Result<String, Fault> {
 
 fn read_line() -> Result<String, Fault> {
     let mut line = String::new();
-    io::stdin()
-        .lock()
-        .read_line(&mut line)
-        .map_err(|e| Fault::Error(format!("cannot read stdin: {e}")))?;
+    io::stdin().lock().read_line(&mut line).map_err(|e| Fault::Error(format!("cannot read stdin: {e}")))?;
     Ok(line)
 }
 
 fn read_stdin_text() -> Result<String, Fault> {
     let mut text = String::new();
-    io::stdin()
-        .read_to_string(&mut text)
-        .map_err(|e| Fault::Error(format!("cannot read stdin: {e}")))?;
+    io::stdin().read_to_string(&mut text).map_err(|e| Fault::Error(format!("cannot read stdin: {e}")))?;
     Ok(text)
 }
 
@@ -531,8 +526,7 @@ fn approval_ok(secret: &str, token: &str, entry: &str, answer: bool, hex_mac: &s
     };
     hasher.update(message.as_bytes());
     let expected: String = hasher.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect();
-    expected.len() == hex_mac.len()
-        && expected.bytes().zip(hex_mac.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0
+    expected.len() == hex_mac.len() && expected.bytes().zip(hex_mac.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0
 }
 
 fn read_approval() -> Result<bool, Fault> {
@@ -550,23 +544,28 @@ fn read_approval() -> Result<bool, Fault> {
 /// told that a window is already open.
 fn acquire_prompt_lock(paths: &Paths) -> Result<session::PromptLock, Fault> {
     session::PromptLock::try_acquire(paths)?.ok_or_else(|| {
-        Fault::Error(tr(
-            "another password window is already open for this store — answer it, or close it, and try again",
-            "这个库已经有一个密码窗口开着——先处理它，再重试",
-        ).into())
+        Fault::Error(
+            tr(
+                "another password window is already open for this store — answer it, or close it, and try again",
+                "这个库已经有一个密码窗口开着——先处理它，再重试",
+            )
+            .into(),
+        )
     })
 }
 
 fn hold_prompt_lock(paths: &Paths, out: &Out) -> Outcome {
     let _window = acquire_prompt_lock(paths)?;
     out.value(json!({ "ok": true }), || "ready".into());
-    io::copy(&mut io::stdin().lock(), &mut io::sink())
-        .map_err(|e| Fault::Error(format!("cannot read stdin: {e}")))?;
+    io::copy(&mut io::stdin().lock(), &mut io::sink()).map_err(|e| Fault::Error(format!("cannot read stdin: {e}")))?;
     Ok(())
 }
 
 fn prompt_password(paths: &Paths, out: &Out, every: bool, init: bool) -> Outcome {
-    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
     if !out.json || !is_host() {
         return Err(Fault::Usage("prompt-password is for a host using --json and a control pipe".into()));
     }
@@ -594,10 +593,8 @@ fn prompt_password(paths: &Paths, out: &Out, every: bool, init: bool) -> Outcome
             tr("at least 8 characters", "至少 8 位"),
         )?;
         check_master_password(&first)?;
-        let again = ask(
-            tr("ai-vault · confirm master password", "ai-vault · 确认主密码"),
-            tr("type it again", "再输入一次"),
-        )?;
+        let again =
+            ask(tr("ai-vault · confirm master password", "ai-vault · 确认主密码"), tr("type it again", "再输入一次"))?;
         if again != first {
             return Err(Fault::Denied("the two passwords do not match".into()));
         }
@@ -648,11 +645,11 @@ fn items_with(session: &Session, store: &crypto::StoreFile) -> Result<Vec<Item>,
 }
 
 fn payload_with(session: &Session, store: &crypto::StoreFile) -> Result<crypto::Payload, Fault> {
-    let key = session
-        .key()
-        .ok_or_else(|| Fault::Auth("session token has no usable key — unlock again".into()))?;
+    let key = session.key().ok_or_else(|| Fault::Auth("session token has no usable key — unlock again".into()))?;
     let payload = crypto::open_with_key(store, &key).map_err(|e| match e {
-        crypto::OpenError::WrongPassword => Fault::Auth("the store does not open with this session — unlock again".into()),
+        crypto::OpenError::WrongPassword => {
+            Fault::Auth("the store does not open with this session — unlock again".into())
+        }
         crypto::OpenError::Broken(message) => Fault::Error(message),
     })?;
     let valid_kind = match payload.config.unlock.mode {
@@ -680,9 +677,7 @@ fn config_write(
     if payload.config != *previous {
         return Err(Fault::Error("vault settings changed during this call — try again".into()));
     }
-    let key = session
-        .key()
-        .ok_or_else(|| Fault::Auth("session token has no usable key — unlock again".into()))?;
+    let key = session.key().ok_or_else(|| Fault::Auth("session token has no usable key — unlock again".into()))?;
     let change = if let Some(kind) = provider {
         let old = provider_policy(previous, kind);
         let new = provider_policy(config, kind);
@@ -707,11 +702,22 @@ fn config_write(
     Ok(())
 }
 
-fn write_config(paths: &Paths, store: &crypto::StoreFile, key: &[u8; 32], items: &[Item], config: &config::Config) -> Result<(), String> {
+fn write_config(
+    paths: &Paths,
+    store: &crypto::StoreFile,
+    key: &[u8; 32],
+    items: &[Item],
+    config: &config::Config,
+) -> Result<(), String> {
     crypto::write_atomic(&paths.store(), &encode_config(store, key, items, config)?)
 }
 
-fn encode_config(store: &crypto::StoreFile, key: &[u8; 32], items: &[Item], config: &config::Config) -> Result<Vec<u8>, String> {
+fn encode_config(
+    store: &crypto::StoreFile,
+    key: &[u8; 32],
+    items: &[Item],
+    config: &config::Config,
+) -> Result<Vec<u8>, String> {
     let salt = crypto::hex_to_bytes(&store.salt).ok_or_else(|| "vault salt is corrupt".to_string())?;
     let mut sealed = crypto::seal(&salt, store.kdf(), key, items, config)?;
     sealed.salt.clone_from(&store.salt);
@@ -787,16 +793,16 @@ fn load_session_for(paths: &Paths, token: Option<&str>, requester: Option<&str>)
             let _guard = StoreLock::acquire(paths)?;
             let current = open_store(paths)?;
             let (host, wrap) = signing_keys(paths);
-            let source = session::load(paths, &existing.token, host.as_deref(), wrap.as_deref())
-                .map_err(Fault::Auth)?;
+            let source =
+                session::load(paths, &existing.token, host.as_deref(), wrap.as_deref()).map_err(Fault::Auth)?;
             if payload_with(&source, &current)?.config.unlock.mode != UnlockMode::Time {
                 return Err(Fault::Auth("the vault unlock policy changed — unlock again".into()));
             }
             let key = source.key().ok_or_else(|| Fault::Auth("session has no usable key".into()))?;
-            let signer = source.resigner(host, wrap)
-                .ok_or_else(|| Fault::Auth("session has no usable signer".into()))?;
-            let mut own = Session::new(requester, source.idle_ms, source.expires_at, &current, &key)
-                .with_epoch(source.epoch);
+            let signer =
+                source.resigner(host, wrap).ok_or_else(|| Fault::Auth("session has no usable signer".into()))?;
+            let mut own =
+                Session::new(requester, source.idle_ms, source.expires_at, &current, &key).with_epoch(source.epoch);
             own.sign(&signer);
             own.save(paths, &signer)?;
             return Ok(own);
@@ -832,7 +838,8 @@ fn load_session_for(paths: &Paths, token: Option<&str>, requester: Option<&str>)
         }
         audit::append(&paths.audit(), "every", "unlock", None, Some("every"));
         return Ok(Session::new(requester.unwrap_or("every"), 0, None, &store, &key)
-            .with_kind(session::SessionKind::Every).with_epoch(payload.config.session_epoch));
+            .with_kind(session::SessionKind::Every)
+            .with_epoch(payload.config.session_epoch));
     }
     Err(Fault::Auth("vault is locked (no session token) — unlock first".into()))
 }
@@ -878,19 +885,19 @@ where
     // Resolve the signer before changing fields covered by a legacy MAC.
     let signer = if current.kind == session::SessionKind::Normal {
         let (host, wrap) = signing_keys(paths);
-        Some(current.resigner(host, wrap)
-            .ok_or_else(|| Fault::Auth("session has no usable signer — unlock again".into()))?)
+        Some(
+            current
+                .resigner(host, wrap)
+                .ok_or_else(|| Fault::Auth("session has no usable signer — unlock again".into()))?,
+        )
     } else {
         None
     };
     current.last_active = session::now_ms();
     current.prune_grants(current.last_active);
     let required = f(&mut current, &payload)?;
-    let saved = if let Some(signer) = signer {
-        current.save(paths, &signer)
-    } else {
-        session::save_auto(paths, &current)
-    };
+    let saved =
+        if let Some(signer) = signer { current.save(paths, &signer) } else { session::save_auto(paths, &current) };
     if required {
         saved?;
     }
@@ -912,9 +919,7 @@ where
     let mut payload = revalidate_session(paths, session, &store)?;
     let now = store::now_iso();
     f(&mut payload.items, &now)?;
-    let key = session
-        .key()
-        .ok_or_else(|| Fault::Auth("session token has no usable key — unlock again".into()))?;
+    let key = session.key().ok_or_else(|| Fault::Auth("session token has no usable key — unlock again".into()))?;
     write_config(paths, &store, &key, &payload.items, &payload.config)?;
     Ok(())
 }
@@ -929,7 +934,11 @@ fn rekey(paths: &Paths, out: &Out, password_stdin: bool) -> Outcome {
     let password = if password_stdin {
         read_password()?
     } else {
-        ask_password(paths, tr("ai-vault · upgrade key parameters", "ai-vault · 升级密钥参数"), tr("master password", "主密码"))?
+        ask_password(
+            paths,
+            tr("ai-vault · upgrade key parameters", "ai-vault · 升级密钥参数"),
+            tr("master password", "主密码"),
+        )?
     };
     let (_, old_key) = crypto::open_with_passphrase(&store, &password).map_err(|e| match e {
         crypto::OpenError::WrongPassword => Fault::Auth("wrong master password".into()),
@@ -950,7 +959,8 @@ fn rekey(paths: &Paths, out: &Out, password_stdin: bool) -> Outcome {
     let _ = session::delete_auto(paths);
     if payload.config.unlock.mode == UnlockMode::Never {
         let auto = Session::new("rekey", 0, None, &sealed, &new_key)
-            .with_kind(session::SessionKind::Auto).with_epoch(payload.config.session_epoch);
+            .with_kind(session::SessionKind::Auto)
+            .with_epoch(payload.config.session_epoch);
         session::save_auto(paths, &auto)?;
     }
     audit::append(&paths.audit(), "cli", "rekey", None, Some(&format!("N={}", kdf.n)));
@@ -984,9 +994,7 @@ fn doctor(paths: &Paths, out: &Out) -> Outcome {
 }
 
 fn which(program: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|paths| {
-        std::env::split_paths(&paths).any(|dir| dir.join(program).is_file())
-    })
+    std::env::var_os("PATH").is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(program).is_file()))
 }
 
 /// What a master password must be, and a word of advice on what it should be.
@@ -995,10 +1003,9 @@ fn which(program: &str) -> bool {
 fn check_master_password(password: &str) -> Result<(), Fault> {
     let length = password.chars().count();
     if length < 8 {
-        return Err(Fault::Usage(tr(
-            "the master password must be at least 8 characters",
-            "主密码至少需要 8 个字符",
-        ).to_string()));
+        return Err(Fault::Usage(
+            tr("the master password must be at least 8 characters", "主密码至少需要 8 个字符").to_string(),
+        ));
     }
     let classes = [
         password.chars().any(|c| c.is_ascii_lowercase()),
@@ -1024,10 +1031,7 @@ fn check_master_password(password: &str) -> Result<(), Fault> {
 
 fn init(paths: &Paths, out: &Out, password_stdin: bool, requester: &str, idle_min: Option<i64>) -> Outcome {
     if paths.store().exists() {
-        return Err(Fault::Error(format!(
-            "vault already initialized — {}",
-            paths.store().display()
-        )));
+        return Err(Fault::Error(format!("vault already initialized — {}", paths.store().display())));
     }
     let password = if password_stdin {
         read_password()?
@@ -1040,10 +1044,12 @@ fn init(paths: &Paths, out: &Out, password_stdin: bool, requester: &str, idle_mi
                 "请选一句足够长的口令，而不是一个单词：这一把钥匙保护库里所有密码。",
             ),
         )?;
-        if let Err(fault) = check_master_password(&first) {
-            return Err(fault);
-        }
-        let again = ask_password(paths, tr("ai-vault · confirm master password", "ai-vault · 确认主密码"), tr("type it again", "再输入一次"))?;
+        check_master_password(&first)?;
+        let again = ask_password(
+            paths,
+            tr("ai-vault · confirm master password", "ai-vault · 确认主密码"),
+            tr("type it again", "再输入一次"),
+        )?;
         if again != first {
             return Err(Fault::Denied("the two passwords do not match".into()));
         }
@@ -1103,7 +1109,11 @@ fn unlock(paths: &Paths, out: &Out, password_stdin: bool, requester: &str, idle_
     let password = if password_stdin {
         read_password()?
     } else {
-        ask_password(paths, tr("ai-vault · unlock", "ai-vault · 解锁"), tr("local store master password", "本地库主密码"))?
+        ask_password(
+            paths,
+            tr("ai-vault · unlock", "ai-vault · 解锁"),
+            tr("local store master password", "本地库主密码"),
+        )?
     };
     let (_, key) = crypto::open_with_passphrase(&store, &password).map_err(|e| match e {
         crypto::OpenError::WrongPassword => {
@@ -1182,6 +1192,7 @@ fn setting_key(raw: &str) -> Option<&'static str> {
         "bitwarden.unlock" | "bitwarden.mode" | "bw.unlock" | "bw.mode" => Some("bitwarden.unlock"),
         "bitwarden.hours" | "bw.hours" => Some("bitwarden.hours"),
         "bitwarden.import" | "bw.import" | "import" => Some("bitwarden.import"),
+        "bitwarden.confirm" | "bw.confirm" => Some("bitwarden.confirm"),
         "ente.unlock" | "ente.mode" => Some("ente.unlock"),
         "ente.hours" => Some("ente.hours"),
         _ => None,
@@ -1203,6 +1214,7 @@ fn settings_value(config: &config::Config, paths: &Paths) -> serde_json::Value {
             "unlock": config.bitwarden.store.unlock.as_str(),
             "hours": config.bitwarden.store.hours,
             "import": config.bitwarden.import.as_str(),
+            "confirm": config.bitwarden.confirm,
             "persisted": bw_saved.is_some(),
             "expiresAt": bw_saved.as_ref().and_then(|s| s.expires_at),
         },
@@ -1225,10 +1237,19 @@ fn settings_human(config: &config::Config, paths: &Paths) -> String {
             config.unlock.confirm,
             tr("   (a window per read while unlocked)", "   （解锁后每次读取弹确认窗）")
         ),
-        format!("{} {}", tr("vault machine-wide session:", "vault 机器级会话:"), if paths.auto_session().exists() { tr("yes (no password)", "有（免密）") } else { tr("no", "无") }),
+        format!(
+            "{} {}",
+            tr("vault machine-wide session:", "vault 机器级会话:"),
+            if paths.auto_session().exists() { tr("yes (no password)", "有（免密）") } else { tr("no", "无") }
+        ),
         format!("bitwarden.unlock: {}   (never | time)", config.bitwarden.store.unlock.as_str()),
         format!("bitwarden.hours: {}", config.bitwarden.store.hours),
         format!("bitwarden.import: {}   (ask | always | never)", config.bitwarden.import.as_str()),
+        format!(
+            "bitwarden.confirm: {}{}",
+            config.bitwarden.confirm,
+            tr("   (Allow before each direct secret use)", "   （每次直接使用密钥前弹 Allow）")
+        ),
         {
             let bw = match sealed::load(paths, Kind::Bitwarden).ok().flatten() {
                 Some(saved) => match saved.expires_at {
@@ -1244,7 +1265,11 @@ fn settings_human(config: &config::Config, paths: &Paths) -> String {
         },
         format!("ente.unlock: {}   (never | time)", config.ente.unlock.as_str()),
         format!("ente.hours: {}", config.ente.hours),
-        format!("{} {}", tr("ente persisted key:", "ente 已落盘的密钥:"), yes_no(sealed::load(paths, Kind::Ente).ok().flatten().is_some())),
+        format!(
+            "{} {}",
+            tr("ente persisted key:", "ente 已落盘的密钥:"),
+            yes_no(sealed::load(paths, Kind::Ente).ok().flatten().is_some())
+        ),
     ]
     .join("\n")
 }
@@ -1273,7 +1298,7 @@ fn settings(
     };
     let key = setting_key(raw_key).ok_or_else(|| {
         Fault::Usage(format!(
-            "unknown setting \"{raw_key}\" — vault.unlock, vault.hours, bitwarden.unlock, bitwarden.hours, bitwarden.import"
+            "unknown setting \"{raw_key}\" — vault.unlock, vault.hours, bitwarden.unlock, bitwarden.hours, bitwarden.import, bitwarden.confirm"
         ))
     })?;
 
@@ -1284,6 +1309,8 @@ fn settings(
             "vault.confirm" => config.unlock.confirm.to_string(),
             "bitwarden.unlock" => config.bitwarden.store.unlock.as_str().to_string(),
             "bitwarden.hours" => config.bitwarden.store.hours.to_string(),
+            "bitwarden.import" => config.bitwarden.import.as_str().to_string(),
+            "bitwarden.confirm" => config.bitwarden.confirm.to_string(),
             "ente.unlock" => config.ente.unlock.as_str().to_string(),
             "ente.hours" => config.ente.hours.to_string(),
             _ => config.bitwarden.import.as_str().to_string(),
@@ -1297,9 +1324,8 @@ fn settings(
             config = set_unlock_policy(paths, &session, &store, raw_value, hours, password_stdin)?;
         }
         "vault.hours" => {
-            let hours: i64 = raw_value
-                .parse()
-                .map_err(|_| Fault::Usage(format!("\"{raw_value}\" is not a number of hours")))?;
+            let hours: i64 =
+                raw_value.parse().map_err(|_| Fault::Usage(format!("\"{raw_value}\" is not a number of hours")))?;
             config.unlock.hours = hours.clamp(1, 24 * 90);
             config_write(paths, &session, &previous, &config, None)?;
         }
@@ -1313,7 +1339,12 @@ fn settings(
                     return Err(Fault::Usage(format!("\"{raw_value}\" is not true or false")));
                 };
             if !on {
-                verify_master(paths, &store, password_stdin, tr("turn off the per-read confirmation", "关闭每次读取的确认窗"))?;
+                verify_master(
+                    paths,
+                    &store,
+                    password_stdin,
+                    tr("turn off the per-read confirmation", "关闭每次读取的确认窗"),
+                )?;
             }
             config.unlock.confirm = on;
             config_write(paths, &session, &previous, &config, None)?;
@@ -1323,7 +1354,12 @@ fn settings(
             let mode = UnlockMode::parse_provider(raw_value)
                 .ok_or_else(|| Fault::Usage(format!("unknown mode \"{raw_value}\" — never or time (provider credentials are machine-wide, not per-session)")))?;
             // Keeping the bw session key on disk is a downgrade of its own.
-            verify_master(paths, &store, password_stdin, tr("keeping the Bitwarden session on disk", "把 Bitwarden 会话落盘"))?;
+            verify_master(
+                paths,
+                &store,
+                password_stdin,
+                tr("keeping the Bitwarden session on disk", "把 Bitwarden 会话落盘"),
+            )?;
             config.bitwarden.store.unlock = mode;
             if let Some(hours) = hours {
                 config.bitwarden.store.hours = hours.clamp(1, 24 * 90);
@@ -1331,9 +1367,8 @@ fn settings(
             config_write(paths, &session, &previous, &config, Some(Kind::Bitwarden))?;
         }
         "bitwarden.hours" => {
-            let hours: i64 = raw_value
-                .parse()
-                .map_err(|_| Fault::Usage(format!("\"{raw_value}\" is not a number of hours")))?;
+            let hours: i64 =
+                raw_value.parse().map_err(|_| Fault::Usage(format!("\"{raw_value}\" is not a number of hours")))?;
             config.bitwarden.store.hours = hours.clamp(1, 24 * 90);
             config_write(paths, &session, &previous, &config, Some(Kind::Bitwarden))?;
         }
@@ -1348,19 +1383,47 @@ fn settings(
             config_write(paths, &session, &previous, &config, Some(Kind::Ente))?;
         }
         "ente.hours" => {
-            let hours: i64 = raw_value
-                .parse()
-                .map_err(|_| Fault::Usage(format!("\"{raw_value}\" is not a number of hours")))?;
+            let hours: i64 =
+                raw_value.parse().map_err(|_| Fault::Usage(format!("\"{raw_value}\" is not a number of hours")))?;
             config.ente.hours = hours.clamp(1, 24 * 90);
             config_write(paths, &session, &previous, &config, Some(Kind::Ente))?;
         }
+        "bitwarden.confirm" => {
+            let on = matches!(raw_value, "true" | "1" | "yes" | "on" | "ask")
+                || if matches!(raw_value, "false" | "0" | "no" | "off") {
+                    false
+                } else {
+                    return Err(Fault::Usage(format!("\"{raw_value}\" is not true or false")));
+                };
+            if !on {
+                verify_master(
+                    paths,
+                    &store,
+                    password_stdin,
+                    tr("turn off Bitwarden per-use confirmation", "关闭 Bitwarden 每次使用确认"),
+                )?;
+            }
+            config.bitwarden.confirm = on;
+            config_write(paths, &session, &previous, &config, None)?;
+            audit::append(
+                &paths.audit(),
+                "cli",
+                "settings",
+                None,
+                Some(if on { "bitwarden.confirm=on" } else { "bitwarden.confirm=off" }),
+            );
+        }
         _ => {
-            let import = ImportPolicy::parse(raw_value).ok_or_else(|| {
-                Fault::Usage(format!("unknown import policy \"{raw_value}\" — ask, always or never"))
-            })?;
+            let import = ImportPolicy::parse(raw_value)
+                .ok_or_else(|| Fault::Usage(format!("unknown import policy \"{raw_value}\" — ask, always or never")))?;
             // "always" imports a Bitwarden hit with no window: a downgrade.
             if import == ImportPolicy::Always {
-                verify_master(paths, &store, password_stdin, tr("importing Bitwarden hits without asking", "不询问就导入 Bitwarden 条目"))?;
+                verify_master(
+                    paths,
+                    &store,
+                    password_stdin,
+                    tr("importing Bitwarden hits without asking", "不询问就导入 Bitwarden 条目"),
+                )?;
             }
             config.bitwarden.import = import;
             config_write(paths, &session, &previous, &config, None)?;
@@ -1441,7 +1504,8 @@ fn set_unlock_policy(
     }
     if mode == UnlockMode::Never {
         let auto = Session::new("mode", 0, None, &store, &key)
-            .with_kind(session::SessionKind::Auto).with_epoch(config.session_epoch);
+            .with_kind(session::SessionKind::Auto)
+            .with_epoch(config.session_epoch);
         session::save_auto(paths, &auto)?;
     } else {
         session::delete_auto(paths);
@@ -1462,8 +1526,11 @@ fn mode(
 ) -> Outcome {
     let value = match action.trim() {
         "" | "get" | "status" => None,
-        "set" => Some(value.filter(|v| !v.trim().is_empty())
-            .ok_or_else(|| Fault::Usage("mode set expects every, time or never".into()))?),
+        "set" => Some(
+            value
+                .filter(|v| !v.trim().is_empty())
+                .ok_or_else(|| Fault::Usage("mode set expects every, time or never".into()))?,
+        ),
         other => return Err(Fault::Usage(format!("unknown mode action \"{other}\""))),
     };
     let session = load_session(paths, token)?;
@@ -1473,17 +1540,14 @@ fn mode(
         None => payload_with(&session, &store)?.config.unlock,
     };
     let auto = paths.auto_session().exists();
-    out.value(
-        json!({ "ok": true, "mode": policy.mode.as_str(), "hours": policy.hours, "auto": auto }),
-        || {
-            format!(
-                "mode: {}\nhours: {}\nmachine-wide session: {}",
-                policy.mode.as_str(),
-                policy.hours,
-                if auto { "yes (no password needed)" } else { "no" }
-            )
-        },
-    );
+    out.value(json!({ "ok": true, "mode": policy.mode.as_str(), "hours": policy.hours, "auto": auto }), || {
+        format!(
+            "mode: {}\nhours: {}\nmachine-wide session: {}",
+            policy.mode.as_str(),
+            policy.hours,
+            if auto { "yes (no password needed)" } else { "no" }
+        )
+    });
     Ok(())
 }
 
@@ -1501,7 +1565,9 @@ fn sealed_session(paths: &Paths, out: &Out, kind: Kind, action: &str, token: Opt
             let checked = {
                 let _guard = StoreLock::acquire(paths)?;
                 let stored = sealed::load(paths, kind)?.ok_or_else(missing)?;
-                if stored.needs_policy_check() { None } else {
+                if stored.needs_policy_check() {
+                    None
+                } else {
                     let key = stored.key(paths, kind)?;
                     Some((stored, key))
                 }
@@ -1512,7 +1578,9 @@ fn sealed_session(paths: &Paths, out: &Out, kind: Kind, action: &str, token: Opt
                 // Before this format, the sealed file did not prove that its
                 // provider policy allowed persistence. Never prompt as a
                 // side effect of a standalone provider probe.
-                if open_store(paths)?.ask_every && token.is_none() && password_from_env().is_none()
+                if open_store(paths)?.ask_every
+                    && token.is_none()
+                    && password_from_env().is_none()
                     && !MASTER_PASSWORD_STDIN.get().copied().unwrap_or(false)
                 {
                     return Err(Fault::Auth("unlock the local vault once to check the saved provider key".into()));
@@ -1546,11 +1614,9 @@ fn sealed_session(paths: &Paths, out: &Out, kind: Kind, action: &str, token: Opt
             let policy = provider_policy(&payload.config, kind);
             let expires_at = sealed::save(paths, kind, &key, policy)?;
             audit::append(&paths.audit(), "cli", "sealed", None, Some(secret_kind_label(kind)));
-            out.value(json!({ "ok": true, "expiresAt": expires_at }), || {
-                match expires_at {
-                    Some(at) => format!("saved (expires in {} min)", ((at - session::now_ms()) / 60_000).max(0)),
-                    None => "saved (no expiry)".to_string(),
-                }
+            out.value(json!({ "ok": true, "expiresAt": expires_at }), || match expires_at {
+                Some(at) => format!("saved (expires in {} min)", ((at - session::now_ms()) / 60_000).max(0)),
+                None => "saved (no expiry)".to_string(),
             });
             Ok(())
         }
@@ -1559,7 +1625,11 @@ fn sealed_session(paths: &Paths, out: &Out, kind: Kind, action: &str, token: Opt
             let removed = sealed::clear_checked(paths, kind)?;
             audit::append(&paths.audit(), "cli", "sealed", None, Some(secret_kind_label(kind)));
             out.value(json!({ "ok": true, "removed": removed }), || {
-                if removed { "cleared".to_string() } else { "nothing stored".to_string() }
+                if removed {
+                    "cleared".to_string()
+                } else {
+                    "nothing stored".to_string()
+                }
             });
             Ok(())
         }
@@ -1689,7 +1759,10 @@ fn get(
     let items = payload.items;
     let item = store::find(&items, name).cloned().ok_or_else(|| {
         let names = items.iter().map(|i| i.name.clone()).collect::<Vec<_>>().join(", ");
-        Fault::Error(format!("no such entry: \"{name}\". available: {}", if names.is_empty() { "(empty)" } else { &names }))
+        Fault::Error(format!(
+            "no such entry: \"{name}\". available: {}",
+            if names.is_empty() { "(empty)" } else { &names }
+        ))
     })?;
 
     let now = session::now_ms();
@@ -1717,14 +1790,16 @@ fn get(
     } else {
         // The window is what the user approves: no caller-supplied text may
         // break out of its own line here.
+        let name_kind = format!("{} ({})", dialog::for_dialog(&item.name, 80), kind_label(item.r#type));
+        let reason_text = reason.unwrap_or_else(|| tr("(none given)", "(未说明)"));
         let message = format!(
             "{} {}\n{} {}\n{} {}\n\n{}",
             tr("Entry:", "条目:"),
-            format!("{} ({})", dialog::for_dialog(&item.name, 80), kind_label(item.r#type)),
+            name_kind,
             tr("Requester:", "请求方:"),
             dialog::for_dialog(&session.requester, 40),
             tr("Reason:", "原因:"),
-            dialog::for_dialog(reason.unwrap_or(&tr("(none given)", "(未说明)").to_string()), 120),
+            dialog::for_dialog(reason_text, 120),
             tr(
                 "Allowing lets the same requester read it again for 5 minutes. The password enters the conversation.",
                 "允许后 5 分钟内同一请求方可再次读取。密码会进入对话。"
@@ -1737,7 +1812,13 @@ fn get(
             // Relaying an answer is a host privilege: it must be signed with the
             // host secret, so the model's own bash cannot answer "y" for the user.
             let Some(secret) = host_secret().filter(|_| is_host()) else {
-                audit::append(&paths.audit(), &session.requester, "read_deny", Some(&item.name), Some("unsigned-relay"));
+                audit::append(
+                    &paths.audit(),
+                    &session.requester,
+                    "read_deny",
+                    Some(&item.name),
+                    Some("unsigned-relay"),
+                );
                 return Err(Fault::Usage(
                     "--answer-stdin is only for a host that holds AI_VAULT_HOST_SECRET and signs the answer with --approval".into(),
                 ));
@@ -1763,7 +1844,10 @@ fn get(
         };
         if !approved {
             audit::append(&paths.audit(), &session.requester, "read_deny", Some(&item.name), reason);
-            return Err(Fault::Denied(format!("user denied access to \"{}\" — do not retry, ask the user instead", item.name)));
+            return Err(Fault::Denied(format!(
+                "user denied access to \"{}\" — do not retry, ask the user instead",
+                item.name
+            )));
         }
         if session.mac.is_some() {
             "interactive-grant"
@@ -1901,8 +1985,13 @@ fn add(paths: &Paths, out: &Out, token: Option<String>, req: AddRequest) -> Outc
                 format!("Replace \"{shown}\" with a {} entry.", kind_label(kind)),
                 format!("把「{shown}」改成{}条目。", kind_label(kind)),
             ),
-            Some(_) => tr_owned(format!("Update the existing entry \"{shown}\"."), format!("更新已有条目「{shown}」。")),
-            None => tr_owned(format!("Create a {} entry \"{shown}\".", kind_label(kind)), format!("新建{}条目「{shown}」。", kind_label(kind))),
+            Some(_) => {
+                tr_owned(format!("Update the existing entry \"{shown}\"."), format!("更新已有条目「{shown}」。"))
+            }
+            None => tr_owned(
+                format!("Create a {} entry \"{shown}\".", kind_label(kind)),
+                format!("新建{}条目「{shown}」。", kind_label(kind)),
+            ),
         };
         for (field, value) in &data {
             let secret = is_secret_field(kind, field);
@@ -1936,7 +2025,9 @@ fn add(paths: &Paths, out: &Out, token: Option<String>, req: AddRequest) -> Outc
         );
         match dialog::confirm(tr("ai-vault · save to local store", "ai-vault · 保存到本地库"), &message) {
             Answer::Value(true) => {}
-            Answer::Value(false) | Answer::Cancelled => return Err(Fault::Denied(format!("user denied saving \"{name}\""))),
+            Answer::Value(false) | Answer::Cancelled => {
+                return Err(Fault::Denied(format!("user denied saving \"{name}\"")))
+            }
             Answer::NoUi => return Err(Fault::NeedsUi("confirm")),
         }
     }
@@ -1945,7 +2036,7 @@ fn add(paths: &Paths, out: &Out, token: Option<String>, req: AddRequest) -> Outc
     // On an update, a secret the caller did not mention is left as stored; only
     // a new entry (or a type change) needs every secret typed.
     let primary = kind.primary_field();
-    let fresh = existing.as_ref().map_or(true, |item| item.r#type != kind);
+    let fresh = existing.as_ref().is_none_or(|item| item.r#type != kind);
     let mut secret_fields: Vec<String> = to_type;
     if fresh {
         if let Some(field) = primary {
@@ -1973,29 +2064,35 @@ fn add(paths: &Paths, out: &Out, token: Option<String>, req: AddRequest) -> Outc
     }
     if kind == ItemType::SecureNote && notes.is_none() && data.is_empty() {
         // A secure note is its notes; a dialog for the body when none was given.
-        let body = match dialog::prompt_text(tr("ai-vault · note", "ai-vault · 备注"), tr("the note's contents", "备注内容")) {
-            Answer::Value(text) => text,
-            Answer::Cancelled => return Err(Fault::Denied("cancelled".into())),
-            Answer::NoUi => return Err(Fault::NeedsUi("text")),
-        };
+        let body =
+            match dialog::prompt_text(tr("ai-vault · note", "ai-vault · 备注"), tr("the note's contents", "备注内容"))
+            {
+                Answer::Value(text) => text,
+                Answer::Cancelled => return Err(Fault::Denied("cancelled".into())),
+                Answer::NoUi => return Err(Fault::NeedsUi("text")),
+            };
         if body.trim().is_empty() {
             return Err(Fault::Usage("a note needs contents (--notes)".into()));
         }
         let notes = Some(body);
-        return finish_add(paths, out, &session, Draft {
-            name: name.clone(),
-            r#type: kind,
-            notes,
-            data: None,
-            ..Default::default()
-        }, &name);
+        return finish_add(
+            paths,
+            out,
+            &session,
+            Draft { name: name.clone(), r#type: kind, notes, data: None, ..Default::default() },
+            &name,
+        );
     }
 
     let uris = req.uri.map(|u| u.trim().to_string()).filter(|u| !u.is_empty()).map(|u| vec![u]);
     let draft = Draft {
         name: name.clone(),
         r#type: kind,
-        username: if kind == ItemType::Login { req.username.map(|u| u.trim().to_string()).filter(|u| !u.is_empty()) } else { None },
+        username: if kind == ItemType::Login {
+            req.username.map(|u| u.trim().to_string()).filter(|u| !u.is_empty())
+        } else {
+            None
+        },
         password: String::new(),
         uris,
         data: if data.is_empty() { None } else { Some(data) },
@@ -2019,10 +2116,7 @@ fn finish_add(paths: &Paths, out: &Out, session: &Session, draft: Draft, name: &
         record.insert("fields".into(), json!(kind.fields()));
     }
     out.value(value, || {
-        format!(
-            "saved \"{name}\" as a {} (hidden fields typed in the dialog, not shown)",
-            kind_label(kind)
-        )
+        format!("saved \"{name}\" as a {} (hidden fields typed in the dialog, not shown)", kind_label(kind))
     });
     Ok(())
 }
@@ -2074,8 +2168,9 @@ fn save(paths: &Paths, out: &Out, token: Option<String>, file: Option<PathBuf>, 
     }
     let session = load_session(paths, token.as_deref())?;
     let text = match file {
-        Some(path) => std::fs::read_to_string(&path)
-            .map_err(|e| Fault::Error(format!("cannot read {}: {e}", path.display())))?,
+        Some(path) => {
+            std::fs::read_to_string(&path).map_err(|e| Fault::Error(format!("cannot read {}: {e}", path.display())))?
+        }
         None => read_stdin_text()?,
     };
     let drafts = import::parse_drafts(&text)?;
@@ -2106,7 +2201,13 @@ fn remove(paths: &Paths, out: &Out, token: Option<String>, name: &str, yes: bool
         return Err(Fault::Error(format!("no such entry: \"{name}\"")));
     }
     if !yes {
-        match dialog::confirm(tr("ai-vault · delete entry", "ai-vault · 删除条目"), &tr_owned(format!("Delete \"{}\"? This cannot be undone.", dialog::for_dialog(name, 80)), format!("删除「{}」？删除后无法恢复。", dialog::for_dialog(name, 80)))) {
+        match dialog::confirm(
+            tr("ai-vault · delete entry", "ai-vault · 删除条目"),
+            &tr_owned(
+                format!("Delete \"{}\"? This cannot be undone.", dialog::for_dialog(name, 80)),
+                format!("删除「{}」？删除后无法恢复。", dialog::for_dialog(name, 80)),
+            ),
+        ) {
             Answer::Value(true) => {}
             Answer::Value(false) | Answer::Cancelled => return Err(Fault::Denied("cancelled".into())),
             Answer::NoUi => return Err(Fault::NeedsUi("confirm")),
@@ -2117,11 +2218,15 @@ fn remove(paths: &Paths, out: &Out, token: Option<String>, name: &str, yes: bool
         removed = store::remove(items, name);
         Ok(())
     })?;
-    let _ = update_session(paths, &session, |current, _| {
-        Ok(current.grants.remove(&name.to_lowercase()).is_some())
-    });
+    let _ = update_session(paths, &session, |current, _| Ok(current.grants.remove(&name.to_lowercase()).is_some()));
     audit::append(&paths.audit(), &session.requester, "remove", Some(name), None);
-    out.value(json!({ "ok": true, "removed": removed }), || if removed { "removed".to_string() } else { "not found".to_string() });
+    out.value(json!({ "ok": true, "removed": removed }), || {
+        if removed {
+            "removed".to_string()
+        } else {
+            "not found".to_string()
+        }
+    });
     Ok(())
 }
 
@@ -2129,7 +2234,14 @@ fn remove(paths: &Paths, out: &Out, token: Option<String>, name: &str, yes: bool
 /// costs the master password — the same as changing the unlock mode. The
 /// interactive `/vault grant` asks through the window; a non-host caller
 /// without the password cannot mint one.
-fn grant(paths: &Paths, out: &Out, token: Option<String>, name: &str, minutes: Option<i64>, password_stdin: bool) -> Outcome {
+fn grant(
+    paths: &Paths,
+    out: &Out,
+    token: Option<String>,
+    name: &str,
+    minutes: Option<i64>,
+    password_stdin: bool,
+) -> Outcome {
     let session = load_session(paths, token.as_deref())?;
     if !reusable(&session) {
         return Err(Fault::Usage("a standing grant requires a reusable session".into()));
@@ -2139,13 +2251,19 @@ fn grant(paths: &Paths, out: &Out, token: Option<String>, name: &str, minutes: O
         // The same chooser every other password check uses: this call's proof,
         // AI_VAULT_PASSWORD, --password-stdin, then the window. (It used to be
         // its own: --password-stdin was ignored unless a host was asking.)
-        verify_master(paths, &store, password_stdin, tr("master password (lets one entry be read without confirmation)", "主密码（给一条条目免确认读取）"))?;
+        verify_master(
+            paths,
+            &store,
+            password_stdin,
+            tr("master password (lets one entry be read without confirmation)", "主密码（给一条条目免确认读取）"),
+        )?;
     }
     let minutes = minutes.unwrap_or(GRANT_MS_DEFAULT / 60_000).clamp(1, GRANT_MS_MAX / 60_000);
     let until = session::now_ms() + minutes * 60_000;
     let mut item_name = String::new();
     update_session(paths, &session, |current, payload| {
-        let item = store::find(&payload.items, name).ok_or_else(|| Fault::Error(format!("no such entry: \"{name}\"")))?;
+        let item =
+            store::find(&payload.items, name).ok_or_else(|| Fault::Error(format!("no such entry: \"{name}\"")))?;
         item_name.clone_from(&item.name);
         current.grants.insert(item.name.to_lowercase(), until);
         Ok(true)
@@ -2203,8 +2321,8 @@ fn audit_entries(paths: &Paths, out: &Out, n: usize) -> Outcome {
 
 fn import_file(paths: &Paths, out: &Out, token: Option<String>, file: &PathBuf, yes: bool) -> Outcome {
     let session = load_session(paths, token.as_deref())?;
-    let text = std::fs::read_to_string(file)
-        .map_err(|e| Fault::Error(format!("cannot read {}: {e}", file.display())))?;
+    let text =
+        std::fs::read_to_string(file).map_err(|e| Fault::Error(format!("cannot read {}: {e}", file.display())))?;
     let drafts = import::parse_bitwarden_json(&text)?;
     if drafts.is_empty() {
         return Err(Fault::Error("no login items with a password in that export".into()));
@@ -2222,7 +2340,11 @@ fn import_file(paths: &Paths, out: &Out, token: Option<String>, file: &PathBuf, 
             })
             .collect::<Vec<_>>()
             .join("\n");
-        let more = if drafts.len() > 15 { tr_owned(format!("\n… {} more", drafts.len() - 15), format!("\n… 还有 {} 条", drafts.len() - 15)) } else { String::new() };
+        let more = if drafts.len() > 15 {
+            tr_owned(format!("\n… {} more", drafts.len() - 15), format!("\n… 还有 {} 条", drafts.len() - 15))
+        } else {
+            String::new()
+        };
         let message = format!(
             "{} {} {}\n\n{shown}{more}\n\n{}",
         tr("Matched", "匹配"),
@@ -2232,7 +2354,9 @@ fn import_file(paths: &Paths, out: &Out, token: Option<String>, file: &PathBuf, 
         );
         match dialog::confirm(tr("ai-vault · import from Bitwarden", "ai-vault · 从 Bitwarden 导入"), &message) {
             Answer::Value(true) => {}
-            Answer::Value(false) | Answer::Cancelled => return Err(Fault::Denied("user denied the Bitwarden import".into())),
+            Answer::Value(false) | Answer::Cancelled => {
+                return Err(Fault::Denied("user denied the Bitwarden import".into()))
+            }
             Answer::NoUi => return Err(Fault::NeedsUi("confirm")),
         }
     }
@@ -2289,8 +2413,7 @@ mod tests {
         let old = Session::new("old time", 0, None, &original, &key);
         config.unlock.mode = UnlockMode::Every;
         let legacy = crypto::seal(&salt, Kdf::default(), &key, &[], &config).unwrap();
-        let every = Session::new("every call", 0, None, &legacy, &key)
-            .with_kind(session::SessionKind::Every);
+        let every = Session::new("every call", 0, None, &legacy, &key).with_kind(session::SessionKind::Every);
         session::ensure_session_dir(&paths).unwrap();
         crypto::write_atomic(&paths.store(), &serde_json::to_vec(&legacy).unwrap()).unwrap();
 
@@ -2328,7 +2451,10 @@ mod tests {
         }
         assert!(matches!(config_write(&paths, &loaded, &updated, &previous, None), Err(Fault::Auth(_))));
         assert!(matches!(set_unlock_policy(&paths, &loaded, &store, "every", None, false), Err(Fault::Auth(_))));
-        assert!(matches!(mutate(&paths, &loaded, |_, _| panic!("locked session reached the mutation")), Err(Fault::Auth(_))));
+        assert!(matches!(
+            mutate(&paths, &loaded, |_, _| panic!("locked session reached the mutation")),
+            Err(Fault::Auth(_))
+        ));
         assert_eq!(crypto::open_with_key(&open_store(&paths).unwrap(), &key).unwrap().config, updated);
         std::fs::remove_dir_all(paths.dir).unwrap();
     }
@@ -2349,7 +2475,8 @@ mod tests {
         update_session(&paths, &stale, |latest, _| {
             latest.grants.insert("new".into(), deadline);
             Ok(true)
-        }).unwrap();
+        })
+        .unwrap();
         touch(&paths, &stale).unwrap();
         let current = load_session(&paths, Some(&token.token)).unwrap();
         assert_eq!(current.grants.into_iter().collect::<Vec<_>>(), vec![("new".into(), deadline)]);

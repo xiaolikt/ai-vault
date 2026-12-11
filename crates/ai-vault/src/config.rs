@@ -135,10 +135,8 @@ impl<'de> Deserialize<'de> for UnlockPolicy {
             confirm: bool,
         }
         let raw = Raw::deserialize(deserializer)?;
-        let mode = raw
-            .mode
-            .map(|m| if m == UnlockMode::Session { UnlockMode::Time } else { m })
-            .unwrap_or(UnlockMode::Time);
+        let mode =
+            raw.mode.map(|m| if m == UnlockMode::Session { UnlockMode::Time } else { m }).unwrap_or(UnlockMode::Time);
         Ok(UnlockPolicy { mode, hours: raw.hours, confirm: raw.confirm })
     }
 }
@@ -203,6 +201,11 @@ pub struct BitwardenPolicy {
     pub store: StorePolicy,
     #[serde(default = "default_import")]
     pub import: ImportPolicy,
+    /// Ask before each direct Bitwarden secret use (`bw_run`, `bw_inject`,
+    /// `bw_clipboard`). `bw_reveal` always asks because it puts the value in
+    /// the model context.
+    #[serde(default = "default_bw_confirm")]
+    pub confirm: bool,
 }
 
 fn default_bw_mode() -> UnlockMode {
@@ -213,9 +216,13 @@ fn default_import() -> ImportPolicy {
     ImportPolicy::Ask
 }
 
+fn default_bw_confirm() -> bool {
+    true
+}
+
 impl Default for BitwardenPolicy {
     fn default() -> Self {
-        BitwardenPolicy { store: StorePolicy::default(), import: default_import() }
+        BitwardenPolicy { store: StorePolicy::default(), import: default_import(), confirm: default_bw_confirm() }
     }
 }
 
@@ -237,18 +244,22 @@ pub struct Config {
 /// A legacy plaintext config.json from before the settings moved inside the
 /// store. Returned once so the next unlock can carry it in; then the file
 /// is removed. Only the *defaults-safe* keys migrate; the two that lower
-/// protection (`vault.unlock = never`, `vault.confirm = false`) do not, so
-/// an edit made while the file was still plain text grants nothing.
+/// protection (`vault.unlock = never`, `vault.confirm = false`,
+/// `bitwarden.confirm = false`) do not, so an edit made while the file was
+/// still plain text grants nothing.
 pub fn take_legacy(paths: &Paths) -> Option<Config> {
     let text = fs::read_to_string(paths.config()).ok()?;
     let _ = fs::remove_file(paths.config());
-    let Ok(parsed) = serde_json::from_str::<Config>(&text) else { return None };
+    let Ok(parsed) = serde_json::from_str::<Config>(&text) else {
+        return None;
+    };
     let mut config = parsed;
     config.session_epoch = None;
     if config.unlock.mode == UnlockMode::Never {
         config.unlock.mode = UnlockMode::Time;
     }
     config.unlock.confirm = true;
+    config.bitwarden.confirm = true;
     Some(config)
 }
 
@@ -279,6 +290,7 @@ mod tests {
         assert_eq!(config.bitwarden.store.unlock, UnlockMode::Time);
         assert_eq!(config.ente.unlock, UnlockMode::Time);
         assert_eq!(config.bitwarden.import, ImportPolicy::Ask);
+        assert!(config.bitwarden.confirm);
     }
 
     #[test]
@@ -301,6 +313,7 @@ mod tests {
         assert_eq!(parsed.unlock.mode, UnlockMode::Time);
         assert!(!parsed.unlock.confirm, "a config from before the switch reads as off: the unlock is the approval");
         assert_eq!(parsed.bitwarden.import, ImportPolicy::Ask);
+        assert!(parsed.bitwarden.confirm);
         assert_eq!(parsed.bitwarden.store.hours, 8);
     }
 }

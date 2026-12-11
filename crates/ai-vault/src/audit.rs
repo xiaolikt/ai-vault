@@ -43,14 +43,10 @@ pub fn append(path: &Path, session: &str, event: &str, item: Option<&str>, reaso
             let _ = fs::rename(path, path.with_extension("log.1"));
         }
     }
-    let result = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .and_then(|mut file| {
-            crate::perms::restrict_file(path);
-            file.write_all(format!("{line}\n").as_bytes())
-        });
+    let result = std::fs::OpenOptions::new().create(true).append(true).open(path).and_then(|mut file| {
+        crate::perms::restrict_file(path);
+        file.write_all(format!("{line}\n").as_bytes())
+    });
     result.is_ok()
 }
 

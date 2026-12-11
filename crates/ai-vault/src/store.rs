@@ -58,23 +58,65 @@ impl ItemType {
             ItemType::SecureNote => &[],
             ItemType::Card => &["cardholderName", "brand", "number", "expMonth", "expYear", "code"],
             ItemType::Identity => &[
-                "title", "firstName", "middleName", "lastName", "address1", "address2", "address3", "city",
-                "state", "postalCode", "country", "company", "email", "phone", "ssn", "username",
-                "passportNumber", "licenseNumber",
+                "title",
+                "firstName",
+                "middleName",
+                "lastName",
+                "address1",
+                "address2",
+                "address3",
+                "city",
+                "state",
+                "postalCode",
+                "country",
+                "company",
+                "email",
+                "phone",
+                "ssn",
+                "username",
+                "passportNumber",
+                "licenseNumber",
             ],
             ItemType::SshKey => &["privateKey", "publicKey", "keyFingerprint"],
             ItemType::BankAccount => &[
-                "bankName", "nameOnAccount", "accountType", "accountNumber", "routingNumber",
-                "branchNumber", "pin", "swiftCode", "iban", "bankContactPhone",
+                "bankName",
+                "nameOnAccount",
+                "accountType",
+                "accountNumber",
+                "routingNumber",
+                "branchNumber",
+                "pin",
+                "swiftCode",
+                "iban",
+                "bankContactPhone",
             ],
             ItemType::DriversLicense => &[
-                "firstName", "middleName", "lastName", "dateOfBirth", "licenseNumber", "issuingCountry",
-                "issuingState", "issueDate", "expirationDate", "issuingAuthority", "licenseClass",
+                "firstName",
+                "middleName",
+                "lastName",
+                "dateOfBirth",
+                "licenseNumber",
+                "issuingCountry",
+                "issuingState",
+                "issueDate",
+                "expirationDate",
+                "issuingAuthority",
+                "licenseClass",
             ],
             ItemType::Passport => &[
-                "surname", "givenName", "dateOfBirth", "sex", "birthPlace", "nationality", "issuingCountry",
-                "passportNumber", "passportType", "nationalIdentificationNumber", "issuingAuthority",
-                "issueDate", "expirationDate",
+                "surname",
+                "givenName",
+                "dateOfBirth",
+                "sex",
+                "birthPlace",
+                "nationality",
+                "issuingCountry",
+                "passportNumber",
+                "passportType",
+                "nationalIdentificationNumber",
+                "issuingAuthority",
+                "issueDate",
+                "expirationDate",
             ],
         }
     }
@@ -206,7 +248,10 @@ impl From<&Item> for ItemSummary {
             for field in custom {
                 // 1 = hidden in Bitwarden's field types
                 if field.r#type != 1 && !field.value.is_empty() {
-                    fields.insert(field.name.clone(), serde_json::Value::String(crate::dialog::for_dialog(&field.value, 80)));
+                    fields.insert(
+                        field.name.clone(),
+                        serde_json::Value::String(crate::dialog::for_dialog(&field.value, 80)),
+                    );
                 }
             }
         }
@@ -312,9 +357,7 @@ pub fn apply(items: &mut Vec<Item>, draft: Draft, now: &str) -> bool {
         items.iter().position(|i| i.id == id)
     } else {
         let by_source = draft.source.as_ref().and_then(|source| {
-            items
-                .iter()
-                .position(|i| i.source.as_ref().is_some_and(|s| s.kind == source.kind && s.id == source.id))
+            items.iter().position(|i| i.source.as_ref().is_some_and(|s| s.kind == source.kind && s.id == source.id))
         });
         by_source.or_else(|| items.iter().position(|i| i.name.to_lowercase() == lower))
     };
@@ -393,11 +436,7 @@ mod tests {
     use super::*;
 
     fn draft(name: &str, password: &str) -> Draft {
-        Draft {
-            name: name.into(),
-            password: password.into(),
-            ..Default::default()
-        }
+        Draft { name: name.into(), password: password.into(), ..Default::default() }
     }
 
     #[test]
