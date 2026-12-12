@@ -33,6 +33,21 @@ PLATFORM="$OS-$ARCH"
 [[ -d "$ROOT/npm/$PLATFORM" ]] || PLATFORM="$(cd "$ROOT/npm" && ls -d */ | head -1 | tr -d /)"
 [[ -f "$ROOT/npm/$PLATFORM/bin/ai-vault" ]] && ok "staged $PLATFORM" || bad "nothing staged"
 
+echo "== version pins =="
+# The extension and the dispatcher ask for a platform package by exact version:
+# a release that bumps the version but not these pins installs the old binary.
+VERSION="$(cd "$ROOT" && node -p "require('./package.json').version")"
+PINS="$(cd "$ROOT" && node -e '
+const root = require("./package.json");
+const ext = require("./packages/pi-ai-vault/package.json");
+const wrong = [];
+if (ext.version !== root.version) wrong.push("extension " + ext.version);
+for (const [name, version] of Object.entries(root.optionalDependencies ?? {})) if (version !== root.version) wrong.push(name + " " + version);
+for (const [name, version] of Object.entries(ext.dependencies ?? {})) if (version !== root.version) wrong.push("extension -> " + name + " " + version);
+if (wrong.length) { console.log(wrong.join(", ")); process.exit(1); }
+' 2>&1)"
+[[ -z "$PINS" ]] && ok "the version and its pins agree ($VERSION)" || bad "pins disagree with $VERSION: $PINS"
+
 echo "== pack =="
 mkdir -p "$TMP/tarballs"
 (cd "$ROOT/npm/$PLATFORM" && npm pack --pack-destination "$TMP/tarballs" --silent >/dev/null) || bad "packing the platform package failed"
