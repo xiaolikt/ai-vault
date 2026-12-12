@@ -5,7 +5,7 @@ import { copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, renam
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { answers, bind, cleanUpOnExit, dialogTrace, makeCtx, mockBin, runtimeEnv, setSetting, subCtx, textOf, useFakeCli, useMocks } from "./helpers.mjs";
+import { answers, bind, cleanUpOnExit, dialogTrace, makeCtx, mockBin, runtimeEnv, saveDrafts, setSetting, subCtx, textOf, useFakeCli, useMocks } from "./helpers.mjs";
 
 // The extension is only a client: these drive the real ai-vault binary (built
 // by `npm test`) plus the mock zenity, with a throwaway store.
@@ -88,29 +88,45 @@ test("add stores an entry without a password in the tool call", async () => {
 	assert.doesNotMatch(JSON.stringify(listed.details ?? {}), /pw-one/);
 });
 
-test("bw_save copies one local entry to Bitwarden without returning its secret", async () => {
+/** What the mock bw was told to create or edit, in order: the command and the item JSON it was given. */
+const bitwardenWrites = () =>
+	existsSync(join(dir, "bw-created.jsonl"))
+		? readFileSync(join(dir, "bw-created.jsonl"), "utf8").trim().split("\n").filter(Boolean).map((line) => {
+				const { args, b64 } = JSON.parse(line);
+				return { args, item: JSON.parse(Buffer.from(b64, "base64").toString("utf8")) };
+			})
+		: [];
+const bitwardenLog = () => (existsSync(join(dir, "bw.log")) ? readFileSync(join(dir, "bw.log"), "utf8") : "");
+const EEEE = "eeee5555-5555-4555-8555-555555555555";
+
+test("bw_save creates the Bitwarden item once and links it: a second save finds it unchanged", async () => {
 	const b = bind(aiVault, true);
 	const ctx = makeCtx().ctx;
 	answers.master(dir, "testmaster");
-	answers.questions(dir, "y");
+	answers.questions(dir, "y", "y");
 	const before = prompts("--question");
-	const result = await b.tool("bw_save", { name: "GitHub" }, ctx);
-	assert.equal(result.isError, undefined, textOf(result));
-	assert.equal(result.details.mode, "created");
-	assert.equal(result.details.bitwardenId, "saved-item-1");
-	assert.doesNotMatch(JSON.stringify(result), /pw-one/, "the local password entered the tool result");
-	assert.equal(prompts("--question"), before + 1, `bw_save did not ask once before writing: ${dialogTrace(dir)}`);
-	const encoded = readFileSync(join(dir, "bw-created.b64"), "utf8").trim();
-	const payload = JSON.parse(Buffer.from(encoded, "base64").toString("utf8"));
-	assert.equal(payload.type, 1);
-	assert.equal(payload.name, "GitHub");
-	assert.ok("username" in payload.login);
-	assert.equal(payload.login.password, "pw-one");
-	assert.match(readFileSync(join(dir, "bw-created.args"), "utf8"), /^create item --nointeraction$/);
-	rmSync(join(dir, "bw-created.b64"), { force: true });
-	rmSync(join(dir, "bw-created.args"), { force: true });
-});
+	const first = await b.tool("bw_save", { name: "GitHub" }, ctx);
+	assert.equal(first.isError, undefined, textOf(first));
+	assert.equal(first.details.created, 1, textOf(first));
+	const id = first.details.items[0].id;
+	assert.match(textOf(first), /Created the Bitwarden item "GitHub"/);
+	assert.doesNotMatch(JSON.stringify(first), /pw-one/, "the local password entered the tool result");
 
+	const second = await b.tool("bw_save", { name: "GitHub" }, ctx);
+	assert.equal(second.isError, undefined, textOf(second));
+	assert.equal(second.details.unchanged, 1, textOf(second));
+	// One window per call: the read the CLI wants confirmed is covered by it.
+	assert.equal(prompts("--question"), before + 2, `one window per bw_save: ${dialogTrace(dir)}`);
+	assert.match(bitwardenLog(), new RegExp(`get item ${id} --nointeraction`), "the linked item was not looked up");
+	const writes = bitwardenWrites();
+	assert.equal(writes.length, 1, "an unchanged entry was written again");
+	assert.equal(writes[0].args, "create item --nointeraction");
+	assert.equal(writes[0].item.name, "GitHub");
+	assert.equal(writes[0].item.type, 1);
+	assert.ok("username" in writes[0].item.login);
+	assert.equal(writes[0].item.login.password, "pw-one");
+	rmSync(join(dir, "passwords"), { force: true });
+});
 test("vault_get: a confirm window, then a grant reused without another window", async () => {
 	const b = bind(aiVault, true);
 	const ctx = makeCtx().ctx;
@@ -250,27 +266,163 @@ test("a local miss can be imported from Bitwarden", async () => {
 	);
 });
 
-test("bw_save updates the original Bitwarden item for an imported entry", async () => {
+test("bw_save updates the item an imported entry came from, keeping what only Bitwarden holds", async () => {
 	const b = bind(aiVault, true);
 	const ctx = makeCtx().ctx;
 	answers.master(dir, "testmaster");
+	// An entry imported from eeee… whose password and notes changed here since.
+	const saved = saveDrafts([
+		{
+			name: "LinkedLogin",
+			type: "login",
+			username: "alice",
+			password: "rotated-locally",
+			uris: ["https://test.example.com"],
+			notes: "new note",
+			fields: [{ name: "API_KEY", value: "hf_sk-abc987xyz456", type: 1 }],
+			source: { kind: "bitwarden", id: EEEE },
+		},
+	]);
+	assert.equal(saved.status, 0, saved.stderr);
+	const before = bitwardenWrites().length;
 	answers.questions(dir, "y");
-	const result = await b.tool("bw_save", { name: "TestService" }, ctx);
+	const result = await b.tool("bw_save", { name: "LinkedLogin" }, ctx);
 	assert.equal(result.isError, undefined, textOf(result));
-	assert.equal(result.details.mode, "updated");
-	const payload = JSON.parse(Buffer.from(readFileSync(join(dir, "bw-created.b64"), "utf8").trim(), "base64").toString("utf8"));
-	assert.equal(payload.id, "aaaa1111-1111-4111-8111-111111111111");
-	assert.equal(payload.folderId, "folder-1", "updating discarded Bitwarden-only metadata");
-	assert.equal(payload.favorite, true);
-	assert.equal(payload.login.passwordRevisionDate, "2026-01-01T00:00:00Z");
-	assert.equal(payload.login.uris[0].match, 1, "updating discarded the existing URI match rule");
-	assert.equal(payload.login.password, "supersecret-value-123");
-	assert.match(readFileSync(join(dir, "bw-created.args"), "utf8"), /^edit item aaaa1111-1111-4111-8111-111111111111 --nointeraction$/);
-	rmSync(join(dir, "bw-created.b64"), { force: true });
-	rmSync(join(dir, "bw-created.args"), { force: true });
+	assert.equal(result.details.updated, 1);
+	const [write] = bitwardenWrites().slice(before);
+	assert.equal(write.args, `edit item ${EEEE} --nointeraction`);
+	const item = write.item;
+	assert.equal(item.id, EEEE);
+	assert.equal(item.folderId, "folder-1", "the folder Bitwarden had was dropped");
+	assert.equal(item.favorite, true);
+	assert.equal(item.login.password, "rotated-locally", "the local copy is what is written");
+	assert.notEqual(item.login.passwordRevisionDate, "2026-01-01T00:00:00Z", "a changed password gets a new revision date");
+	assert.equal(item.login.uris[0].match, 1, "the URI match rule was dropped");
+	assert.equal(item.notes, "new note");
+	assert.deepEqual(item.fields, [{ name: "API_KEY", value: "hf_sk-abc987xyz456", type: 1 }]);
+	assert.doesNotMatch(JSON.stringify(result), /rotated-locally|hf_sk-abc987xyz456/);
 	rmSync(join(dir, "passwords"), { force: true });
 });
 
+test("bw_save makes a new item when the one the entry points at is gone, and links that one", async () => {
+	const b = bind(aiVault, true);
+	const ctx = makeCtx().ctx;
+	answers.master(dir, "testmaster");
+	const saved = saveDrafts([
+		{ name: "GhostLogin", type: "login", username: "bob", password: "ghost-pw", source: { kind: "bitwarden", id: "deadbeef-0000-4000-8000-000000000000" } },
+	]);
+	assert.equal(saved.status, 0, saved.stderr);
+	answers.questions(dir, "y", "y");
+	const first = await b.tool("bw_save", { name: "GhostLogin" }, ctx);
+	assert.equal(first.isError, undefined, textOf(first));
+	assert.equal(first.details.created, 1, textOf(first));
+	const id = first.details.items[0].id;
+	const again = await b.tool("bw_save", { name: "GhostLogin" }, ctx);
+	assert.equal(again.isError, undefined, textOf(again));
+	assert.equal(again.details.unchanged, 1, textOf(again));
+	assert.match(bitwardenLog(), new RegExp(`get item ${id} --nointeraction`), "the second save did not use the new item");
+	const ghostWrites = bitwardenWrites().filter((write) => write.item.name === "GhostLogin");
+	assert.deepEqual(ghostWrites.map((write) => write.args), ["create item --nointeraction"], "a second item was made for the same entry");
+	rmSync(join(dir, "passwords"), { force: true });
+});
+
+test("bw_save puts the item in a folder the user names; an unknown or ambiguous name writes nothing", async () => {
+	const b = bind(aiVault, true);
+	const ctx = makeCtx().ctx;
+	answers.master(dir, "testmaster");
+	answers.questions(dir, "y", "y", "y");
+	const before = bitwardenWrites().length;
+	const unknown = await b.tool("bw_save", { name: "GitHub", folder: "Nope" }, ctx);
+	assert.equal(unknown.isError, true);
+	assert.match(textOf(unknown), /no Bitwarden folder matches "Nope". folders: Clients, Personal/);
+	const vague = await b.tool("bw_save", { name: "GitHub", folder: "l" }, ctx);
+	assert.equal(vague.isError, true);
+	assert.match(textOf(vague), /several Bitwarden folders match "l": Clients, Personal/);
+	assert.equal(bitwardenWrites().length, before, "a bad folder name still wrote something");
+
+	const moved = await b.tool("bw_save", { name: "GitHub", folder: "clients" }, ctx);
+	assert.equal(moved.isError, undefined, textOf(moved));
+	assert.equal(moved.details.updated, 1, textOf(moved));
+	assert.equal(moved.details.folderId, "folder-1");
+	assert.match(dialogTrace(dir), /Folder: clients/);
+	const [write] = bitwardenWrites().slice(before);
+	assert.equal(write.item.folderId, "folder-1");
+	rmSync(join(dir, "passwords"), { force: true });
+});
+
+test("vault_export copies a batch with one window, links what it creates, and skips what has not changed", async () => {
+	const b = bind(aiVault, true);
+	const ctx = makeCtx().ctx;
+	answers.master(dir, "testmaster");
+	const saved = saveDrafts([
+		{ name: "BulkAlpha", type: "login", username: "a", password: "bulk-alpha-pw" },
+		{ name: "BulkBeta", type: "secureNote", notes: "bulk-beta-body" },
+	]);
+	assert.equal(saved.status, 0, saved.stderr);
+	answers.questions(dir, "y");
+	const windows = prompts("--question");
+	const first = await b.tool("vault_export", { search: "bulk" }, ctx);
+	assert.equal(first.isError, undefined, textOf(first));
+	assert.equal(first.details.created, 2, textOf(first));
+	assert.equal(prompts("--question"), windows + 1, `one window for the batch: ${dialogTrace(dir)}`);
+	assert.match(dialogTrace(dir), /Copy 2 local entries to Bitwarden\?⏎• BulkAlpha  \(login\)  user:a⏎• BulkBeta  \(secureNote\)⏎/);
+	const made = bitwardenWrites().filter((write) => /^Bulk/.test(write.item.name));
+	assert.deepEqual(
+		made.map((write) => [write.item.name, write.item.type]),
+		[
+			["BulkAlpha", 1],
+			["BulkBeta", 2],
+		],
+	);
+	assert.deepEqual(made[1].item.secureNote, {});
+	assert.equal(made[1].item.notes, "bulk-beta-body");
+	assert.doesNotMatch(JSON.stringify(first), /bulk-alpha-pw|bulk-beta-body/);
+
+	let total = bitwardenWrites().length;
+	answers.questions(dir, "y");
+	const again = await b.tool("vault_export", { search: "bulk" }, ctx);
+	assert.equal(again.isError, undefined, textOf(again));
+	assert.equal(again.details.unchanged, 2, textOf(again));
+	assert.equal(bitwardenWrites().length, total, "an unchanged entry was written again");
+
+	answers.questions(dir, "y");
+	const filed = await b.tool("vault_export", { search: "bulk", folder: "Personal" }, ctx);
+	assert.equal(filed.isError, undefined, textOf(filed));
+	assert.equal(filed.details.updated, 2, textOf(filed));
+	assert.equal(filed.details.folderId, "folder-2");
+	const moves = bitwardenWrites().slice(total);
+	assert.deepEqual(
+		moves.map((write) => write.args.replace(/saved-item-\d+/, "saved-item-N")),
+		["edit item saved-item-N --nointeraction", "edit item saved-item-N --nointeraction"],
+	);
+	for (const write of moves) assert.equal(write.item.folderId, "folder-2");
+
+	total = bitwardenWrites().length;
+	answers.questions(dir, "n");
+	const denied = await b.tool("vault_export", { search: "bulk" }, ctx);
+	assert.equal(denied.isError, true);
+	assert.equal(denied.details.denied, true);
+	assert.match(textOf(denied), /do not retry/);
+	assert.equal(bitwardenWrites().length, total, "a denied export still wrote something");
+	const none = await b.tool("vault_export", { search: "zzz-nothing" }, ctx);
+	assert.equal(none.isError, true);
+	assert.match(textOf(none), /no local entries match/);
+	rmSync(join(dir, "passwords"), { force: true });
+});
+
+test("/vault export runs the same copy from the command line", async () => {
+	const b = bind(aiVault, true);
+	const { ctx, notes } = makeCtx();
+	answers.master(dir, "testmaster");
+	answers.questions(dir, "y");
+	const before = bitwardenWrites().length;
+	await b.cmd("export --folder Clients bulk", ctx);
+	assert.match(notes.at(-1).message, /Copied 2 local entries to Bitwarden: 0 created, 2 updated, 0 unchanged/);
+	const moves = bitwardenWrites().slice(before);
+	assert.equal(moves.length, 2);
+	for (const write of moves) assert.equal(write.item.folderId, "folder-1");
+	rmSync(join(dir, "passwords"), { force: true });
+});
 test("a denied Bitwarden read is not retried", async () => {
 	const b = bind(aiVault, true);
 	const ctx = makeCtx().ctx;

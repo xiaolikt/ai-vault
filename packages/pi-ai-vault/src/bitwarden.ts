@@ -1029,56 +1029,158 @@ export async function lookupBitwardenItem(
 	return { draft, label: `${draft.name}${who}  (${item.type})` };
 }
 
+/**
+ * Bitwarden writes an empty field as `null`, the local store as `""`. For a
+ * comparison the two are the same emptiness, and object keys carry no order.
+ */
+function comparable(value: unknown): unknown {
+	if (Array.isArray(value)) return value.map(comparable);
+	if (value === null || typeof value !== "object") return value === "" ? null : value;
+	const out: Record<string, unknown> = {};
+	const record = value as Record<string, unknown>;
+	for (const key of Object.keys(record).sort()) out[key] = comparable(record[key]);
+	return out;
+}
+const sameJson = (a: unknown, b: unknown): boolean => JSON.stringify(comparable(a)) === JSON.stringify(comparable(b));
+
+const objectBlock = (value: unknown): Record<string, unknown> =>
+	value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+
+/**
+ * The item to send `bw edit item`, given the item as Bitwarden holds it and
+ * the local entry mapped onto Bitwarden's shape. Everything Bitwarden keeps
+ * and the local store does not (folder, collections, favourite, password
+ * history, attachments, URI match rules) stays; what the local store owns is
+ * overwritten.
+ */
+function mergedItem(before: Record<string, unknown>, mapped: Record<string, unknown>, key: string): Record<string, unknown> {
+	const oldBlock = objectBlock(before[key]);
+	const newBlock = objectBlock(mapped[key]);
+	const block: Record<string, unknown> = { ...oldBlock, ...newBlock };
+	if (key === "login") {
+		// A URI that was already on the item keeps the match rule it had.
+		const uriOf = (entry: unknown) => (entry && typeof entry === "object" ? (entry as Record<string, unknown>).uri : undefined);
+		const oldUris = Array.isArray(oldBlock.uris) ? oldBlock.uris : [];
+		if (Array.isArray(newBlock.uris)) block.uris = newBlock.uris.map((entry) => oldUris.find((old) => uriOf(old) === uriOf(entry)) ?? entry);
+		if (!sameJson(oldBlock.password, newBlock.password)) block.passwordRevisionDate = new Date().toISOString();
+	}
+	return { ...before, ...mapped, [key]: block };
+}
+
+export interface BitwardenSaveOptions {
+	/** The Bitwarden folder the item goes into; see {@link findBitwardenFolder}. */
+	folderId?: string;
+}
+
+export interface BitwardenSaveResult {
+	id: string;
+	name: string;
+	/** `unchanged`: nothing the local store owns differs from the item already in Bitwarden. */
+	mode: "created" | "updated" | "unchanged";
+	/** The item the local entry pointed at was gone from Bitwarden, so a new one was made. */
+	relinked: boolean;
+}
+
+/**
+ * Write one full local entry to Bitwarden. An entry that records where it
+ * came from updates that item; any other is created. The item JSON goes to
+ * `bw` over stdin, so it is on no command line; nothing here returns a secret.
+ */
 export async function saveLocalItemToBitwarden(
 	st: BwState,
 	ctx: ExtensionContext | undefined,
 	item: VaultItem,
 	signal?: AbortSignal,
-): Promise<{ id: string; name: string; mode: "created" | "updated" }> {
+	options: BitwardenSaveOptions = {},
+): Promise<BitwardenSaveResult> {
 	const session = await ensureUnlocked(st, ctx, signal);
-	const edit = item.source?.kind === "bitwarden" && !!item.source.id;
-	const mapped = localItemToBitwarden(item, edit);
-	let payload = mapped;
-	if (edit) {
-		// Editing with only the local shape would discard Bitwarden-only
-		// metadata (folder, collections, favourite, password history, URI
-		// match rules). Read the original and merge the fields ai-vault owns.
-		const existing = await runBwJson(["get", "item", item.source!.id], session, signal);
-		const before = existing && typeof existing === "object" ? (existing as Record<string, unknown>) : {};
-		if (typeof before.type === "number" && before.type !== mapped.type) {
-			throw new Error(`the local entry type differs from Bitwarden item ${item.source!.id}; create a new item instead of changing its type`);
+	const sourceId = item.source?.kind === "bitwarden" ? item.source.id : undefined;
+	let original: Record<string, unknown> | undefined;
+	let payload: Record<string, unknown> | undefined;
+	let mode: BitwardenSaveResult["mode"] = "created";
+	let relinked = false;
+	if (sourceId) {
+		try {
+			const existing: unknown = await runBwJson(["get", "item", sourceId], session, signal);
+			if (existing && typeof existing === "object" && !Array.isArray(existing)) original = existing as Record<string, unknown>;
+		} catch (error) {
+			// Deleted in Bitwarden after it was imported here: a new item is
+			// made, and the caller points the local entry at it.
+			if (!/not found/i.test(error instanceof Error ? error.message : String(error))) throw error;
+			relinked = true;
 		}
-		const key = ITEM_TYPES[item.type].key;
-		const oldBlock = before[key] && typeof before[key] === "object" && !Array.isArray(before[key]) ? (before[key] as Record<string, unknown>) : {};
-		const newBlock = mapped[key] && typeof mapped[key] === "object" && !Array.isArray(mapped[key]) ? (mapped[key] as Record<string, unknown>) : {};
-		const block: Record<string, unknown> = { ...oldBlock, ...newBlock };
-		if (item.type === "login" && Array.isArray(newBlock.uris)) {
-			const oldUris = Array.isArray(oldBlock.uris) ? oldBlock.uris : [];
-			block.uris = newBlock.uris.map((entry) => {
-				const uri = entry && typeof entry === "object" ? (entry as Record<string, unknown>).uri : undefined;
-				const kept = oldUris.find((old) => old && typeof old === "object" && (old as Record<string, unknown>).uri === uri);
-				return kept ?? entry;
-			});
+		if (original) {
+			const mapped = localItemToBitwarden(item, true);
+			const theirsType = typeof original.type === "number" ? original.type : mapped.type;
+			if (theirsType !== mapped.type) {
+				const theirs = Object.entries(ITEM_TYPES).find(([, spec]) => spec.code === theirsType)?.[0] ?? `type ${theirsType}`;
+				throw new Error(
+					`the local entry is a ${item.type} but Bitwarden item ${sourceId} is a ${theirs}; Bitwarden was left unchanged. Save it under a new name to create a separate item.`,
+				);
+			}
+			payload = mergedItem(original, mapped, ITEM_TYPES[item.type].key);
+			mode = "updated";
 		}
-		payload = { ...before, ...mapped, [key]: block };
 	}
-	// `bw create/edit item` accepts the base64 JSON on stdin. Keeping it off
-	// argv means the secret is not visible in the process command line.
-	const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString("base64");
-	const args = edit ? ["edit", "item", item.source!.id] : ["create", "item"];
-	const out = await runBw(args, { session, input: `${encoded}\n`, signal });
-	let saved: unknown;
-	try {
-		saved = JSON.parse(out);
-	} catch {
-		throw new Error("Bitwarden saved the item but returned an unreadable response; check the vault before retrying");
+	payload ??= localItemToBitwarden(item);
+	if (options.folderId) payload.folderId = options.folderId;
+	if (mode === "updated" && original && sameJson(payload, original)) mode = "unchanged";
+	if (mode !== "unchanged") {
+		// `bw create/edit item` takes the base64 JSON on stdin.
+		const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString("base64");
+		const out = await runBw(sourceId && !relinked ? ["edit", "item", sourceId] : ["create", "item"], {
+			session,
+			input: `${encoded}\n`,
+			signal,
+		});
+		let saved: unknown;
+		try {
+			saved = JSON.parse(out);
+		} catch {
+			throw new Error("Bitwarden saved the item but returned an unreadable response; check the vault before retrying");
+		}
+		const rec = saved && typeof saved === "object" ? (saved as Record<string, unknown>) : {};
+		const id = typeof rec.id === "string" ? rec.id : sourceId && !relinked ? sourceId : "";
+		if (!id) throw new Error("Bitwarden saved the item but returned no id; check the vault before retrying");
+		const name = typeof rec.name === "string" ? rec.name : item.name;
+		await auditEvent("bw.save", `${mode} item="${name}" (${id})`, sessionLabel(ctx));
+		return { id, name, mode, relinked };
 	}
-	const rec = saved && typeof saved === "object" ? (saved as Record<string, unknown>) : {};
-	const id = typeof rec.id === "string" ? rec.id : edit ? item.source!.id : "";
-	if (!id) throw new Error("Bitwarden saved the item but returned no id; check the vault before retrying");
-	const name = typeof rec.name === "string" ? rec.name : item.name;
-	await auditEvent("bw.save", `${edit ? "update" : "create"} item="${name}" (${id})`, sessionLabel(ctx));
-	return { id, name, mode: edit ? "updated" : "created" };
+	await auditEvent("bw.save", `unchanged item="${item.name}" (${sourceId})`, sessionLabel(ctx));
+	return { id: sourceId ?? "", name: item.name, mode, relinked };
+}
+
+/** A Bitwarden folder, as `bw list folders` names it. */
+export interface BitwardenFolder {
+	id: string;
+	name: string;
+}
+
+/**
+ * The folder a user named. An exact name wins; otherwise a name that contains
+ * it, when exactly one does. Nothing is created: a folder that is not there is
+ * an error that says which ones are.
+ */
+export async function findBitwardenFolder(
+	st: BwState,
+	ctx: ExtensionContext | undefined,
+	name: string,
+	signal?: AbortSignal,
+): Promise<BitwardenFolder> {
+	const session = await ensureUnlocked(st, ctx, signal);
+	const wanted = name.trim().toLowerCase();
+	if (!wanted) throw new Error("no folder name was given");
+	const raw: unknown = await runBwJson(["list", "folders"], session, signal);
+	const folders: BitwardenFolder[] = (Array.isArray(raw) ? raw : []).flatMap((entry) => {
+		const record = objectBlock(entry);
+		return typeof record.id === "string" && record.id ? [{ id: record.id, name: String(record.name ?? "") }] : [];
+	});
+	const exact = folders.filter((folder) => folder.name.toLowerCase() === wanted);
+	const hits = exact.length > 0 ? exact : folders.filter((folder) => folder.name.toLowerCase().includes(wanted));
+	const known = folders.slice(0, 15).map((folder) => folder.name).join(", ") || "(none)";
+	if (hits.length === 1) return hits[0] as BitwardenFolder;
+	if (hits.length === 0) throw new Error(`no Bitwarden folder matches "${name}". folders: ${known}`);
+	throw new Error(`several Bitwarden folders match "${name}": ${hits.map((folder) => folder.name).join(", ")}. Name one exactly.`);
 }
 
 function normalizeEnvName(raw: string): string {

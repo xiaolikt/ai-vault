@@ -264,6 +264,7 @@ cannot sign an "allow".
 | `vault_get` | read one, any type: **local store first, Bitwarden second**; a Bitwarden hit follows `bitwarden.import` (ask / import / read once) | exec | yes, unless `bitwarden.confirm` is off |
 | `vault_add` | store one, any type; secret fields are typed in a dialog | write | no |
 | `vault_import` | copy Bitwarden items of every type into the local store, field for field (asks first) | write | no |
+| `vault_export` | copy local entries into Bitwarden, a batch behind one window; updates the originals, creates and links the rest | write | no |
 | `bw_save` | copy one local entry into Bitwarden; updates the original when it has a Bitwarden source id (asks first) | write | no |
 | `bw_list` | live Bitwarden metadata | read | no |
 | `bw_run` | run one command with `$VAULT_SECRET` in its env; output scrubbed | exec | no |
@@ -316,15 +317,20 @@ The `vault_add` tool takes `type` and `fields` the same way. A secret field the
 model fills in itself is refused: those are typed by the user in a dialog, one
 window per field.
 
-`bw_save` copies one local entry back to Bitwarden. It asks once, sends the
-item JSON to `bw create item` / `bw edit item` on stdin (never in argv or the
-conversation), and returns only the new/updated Bitwarden id. If the local
-entry has a Bitwarden source id, the original item is updated instead of
-duplicated, and Bitwarden-only metadata already on that item is merged back
-rather than discarded. The import/export mapping preserves the entry's type,
-typed fields, login URIs, notes and custom fields; Bitwarden-only metadata such
-as folders, organizations, attachments, password history and URI match rules
-is not stored locally, so it cannot be recreated on a brand-new item.
+`bw_save` copies one local entry into Bitwarden; `vault_export` (or
+`/vault export [search]`) copies a batch, behind one window for the whole
+batch. Each entry goes to `bw create item` or `bw edit item` as JSON on stdin
+— never in argv or the conversation — and only the Bitwarden id comes back.
+An entry that records where it was imported from updates that item, and is
+skipped when nothing differs. Every other entry is created and then linked to
+the new item, so the next copy updates it instead of adding a duplicate; if
+the linked item was deleted in Bitwarden, a new one is made and the link
+moved. An updated item keeps what only Bitwarden holds (folder, collections,
+favourite, password history, attachments, URI match rules); the local copy
+overwrites its name, typed fields, URIs, notes and custom fields. The
+optional `folder` is the exact name of an existing Bitwarden folder for the
+items; folders are not created. Organisations, attachments and password
+history are not stored locally, so a brand-new item carries none of them.
 
 ### Lookup order: local first, Bitwarden as fallback
 
@@ -455,6 +461,7 @@ nothing.
 /vault audit [n]                   the last n audit lines
 /vault import <bitwarden.json>     import an unencrypted export
 /vault import-bw [search]          import logins straight from bw
+/vault export [--folder f] [search] copy local entries into Bitwarden (asks first)
 /bw status|unlock|lock|clear       the live Bitwarden session
 ```
 

@@ -194,6 +194,7 @@ ai-vault get <条目> --token <T> --answer-stdin --approval <hex> <<< 'y'
 | `vault_add` | 存一条，任意类型；秘密字段在弹窗里输 | write | 否 |
 | `vault_import` | 把 Bitwarden 每种类型的条目按字段抄进本地库（先确认） | write | 否 |
 | `bw_save` | 把本地单条条目复制到 Bitwarden；有来源 ID 时更新原条目（先确认） | write | 否 |
+| `vault_export` | 把本地条目批量复制到 Bitwarden，整批一个确认窗；有来源的更新，其余新建并关联 | write | 否 |
 | `bw_list` | 查在线 Bitwarden 元数据 | read | 否 |
 | `bw_run` | 用 `$VAULT_SECRET` 跑一条命令，输出擦洗 | exec | 否 |
 | `bw_inject` | 注入 bash 环境（**仅 pi**） | exec | 否 |
@@ -234,7 +235,7 @@ ai-vault add --name server --type sshkey --field publicKey="ssh-ed25519 AAAA"   
 
 `vault_add` 工具同样接受 `type` 和 `fields`。模型自己填秘密字段会被拒绝：那些由用户在弹窗里输，一个字段一个窗口。
 
-`bw_save` 把本地单条条目复制回 Bitwarden。它先确认一次，条目 JSON 通过 stdin 交给 `bw create item` / `bw edit item`（不进 argv、不进对话），只返回新的或更新的 Bitwarden ID。本地条目带 Bitwarden 来源 ID 时更新原条目，不会重复创建，并会合并回原条目已有的 Bitwarden 专有元数据。导入/导出保留条目类型、类型字段、登录 URI、备注和自定义字段；文件夹、组织、附件、密码历史、URI 匹配规则没有存在本地，因此新建条目无法带回这些信息。
+`bw_save` 把本地单条条目复制到 Bitwarden；`vault_export`（或 `/vault export [搜索词]`）批量复制，整批只弹一个确认窗。每条以 JSON 经 stdin 交给 `bw create item` / `bw edit item`——不进 argv、不进对话——只返回 Bitwarden ID。记录了来源的条目更新原条目，内容没有变化时跳过；其余条目新建后即关联到新条目，下次复制会更新它而不是再建一条；若关联的条目已在 Bitwarden 里被删，则新建一条并把关联挪过去。更新时保留只有 Bitwarden 才有的信息（文件夹、集合、收藏、密码历史、附件、URI 匹配规则），本地这一份覆盖名称、类型字段、URI、备注和自定义字段。可选的 `folder` 是已有 Bitwarden 文件夹的确切名称，不会自动建文件夹。组织、附件、密码历史不存本地，所以全新建的条目不带这些。
 
 ### 查询顺序：本地优先，Bitwarden 兜底
 
@@ -324,6 +325,7 @@ Provider 密钥是机器级的，所以只有 `time` 和 `never`：没有按进�
 /vault audit [n]                   最近 n 条审计
 /vault import <bitwarden.json>     从未加密导出导入
 /vault import-bw [搜索词]          直接从 bw 导入登录项
+/vault export [--folder 名称] [搜索词]  把本地条目复制到 Bitwarden（先弹窗确认）
 /bw status|unlock|lock|clear       在线 Bitwarden 会话
 ```
 

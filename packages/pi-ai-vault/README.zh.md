@@ -34,6 +34,7 @@ omp plugin install npm:pi-ai-vault  # omp，同一个包
 | `vault_add` | 存一条，Bitwarden 的全部类型（登录、笔记、银行卡、身份、SSH 密钥、银行账户、驾照、护照）；秘密字段在弹窗里输 | 否 |
 | `vault_import` | 把 Bitwarden 登录项抄进本地库（先确认） | 否 |
 | `bw_save` | 把本地单条条目复制回 Bitwarden（先确认） | 否 |
+| `vault_export` | 把本地条目批量复制回 Bitwarden，整批一次确认 | 否 |
 | `bw_list` / `bw_run` / `bw_clipboard` / `bw_reveal` | 在线 Bitwarden（`bw` CLI） | 否，`bw_reveal` 除外 |
 | `bw_inject` | 注入 bash 环境（**仅 pi**，omp 不注册） | 否 |
 | `ente_list` | Ente Auth 条目元数据 | 否 |

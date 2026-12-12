@@ -67,6 +67,37 @@ internal static class Mock
         return File.Exists(file);
     }
 
+    // Items the bw mock created or edited, one per line of bw-items.tsv:
+    //   <id><TAB><base64 of the item as bw would hand it back>
+    private static string StoreGet(string dir, string id)
+    {
+        string file = Path.Combine(dir, "bw-items.tsv");
+        if (!Has(file)) return null;
+        foreach (string line in Lines(file))
+        {
+            int tab = line.IndexOf('\t');
+            if (tab > 0 && line.Substring(0, tab) == id)
+                return Encoding.UTF8.GetString(Convert.FromBase64String(line.Substring(tab + 1)));
+        }
+        return null;
+    }
+
+    private static void StorePut(string dir, string id, string b64, bool whole)
+    {
+        string body = Encoding.UTF8.GetString(Convert.FromBase64String(b64));
+        string item = body;
+        if (!whole)
+        {
+            if (body.StartsWith("{", StringComparison.Ordinal)) body = body.Substring(1);
+            item = "{\"object\":\"item\",\"id\":\"" + id + "\",\"folderId\":null,\"favorite\":false," + body;
+        }
+        string file = Path.Combine(dir, "bw-items.tsv");
+        List<string> kept = new List<string>();
+        if (Has(file)) foreach (string line in Lines(file)) if (!line.StartsWith(id + "\t", StringComparison.Ordinal)) kept.Add(line);
+        kept.Add(id + "\t" + Convert.ToBase64String(Encoding.UTF8.GetBytes(item)));
+        File.WriteAllLines(file, kept.ToArray(), Utf8);
+    }
+
     private static string TakeFirst(string file)
     {
         if (!Has(file)) return "";
@@ -127,7 +158,7 @@ internal static class Mock
         }
         if (command == "get item aaaa1111-1111-4111-8111-111111111111 --nointeraction")
         {
-            Out("{\"id\":\"aaaa1111-1111-4111-8111-111111111111\",\"name\":\"TestService\",\"folderId\":\"folder-1\",\"favorite\":true,\"login\":{\"username\":\"alice\",\"password\":\"supersecret-value-123\",\"passwordRevisionDate\":\"2026-01-01T00:00:00Z\",\"uris\":[{\"uri\":\"https://test.example.com\",\"match\":1}]},\"fields\":[{\"name\":\"API_KEY\",\"value\":\"hf_sk-abc987xyz456\",\"type\":1}]}\n");
+            Out("{\"id\":\"aaaa1111-1111-4111-8111-111111111111\",\"name\":\"TestService\",\"login\":{\"username\":\"alice\",\"password\":\"supersecret-value-123\",\"uris\":[]},\"fields\":[{\"name\":\"API_KEY\",\"value\":\"hf_sk-abc987xyz456\",\"type\":1}]}\n");
             return 0;
         }
         if (command == "get item bbbb2222-2222-4222-8222-222222222222 --nointeraction")
@@ -148,10 +179,34 @@ internal static class Mock
         if (command == "create item --nointeraction" ||
             (command.StartsWith("edit item ", StringComparison.Ordinal) && command.EndsWith(" --nointeraction", StringComparison.Ordinal)))
         {
-            string input = Console.In.ReadToEnd();
-            File.WriteAllText(Path.Combine(dir, "bw-created.b64"), input, Utf8);
-            File.WriteAllText(Path.Combine(dir, "bw-created.args"), command, Utf8);
-            Out("{\"id\":\"saved-item-1\",\"name\":\"Saved\"}\n");
+            string b64 = Console.In.ReadToEnd().Trim();
+            // One line per write (bw-created.jsonl): the command, and the base64
+            // item JSON it was given on stdin. What is written is kept, so a
+            // later get or edit item sees it.
+            Append(Path.Combine(dir, "bw-created.jsonl"), "{\"args\":\"" + command + "\",\"b64\":\"" + b64 + "\"}\n");
+            string id;
+            if (command.StartsWith("edit item ", StringComparison.Ordinal)) id = args[2];
+            else
+            {
+                string countFile = Path.Combine(dir, "bw-creates");
+                int n = 0;
+                if (Has(countFile)) int.TryParse(File.ReadAllText(countFile, Utf8).Trim(), out n);
+                File.WriteAllText(countFile, (n + 1).ToString(), Utf8);
+                id = "saved-item-" + (n + 1).ToString();
+            }
+            // An edit is given the whole item as bw handed it back; a create, the bare request.
+            StorePut(dir, id, b64, command.StartsWith("edit item ", StringComparison.Ordinal));
+            Out("{\"id\":\"" + id + "\"}\n");
+            return 0;
+        }
+        if (command == "list folders --nointeraction")
+        {
+            Out("[{\"object\":\"folder\",\"id\":\"folder-1\",\"name\":\"Clients\"},{\"object\":\"folder\",\"id\":\"folder-2\",\"name\":\"Personal\"}]\n");
+            return 0;
+        }
+        if (command == "get item eeee5555-5555-4555-8555-555555555555 --nointeraction")
+        {
+            Out("{\"object\":\"item\",\"id\":\"eeee5555-5555-4555-8555-555555555555\",\"organizationId\":null,\"folderId\":\"folder-1\",\"type\":1,\"name\":\"LinkedLogin\",\"notes\":null,\"favorite\":true,\"reprompt\":0,\"fields\":[{\"name\":\"API_KEY\",\"value\":\"hf_sk-abc987xyz456\",\"type\":1,\"linkedId\":null}],\"login\":{\"username\":\"alice\",\"password\":\"changed-in-bitwarden\",\"passwordRevisionDate\":\"2026-01-01T00:00:00Z\",\"totp\":null,\"uris\":[{\"uri\":\"https://test.example.com\",\"match\":1}]}}\n");
             return 0;
         }
         if (command == "lock --nointeraction")
@@ -161,6 +216,12 @@ internal static class Mock
         }
         if (command.StartsWith("get item ", StringComparison.Ordinal) && command.EndsWith(" --nointeraction", StringComparison.Ordinal))
         {
+            string kept = StoreGet(dir, args[2]);
+            if (kept != null)
+            {
+                Out(kept + "\n");
+                return 0;
+            }
             Err("Not found.\n");
             return 1;
         }

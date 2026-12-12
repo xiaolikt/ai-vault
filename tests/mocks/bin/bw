@@ -11,6 +11,30 @@ if [[ -f "$MOCK_DIR/locked" ]]; then
 	# Simulate an external lock (e.g. /bw lock in another pi session)
 	rm -f "$MOCK_DIR/locked"
 fi
+# Items created through this mock, one per line of bw-items.tsv:
+#   <id><TAB><base64 of the item as bw would hand it back>
+bw_store_get() {
+	local line
+	line="$(grep -m1 "^$1$(printf '\t')" "$MOCK_DIR/bw-items.tsv" 2>/dev/null)" || return 1
+	printf '%s' "${line#*"$(printf '\t')"}" | base64 -d
+}
+# $3 = "full": the item is already the whole object bw handed back (an edit).
+bw_store_put() {
+	local body file item
+	body="$(printf '%s' "$2" | base64 -d)"
+	file="$MOCK_DIR/bw-items.tsv"
+	# An edited item replaces its line (grep -v exits 1 when it kept nothing).
+	if [[ -f "$file" ]]; then
+		grep -v "^$1$(printf '\t')" "$file" >"$file.new" || true
+		mv "$file.new" "$file"
+	fi
+	if [[ "${3:-}" == "full" ]]; then
+		item="$body"
+	else
+		item="$(printf '{"object":"item","id":"%s","folderId":null,"favorite":false,%s' "$1" "${body#{}")"
+	fi
+	printf '%s\t%s\n' "$1" "$(printf '%s' "$item" | base64 | tr -d '\n')" >>"$file"
+}
 case "$args" in
 	"status --nointeraction")
 		if [[ "${OMP_VAULT_BW_MOCK_UNAUTH:-0}" == "1" ]]; then
@@ -32,7 +56,7 @@ case "$args" in
 	"list items --nointeraction")
 		echo '[{"id":"aaaa1111-1111-4111-8111-111111111111","name":"TestService","login":{"username":"alice","password":"supersecret-value-123","totp":null,"uris":[{"uri":"https://test.example.com"}]},"notes":"note-secret-abc","fields":[{"name":"API_KEY","value":"hf_sk-abc987xyz456","type":1}]},{"id":"bbbb2222-2222-4222-8222-222222222222","name":"OtherService","login":{"username":"bob","password":"other-pw-999","uris":[]},"fields":[]},{"id":"cccc3333-3333-4333-8333-333333333333","type":3,"name":"CorpCard","card":{"cardholderName":"Li Jun","brand":"Visa","number":"4111111111111111","expMonth":"12","expYear":"2029","code":"123"}},{"id":"dddd4444-4444-4444-8444-444444444444","type":2,"name":"WifiNote","secureNote":{},"notes":"guest network: hunter2"}]' ;;
 	"get item aaaa1111-1111-4111-8111-111111111111 --nointeraction")
-		echo '{"id":"aaaa1111-1111-4111-8111-111111111111","name":"TestService","folderId":"folder-1","favorite":true,"login":{"username":"alice","password":"supersecret-value-123","passwordRevisionDate":"2026-01-01T00:00:00Z","uris":[{"uri":"https://test.example.com","match":1}]},"fields":[{"name":"API_KEY","value":"hf_sk-abc987xyz456","type":1}]}' ;;
+		echo '{"id":"aaaa1111-1111-4111-8111-111111111111","name":"TestService","login":{"username":"alice","password":"supersecret-value-123","uris":[]},"fields":[{"name":"API_KEY","value":"hf_sk-abc987xyz456","type":1}]}' ;;
 	"get item bbbb2222-2222-4222-8222-222222222222 --nointeraction")
 		echo '{"id":"bbbb2222-2222-4222-8222-222222222222","name":"OtherService","login":{"username":"bob","password":"other-pw-999","uris":[]},"fields":[]}' ;;
 	"get item cccc3333-3333-4333-8333-333333333333 --nointeraction")
@@ -40,10 +64,27 @@ case "$args" in
 	"get item dddd4444-4444-4444-8444-444444444444 --nointeraction")
 		echo '{"id":"dddd4444-4444-4444-8444-444444444444","type":2,"name":"WifiNote","secureNote":{},"notes":"guest network: hunter2"}' ;;
 	"create item --nointeraction"|"edit item "*" --nointeraction")
-		cat >"$MOCK_DIR/bw-created.b64"
-		printf '%s' "$*" >"$MOCK_DIR/bw-created.args"
-		echo '{"id":"saved-item-1","name":"Saved"}' ;;
+		# One line per write (bw-created.jsonl): the command, and the base64 item
+		# JSON it was given on stdin. What is written is kept, so a later get or
+		# edit item sees it.
+		b64="$(cat | tr -d '\r\n')"
+		printf '{"args":"%s","b64":"%s"}\n' "$args" "$b64" >>"$MOCK_DIR/bw-created.jsonl"
+		if [[ "$1" == "edit" ]]; then
+			bw_store_put "$3" "$b64" full
+			echo "{\"id\":\"$3\"}"
+		else
+			n=$(( $(cat "$MOCK_DIR/bw-creates" 2>/dev/null || echo 0) + 1 ))
+			echo "$n" >"$MOCK_DIR/bw-creates"
+			bw_store_put "saved-item-$n" "$b64"
+			echo "{\"id\":\"saved-item-$n\"}"
+		fi ;;
+	"list folders --nointeraction")
+		echo '[{"object":"folder","id":"folder-1","name":"Clients"},{"object":"folder","id":"folder-2","name":"Personal"}]' ;;
+	"get item eeee5555-5555-4555-8555-555555555555 --nointeraction")
+		echo '{"object":"item","id":"eeee5555-5555-4555-8555-555555555555","organizationId":null,"folderId":"folder-1","type":1,"name":"LinkedLogin","notes":null,"favorite":true,"reprompt":0,"fields":[{"name":"API_KEY","value":"hf_sk-abc987xyz456","type":1,"linkedId":null}],"login":{"username":"alice","password":"changed-in-bitwarden","passwordRevisionDate":"2026-01-01T00:00:00Z","totp":null,"uris":[{"uri":"https://test.example.com","match":1}]}}' ;;
 	"lock --nointeraction") touch "$MOCK_DIR/locked"; exit 0 ;;
-	"get item "*" --nointeraction") echo "Not found." >&2; exit 1 ;;
+	"get item "*" --nointeraction")
+		id="${args#get item }"; id="${id% --nointeraction}"
+		if item="$(bw_store_get "$id")"; then printf '%s\n' "$item"; else echo "Not found." >&2; exit 1; fi ;;
 	*) echo "mock bw: unhandled: $args" >&2; exit 1 ;;
 esac

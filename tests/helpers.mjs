@@ -262,3 +262,26 @@ export function setSetting(key, value, { password } = {}) {
 		encoding: "utf8",
 	});
 }
+
+/**
+ * Write entries the way the import path does (`ai-vault save --yes`), under a
+ * short-lived unlock of its own: the token it mints is locked again afterwards,
+ * so the session count the other tests assert is left as it was.
+ */
+export function saveDrafts(drafts) {
+	const bin = process.env.AI_VAULT_BIN;
+	const unlocked = spawnSync(bin, ["unlock", "--password-stdin", "--json"], {
+		input: "correct horse battery\n",
+		env: process.env,
+		encoding: "utf8",
+	});
+	const open = unlocked.status === 0 ? JSON.parse(unlocked.stdout) : undefined;
+	const token = open && !open.auto ? open.token : undefined;
+	const saved = spawnSync(bin, ["save", "--yes", ...(token ? ["--token", token] : []), "--json"], {
+		input: JSON.stringify(drafts),
+		env: process.env,
+		encoding: "utf8",
+	});
+	if (token) spawnSync(bin, ["lock", "--token", token], { env: process.env, encoding: "utf8" });
+	return saved;
+}
