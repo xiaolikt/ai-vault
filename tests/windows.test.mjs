@@ -10,7 +10,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
-import { test } from "node:test";
+import { after, test as nodeTest } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { cleanUpOnExit, cliBinary, mockBin, useMocks } from "./helpers.mjs";
 
@@ -22,6 +22,34 @@ const PS = join(process.env.SystemRoot ?? "C:/", "System32", "WindowsPowerShell"
 const PS_ARGS = ["-NoProfile", "-NonInteractive", "-STA"];
 const CSC = join(process.env.SystemRoot ?? "C:/", "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe");
 const windowsOnly = { skip: WIN32 ? false : "Windows only" };
+
+// On the Windows runner every test here passed and the process stayed alive
+// all the same: `node --test` then prints no summary, and the job waits for its
+// six-hour timeout. The failures are counted here; after the last test the
+// suite says what still holds the event loop, and if the process is still up a
+// moment later it is ended with the code the tests earned.
+let failures = 0;
+const test = (name, options, run) => {
+	const body = typeof options === "function" ? options : run;
+	nodeTest(name, typeof options === "function" ? undefined : options, async (t) => {
+		try {
+			await body(t);
+		} catch (error) {
+			failures += 1;
+			throw error;
+		}
+	});
+};
+after(() => {
+	const active = () => JSON.stringify(process.getActiveResourcesInfo());
+	console.log(`# still active after the last test: ${active()}`);
+	const watchdog = setTimeout(() => {
+		console.log(`# the process did not end by itself; still active: ${active()}`);
+		process.exit(failures > 0 ? 1 : (process.exitCode ?? 0));
+	}, 15_000);
+	// Ref'd it would be the thing that keeps the process up.
+	watchdog.unref();
+});
 
 const { npmShimLaunch, resolveDialog } = await import("../packages/pi-ai-vault/src/cli.ts");
 
