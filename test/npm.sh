@@ -31,7 +31,10 @@ case "$(uname -m)" in
 esac
 PLATFORM="$OS-$ARCH"
 [[ -d "$ROOT/npm/$PLATFORM" ]] || PLATFORM="$(cd "$ROOT/npm" && ls -d */ | head -1 | tr -d /)"
-[[ -f "$ROOT/npm/$PLATFORM/bin/ai-vault" ]] && ok "staged $PLATFORM" || bad "nothing staged"
+# Windows ships ai-vault.exe (with dialog.exe beside it); the others, ai-vault.
+BINARY=ai-vault
+[[ "${PLATFORM#win32-}" != "$PLATFORM" ]] && BINARY=ai-vault.exe
+[[ -f "$ROOT/npm/$PLATFORM/bin/$BINARY" ]] && ok "staged $PLATFORM" || bad "nothing staged"
 
 echo "== version pins =="
 # The extension and the dispatcher ask for a platform package by exact version:
@@ -61,7 +64,8 @@ ROOT_TGZ="$(ls "$TMP"/tarballs/*ai-vault-0*.tgz | grep -v -- "-$PLATFORM-" | hea
 # package must not drag a binary for every platform.
 tar -tzf "$PLATFORM_TGZ" >"$TMP/platform.list"
 tar -tzf "$ROOT_TGZ" >"$TMP/root.list"
-grep -qx 'package/bin/ai-vault' "$TMP/platform.list" && ok "the platform tarball carries the binary" || bad "no binary in the platform tarball"
+grep -qx "package/bin/$BINARY" "$TMP/platform.list" && ok "the platform tarball carries the binary" || bad "no $BINARY in the platform tarball"
+[[ "$BINARY" == ai-vault.exe ]] && { grep -qx 'package/bin/dialog.exe' "$TMP/platform.list" && ok "the platform tarball carries dialog.exe" || bad "no dialog.exe in the platform tarball"; }
 grep -q '^package/src/' "$TMP/platform.list" && bad "the platform tarball carries the extension" || ok "the platform tarball is binary-only"
 grep -qx 'package/bin/ai-vault.cjs' "$TMP/root.list" && ok "the root tarball carries the shim" || bad "no shim in the root tarball"
 
@@ -76,6 +80,9 @@ else
 fi
 
 BIN="$PREFIX/bin/ai-vault"
+# npm links a global command into <prefix>/bin, except on Windows, where the
+# shims sit in the prefix itself.
+[[ "$BINARY" == ai-vault.exe ]] && BIN="$PREFIX/ai-vault"
 [[ -x "$BIN" ]] && ok "the shim is linked as ai-vault" || bad "no $BIN"
 
 echo "== run through the shim =="
@@ -83,7 +90,13 @@ echo "== run through the shim =="
 
 export AI_VAULT_DIR="$TMP/store"
 export XDG_RUNTIME_DIR="$TMP/runtime"
+# Windows' paths.rs keeps the sessions under %TEMP%, not $XDG_RUNTIME_DIR.
+export TEMP="$TMP/runtime" TMP="$TMP/runtime"
 mkdir -p "$XDG_RUNTIME_DIR"
+# No window on any platform: Linux without a display answers needs-ui, but a
+# desktop session (Windows, macOS) would open one, and the shim has to pass
+# that exit code through.
+export AI_VAULT_NO_UI=1
 unset DISPLAY WAYLAND_DISPLAY
 "$BIN" init >"$TMP/out" 2>"$TMP/err"
 [[ $? -eq 3 ]] && ok "exit code 3 (needs-ui) survives the shim" || bad "the shim rewrote the exit code"

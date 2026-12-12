@@ -19,6 +19,7 @@ detect() {
 	case "$(uname -s)" in
 		Linux) OS=linux ;;
 		Darwin) OS=darwin ;;
+		MINGW*|MSYS*) OS=win32 ;; # Git Bash: the Windows runner, a developer's shell
 		*) echo "unsupported OS: $(uname -s)" >&2; exit 1 ;;
 	esac
 	case "$(uname -m)" in
@@ -48,6 +49,8 @@ if [[ "${1:-}" == "--from" ]]; then
 else
 	# A stale target/release would ship a binary with the wrong --version.
 	cargo build --release --manifest-path "$ROOT/Cargo.toml"
+	# A native Windows build is ai-vault.exe (detect() ran in a subshell).
+	[[ "$(case "$(uname -s)" in MINGW*|MSYS*) echo win32 ;; esac)" == win32 ]] && SOURCE="$SOURCE.exe"
 fi
 
 # Where the binary can run here (a native build), it must carry the version
