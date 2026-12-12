@@ -127,7 +127,7 @@ internal static class Mock
         }
         if (command == "get item aaaa1111-1111-4111-8111-111111111111 --nointeraction")
         {
-            Out("{\"id\":\"aaaa1111-1111-4111-8111-111111111111\",\"name\":\"TestService\",\"login\":{\"username\":\"alice\",\"password\":\"supersecret-value-123\",\"uris\":[]},\"fields\":[{\"name\":\"API_KEY\",\"value\":\"hf_sk-abc987xyz456\",\"type\":1}]}\n");
+            Out("{\"id\":\"aaaa1111-1111-4111-8111-111111111111\",\"name\":\"TestService\",\"folderId\":\"folder-1\",\"favorite\":true,\"login\":{\"username\":\"alice\",\"password\":\"supersecret-value-123\",\"passwordRevisionDate\":\"2026-01-01T00:00:00Z\",\"uris\":[{\"uri\":\"https://test.example.com\",\"match\":1}]},\"fields\":[{\"name\":\"API_KEY\",\"value\":\"hf_sk-abc987xyz456\",\"type\":1}]}\n");
             return 0;
         }
         if (command == "get item bbbb2222-2222-4222-8222-222222222222 --nointeraction")
@@ -143,6 +143,15 @@ internal static class Mock
         if (command == "get item dddd4444-4444-4444-8444-444444444444 --nointeraction")
         {
             Out("{\"id\":\"dddd4444-4444-4444-8444-444444444444\",\"type\":2,\"name\":\"WifiNote\",\"secureNote\":{},\"notes\":\"guest network: hunter2\"}\n");
+            return 0;
+        }
+        if (command == "create item --nointeraction" ||
+            (command.StartsWith("edit item ", StringComparison.Ordinal) && command.EndsWith(" --nointeraction", StringComparison.Ordinal)))
+        {
+            string input = Console.In.ReadToEnd();
+            File.WriteAllText(Path.Combine(dir, "bw-created.b64"), input, Utf8);
+            File.WriteAllText(Path.Combine(dir, "bw-created.args"), command, Utf8);
+            Out("{\"id\":\"saved-item-1\",\"name\":\"Saved\"}\n");
             return 0;
         }
         if (command == "lock --nointeraction")

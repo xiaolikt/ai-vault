@@ -88,6 +88,29 @@ test("add stores an entry without a password in the tool call", async () => {
 	assert.doesNotMatch(JSON.stringify(listed.details ?? {}), /pw-one/);
 });
 
+test("bw_save copies one local entry to Bitwarden without returning its secret", async () => {
+	const b = bind(aiVault, true);
+	const ctx = makeCtx().ctx;
+	answers.master(dir, "testmaster");
+	answers.questions(dir, "y");
+	const before = prompts("--question");
+	const result = await b.tool("bw_save", { name: "GitHub" }, ctx);
+	assert.equal(result.isError, undefined, textOf(result));
+	assert.equal(result.details.mode, "created");
+	assert.equal(result.details.bitwardenId, "saved-item-1");
+	assert.doesNotMatch(JSON.stringify(result), /pw-one/, "the local password entered the tool result");
+	assert.equal(prompts("--question"), before + 1, `bw_save did not ask once before writing: ${dialogTrace(dir)}`);
+	const encoded = readFileSync(join(dir, "bw-created.b64"), "utf8").trim();
+	const payload = JSON.parse(Buffer.from(encoded, "base64").toString("utf8"));
+	assert.equal(payload.type, 1);
+	assert.equal(payload.name, "GitHub");
+	assert.ok("username" in payload.login);
+	assert.equal(payload.login.password, "pw-one");
+	assert.match(readFileSync(join(dir, "bw-created.args"), "utf8"), /^create item --nointeraction$/);
+	rmSync(join(dir, "bw-created.b64"), { force: true });
+	rmSync(join(dir, "bw-created.args"), { force: true });
+});
+
 test("vault_get: a confirm window, then a grant reused without another window", async () => {
 	const b = bind(aiVault, true);
 	const ctx = makeCtx().ctx;
@@ -225,6 +248,27 @@ test("a local miss can be imported from Bitwarden", async () => {
 		true,
 		"the import must land in the local vault",
 	);
+});
+
+test("bw_save updates the original Bitwarden item for an imported entry", async () => {
+	const b = bind(aiVault, true);
+	const ctx = makeCtx().ctx;
+	answers.master(dir, "testmaster");
+	answers.questions(dir, "y");
+	const result = await b.tool("bw_save", { name: "TestService" }, ctx);
+	assert.equal(result.isError, undefined, textOf(result));
+	assert.equal(result.details.mode, "updated");
+	const payload = JSON.parse(Buffer.from(readFileSync(join(dir, "bw-created.b64"), "utf8").trim(), "base64").toString("utf8"));
+	assert.equal(payload.id, "aaaa1111-1111-4111-8111-111111111111");
+	assert.equal(payload.folderId, "folder-1", "updating discarded Bitwarden-only metadata");
+	assert.equal(payload.favorite, true);
+	assert.equal(payload.login.passwordRevisionDate, "2026-01-01T00:00:00Z");
+	assert.equal(payload.login.uris[0].match, 1, "updating discarded the existing URI match rule");
+	assert.equal(payload.login.password, "supersecret-value-123");
+	assert.match(readFileSync(join(dir, "bw-created.args"), "utf8"), /^edit item aaaa1111-1111-4111-8111-111111111111 --nointeraction$/);
+	rmSync(join(dir, "bw-created.b64"), { force: true });
+	rmSync(join(dir, "bw-created.args"), { force: true });
+	rmSync(join(dir, "passwords"), { force: true });
 });
 
 test("a denied Bitwarden read is not retried", async () => {

@@ -9,7 +9,7 @@
  *   6 bankAccount · 7 driversLicense · 8 passport   (behind its "new item types" flag)
  * A secure note has no fields of its own: its content is the item's `notes`.
  */
-import type { Draft, Field, ItemType } from "./types.js";
+import type { Draft, Field, ItemType, VaultItem } from "./types.js";
 
 export const ITEM_TYPES: Record<ItemType, { code: number; key: string; fields: string[]; primary?: string }> = {
 	login: { code: 1, key: "login", fields: ["username", "password", "totp"], primary: "password" },
@@ -187,6 +187,46 @@ export function bitwardenItems(raw: unknown): Draft[] {
 		if (n > 1) d.name = `${d.name} (${n})`;
 	}
 	return drafts;
+}
+
+/**
+ * Turn one full local entry into the JSON `bw create item` / `bw edit item`
+ * expects. The local shape keeps a type's fields under `data` and login URIs
+ * as strings; Bitwarden keeps them under the type's own block and URI
+ * objects. Nothing secret is logged or returned by this function's callers.
+ */
+export function localItemToBitwarden(item: VaultItem, edit = false): Record<string, unknown> {
+	const spec = ITEM_TYPES[item.type];
+	if (!spec) throw new Error(`unsupported local item type ${String(item.type)}`);
+	const data = item.data ?? {};
+	const block: Record<string, unknown> = {};
+	if (item.type === "login") {
+		block.username = item.username || (typeof data.username === "string" ? data.username : "");
+		block.password = item.password || (typeof data.password === "string" ? data.password : "");
+		block.totp = typeof data.totp === "string" ? data.totp : "";
+		block.uris = (item.uris ?? []).map((uri) => ({ uri, match: null }));
+	} else {
+		for (const [field, value] of Object.entries(data)) {
+			if (value !== null && value !== undefined && value !== "") block[field] = value;
+		}
+	}
+	const fields = (item.fields ?? []).map((field) => {
+		const linkedId = field.linkedId ? Number(field.linkedId) : undefined;
+		return {
+			name: field.name,
+			value: field.type === 3 && linkedId !== undefined ? null : field.value,
+			type: field.type,
+			...(linkedId !== undefined && Number.isFinite(linkedId) ? { linkedId } : {}),
+		};
+	});
+	return {
+		...(edit && item.source?.kind === "bitwarden" ? { id: item.source.id } : {}),
+		type: spec.code,
+		name: item.name,
+		...(item.type === "secureNote" ? { secureNote: block } : { [spec.key]: block }),
+		notes: item.notes ?? "",
+		fields,
+	};
 }
 
 /** Case-insensitive substring match on name, username, and URIs. */

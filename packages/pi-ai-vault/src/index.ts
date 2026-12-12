@@ -15,17 +15,19 @@ import { tr } from "./i18n.js";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
+	auditEvent,
 	lookupBitwardenItem,
 	newBwState,
 	pullBitwardenItems,
 	queryBitwarden,
 	registerBitwarden,
+	saveLocalItemToBitwarden,
 	type BitwardenMeta,
 	type BwState,
 } from "./bitwarden.js";
 import { CliError } from "./cli.js";
 import { ITEM_TYPES, isSecretField, parseItemType } from "./import-map.js";
-import type { Draft, ItemType } from "./types.js";
+import type { Draft, ItemType, VaultItem } from "./types.js";
 import { registerEnte } from "./ente.js";
 import { isOmpHost, onSessionLeave, sessionLabel, subagentId, withTier } from "./host.js";
 import { confirmWindow, forDialog, promptSecret, promptText, untilAborted, type PromptHost } from "./prompt.js";
@@ -601,6 +603,91 @@ function vaultImportTool(scope: Scope, bw: BwState): ToolDefinition<typeof vault
 				details: { ok: result.ok, count: result.count },
 				isError: result.ok ? undefined : true,
 			};
+		},
+	};
+	return withTier(tool, "write");
+}
+
+const bwSaveParams = Type.Object({
+	name: Type.String({ description: "Local entry name to copy into Bitwarden, e.g. 'github'" }),
+});
+function bwSaveTool(scope: Scope, bw: BwState): ToolDefinition<typeof bwSaveParams, { ok?: boolean; item?: string; bitwardenId?: string; mode?: string }> {
+	const tool: ToolDefinition<typeof bwSaveParams, { ok?: boolean; item?: string; bitwardenId?: string; mode?: string }> = {
+		name: "bw_save",
+		label: "Bitwarden: save one local entry",
+		description:
+			"Copy one entry from the local ai-vault store into Bitwarden. " +
+			"Asks for confirmation on every call and never returns secret values. " +
+			"If the local entry came from Bitwarden, its original item is updated; otherwise a new item is created.",
+		promptSnippet: "Save one local vault entry to Bitwarden after the user confirms.",
+		parameters: bwSaveParams,
+		async execute(_id, params, signal, _onUpdate, ctx) {
+			const auth = await ensureUnlocked(scope, ctx, signal);
+			if (!auth) return fail(LOCKED);
+			const base = ["get", params.name, ...tokenArgs(auth)];
+			let item: VaultItem;
+			let confirmed = false;
+			try {
+				try {
+					item = await cli.json<VaultItem>(base, callOpts(auth, signal));
+				} catch (error) {
+					if (!(error instanceof CliError) || error.needsUi !== "confirm") throw error;
+					const ok = await confirmWindow(
+						dialogs(ctx),
+						tr("ai-vault · save to Bitwarden", "ai-vault · 保存到 Bitwarden"),
+						tr(
+							`Read the local entry "${forDialog(params.name)}" and copy it into Bitwarden?\nThe secret does not enter the conversation.`,
+							`读取本地条目「${forDialog(params.name)}」并复制到 Bitwarden 吗？\n密钥不会进入对话。`,
+						),
+						auth.signal,
+					);
+					if (!ok) return fail(`user denied saving "${params.name}" to Bitwarden — do not retry`, true);
+					const approval = cli.host.approve(auth.token ?? "", params.name, true);
+					if (!approval) return fail("cannot relay the local read approval: no host secret for this session — run /vault unlock again");
+					item = await cli.json<VaultItem>([...base, "--answer-stdin", "--approval", approval], {
+						stdin: "y\n",
+						...callOpts(auth, signal),
+					});
+					confirmed = true;
+				}
+			} catch (error) {
+				if (error instanceof CliError && error.denied) setStatus(ctx, scope, "·denied");
+				return failure(scope, auth, error);
+			}
+
+			if (!confirmed) {
+				const edit = item.source?.kind === "bitwarden" && !!item.source.id;
+				const meta = [
+					`Type: ${item.type}`,
+					item.username ? `Username: ${forDialog(item.username, 60)}` : "",
+					item.uris?.length ? `URI: ${forDialog(item.uris.join(", "), 120)}` : "",
+					edit ? "The original Bitwarden item will be updated." : "A new Bitwarden item will be created.",
+				]
+					.filter(Boolean)
+					.join("\n");
+				const ok = await confirmWindow(
+					dialogs(ctx),
+					tr("ai-vault · save to Bitwarden", "ai-vault · 保存到 Bitwarden"),
+					tr(`Save "${forDialog(item.name)}" to Bitwarden?\n${meta}\n\nThe secret does not enter the conversation.`, `把「${forDialog(item.name)}」保存到 Bitwarden 吗？\n${meta}\n\n密钥不会进入对话。`),
+					signal,
+				);
+				if (!ok) {
+					await auditEvent("bw.save", `deny item="${item.name}"`, sessionLabel(ctx));
+					return fail(`user denied saving "${item.name}" to Bitwarden — do not retry`, true);
+				}
+			}
+
+			try {
+				const saved = await saveLocalItemToBitwarden(bw, ctx, item, signal);
+				setStatus(ctx, scope, "·saved-bw");
+				return {
+					content: [{ type: "text" as const, text: `${saved.mode} Bitwarden item "${saved.name}" (${saved.id}); no secret was returned` }],
+					details: { ok: true, item: saved.name, bitwardenId: saved.id, mode: saved.mode },
+				};
+			} catch (error) {
+				await auditEvent("bw.save", `error item="${item.name}" ${describe(error)}`, sessionLabel(ctx));
+				return fail(`could not save "${item.name}" to Bitwarden: ${describe(error)}`);
+			}
 		},
 	};
 	return withTier(tool, "write");
@@ -1283,6 +1370,7 @@ export default function aiVault(pi: ExtensionAPI): void {
 	pi.registerTool(vaultGetTool(scope, bw));
 	pi.registerTool(vaultAddTool(scope));
 	pi.registerTool(vaultImportTool(scope, bw));
+	pi.registerTool(bwSaveTool(scope, bw));
 	registerBitwarden(pi, bw, omp);
 	// Ente Auth: the `ente` CLI keeps its own login; these tools only read codes.
 	registerEnte(pi);

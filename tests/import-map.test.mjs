@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { bitwardenItems, filterItems, isSecretField, parseItemType } from "../packages/pi-ai-vault/src/import-map.ts";
+import { bitwardenItems, filterItems, isSecretField, localItemToBitwarden, parseItemType } from "../packages/pi-ai-vault/src/import-map.ts";
 
 const login = (name, extra = {}) => ({
 	id: extra.id,
@@ -101,6 +101,46 @@ test("secret fields are known per type", () => {
 	assert.equal(isSecretField("identity", "ssn"), true);
 	assert.equal(isSecretField("passport", "passportNumber"), true);
 	assert.equal(isSecretField("passport", "nationality"), false);
+});
+
+test("a local login becomes the JSON bw create/edit accepts, without losing its fields", () => {
+	const local = {
+		id: "local-1",
+		name: "GitHub",
+		type: "login",
+		username: "me",
+		password: "pw-value-1",
+		uris: ["https://github.com"],
+		data: { totp: "otp-seed" },
+		notes: "note",
+		fields: [{ name: "API_KEY", value: "hf_abc", type: 1 }],
+		source: { kind: "bitwarden", id: "bw-1" },
+	};
+	const created = localItemToBitwarden(local);
+	assert.deepEqual(created, {
+		type: 1,
+		name: "GitHub",
+		login: { username: "me", password: "pw-value-1", totp: "otp-seed", uris: [{ uri: "https://github.com", match: null }] },
+		notes: "note",
+		fields: [{ name: "API_KEY", value: "hf_abc", type: 1 }],
+	});
+	const edited = localItemToBitwarden(local, true);
+	assert.equal(edited.id, "bw-1", "an imported entry edits its original Bitwarden item");
+	const [roundTrip] = bitwardenItems([created]);
+	assert.equal(roundTrip.name, "GitHub");
+	assert.equal(roundTrip.username, "me");
+	assert.equal(roundTrip.password, "pw-value-1");
+	assert.deepEqual(roundTrip.uris, ["https://github.com"]);
+	assert.equal(roundTrip.data.totp, "otp-seed");
+});
+
+test("a local card keeps its typed block and a secure note keeps its body in notes", () => {
+	const card = localItemToBitwarden({ id: "c", name: "Visa", type: "card", data: { cardholderName: "Li", number: "4111", code: "123" } });
+	assert.equal(card.type, 3);
+	assert.deepEqual(card.card, { cardholderName: "Li", number: "4111", code: "123" });
+	const note = localItemToBitwarden({ id: "n", name: "Wifi", type: "secureNote", notes: "guest: hunter2" });
+	assert.deepEqual(note.secureNote, {});
+	assert.equal(note.notes, "guest: hunter2");
 });
 
 test("filterItems matches name, username, and URIs across every type", () => {

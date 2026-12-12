@@ -264,6 +264,7 @@ cannot sign an "allow".
 | `vault_get` | read one, any type: **local store first, Bitwarden second**; a Bitwarden hit follows `bitwarden.import` (ask / import / read once) | exec | yes, unless `bitwarden.confirm` is off |
 | `vault_add` | store one, any type; secret fields are typed in a dialog | write | no |
 | `vault_import` | copy Bitwarden items of every type into the local store, field for field (asks first) | write | no |
+| `bw_save` | copy one local entry into Bitwarden; updates the original when it has a Bitwarden source id (asks first) | write | no |
 | `bw_list` | live Bitwarden metadata | read | no |
 | `bw_run` | run one command with `$VAULT_SECRET` in its env; output scrubbed | exec | no |
 | `bw_inject` | inject into the bash env (**pi only**) | exec | no |
@@ -314,6 +315,16 @@ field, a TOTP seed, or a secure note's body. `get` returns the whole entry.
 The `vault_add` tool takes `type` and `fields` the same way. A secret field the
 model fills in itself is refused: those are typed by the user in a dialog, one
 window per field.
+
+`bw_save` copies one local entry back to Bitwarden. It asks once, sends the
+item JSON to `bw create item` / `bw edit item` on stdin (never in argv or the
+conversation), and returns only the new/updated Bitwarden id. If the local
+entry has a Bitwarden source id, the original item is updated instead of
+duplicated, and Bitwarden-only metadata already on that item is merged back
+rather than discarded. The import/export mapping preserves the entry's type,
+typed fields, login URIs, notes and custom fields; Bitwarden-only metadata such
+as folders, organizations, attachments, password history and URI match rules
+is not stored locally, so it cannot be recreated on a brand-new item.
 
 ### Lookup order: local first, Bitwarden as fallback
 

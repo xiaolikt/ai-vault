@@ -193,6 +193,7 @@ ai-vault get <条目> --token <T> --answer-stdin --approval <hex> <<< 'y'
 | `vault_get` | 读一条，任意类型：**先本地库，再 Bitwarden**；命中后按 `bitwarden.import` 处理 | exec | 是，除非 `bitwarden.confirm` 关闭 |
 | `vault_add` | 存一条，任意类型；秘密字段在弹窗里输 | write | 否 |
 | `vault_import` | 把 Bitwarden 每种类型的条目按字段抄进本地库（先确认） | write | 否 |
+| `bw_save` | 把本地单条条目复制到 Bitwarden；有来源 ID 时更新原条目（先确认） | write | 否 |
 | `bw_list` | 查在线 Bitwarden 元数据 | read | 否 |
 | `bw_run` | 用 `$VAULT_SECRET` 跑一条命令，输出擦洗 | exec | 否 |
 | `bw_inject` | 注入 bash 环境（**仅 pi**） | exec | 否 |
@@ -232,6 +233,8 @@ ai-vault add --name server --type sshkey --field publicKey="ssh-ed25519 AAAA"   
 `list` 显示类型和非秘密字段（持卡人、品牌、有效期、人名、密钥指纹……）；绝不显示密码、卡号和 CVV、私钥、PIN、账号和证件号、隐藏的自定义字段、TOTP 种子、安全笔记的正文。`get` 返回整条。
 
 `vault_add` 工具同样接受 `type` 和 `fields`。模型自己填秘密字段会被拒绝：那些由用户在弹窗里输，一个字段一个窗口。
+
+`bw_save` 把本地单条条目复制回 Bitwarden。它先确认一次，条目 JSON 通过 stdin 交给 `bw create item` / `bw edit item`（不进 argv、不进对话），只返回新的或更新的 Bitwarden ID。本地条目带 Bitwarden 来源 ID 时更新原条目，不会重复创建，并会合并回原条目已有的 Bitwarden 专有元数据。导入/导出保留条目类型、类型字段、登录 URI、备注和自定义字段；文件夹、组织、附件、密码历史、URI 匹配规则没有存在本地，因此新建条目无法带回这些信息。
 
 ### 查询顺序：本地优先，Bitwarden 兜底
 

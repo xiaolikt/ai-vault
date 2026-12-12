@@ -52,8 +52,8 @@ import path from "node:path";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition, ToolResultEventResult } from "@earendil-works/pi-coding-agent";
 import { createBashTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { bitwardenItems, filterItems } from "./import-map.js";
-import type { Draft } from "./types.js";
+import { bitwardenItems, filterItems, ITEM_TYPES, localItemToBitwarden } from "./import-map.js";
+import type { Draft, VaultItem } from "./types.js";
 import { onSessionLeave, sessionLabel, withTier } from "./host.js";
 import { confirmWindow, hasDisplay, promptSecret } from "./prompt.js";
 import { npmShimLaunch, type CliLaunch } from "./cli.js";
@@ -562,12 +562,12 @@ export async function resolveBw(): Promise<CliLaunch> {
 
 async function runBw(
 	args: string[],
-	opts: { session?: string; extraEnv?: Record<string, string>; signal?: AbortSignal } = {},
+	opts: { session?: string; extraEnv?: Record<string, string>; signal?: AbortSignal; input?: string } = {},
 ): Promise<string> {
 	const bw = await resolveBw();
 	const env: Record<string, string> = { ...opts.extraEnv };
 	if (opts.session) env.BW_SESSION = opts.session;
-	const r = await exec(bw.program, [...bw.pre, ...args, "--nointeraction"], { env, signal: opts.signal });
+	const r = await exec(bw.program, [...bw.pre, ...args, "--nointeraction"], { env, signal: opts.signal, input: opts.input });
 	if (r.code !== 0) {
 		const hint = tail(r.stderr) || `exit ${r.code}`;
 		// Never include stdout in errors — some commands print secrets on success-ish paths.
@@ -1027,6 +1027,58 @@ export async function lookupBitwardenItem(
 	if (!draft) return undefined;
 	const who = item.username ? `  ${item.username}` : "";
 	return { draft, label: `${draft.name}${who}  (${item.type})` };
+}
+
+export async function saveLocalItemToBitwarden(
+	st: BwState,
+	ctx: ExtensionContext | undefined,
+	item: VaultItem,
+	signal?: AbortSignal,
+): Promise<{ id: string; name: string; mode: "created" | "updated" }> {
+	const session = await ensureUnlocked(st, ctx, signal);
+	const edit = item.source?.kind === "bitwarden" && !!item.source.id;
+	const mapped = localItemToBitwarden(item, edit);
+	let payload = mapped;
+	if (edit) {
+		// Editing with only the local shape would discard Bitwarden-only
+		// metadata (folder, collections, favourite, password history, URI
+		// match rules). Read the original and merge the fields ai-vault owns.
+		const existing = await runBwJson(["get", "item", item.source!.id], session, signal);
+		const before = existing && typeof existing === "object" ? (existing as Record<string, unknown>) : {};
+		if (typeof before.type === "number" && before.type !== mapped.type) {
+			throw new Error(`the local entry type differs from Bitwarden item ${item.source!.id}; create a new item instead of changing its type`);
+		}
+		const key = ITEM_TYPES[item.type].key;
+		const oldBlock = before[key] && typeof before[key] === "object" && !Array.isArray(before[key]) ? (before[key] as Record<string, unknown>) : {};
+		const newBlock = mapped[key] && typeof mapped[key] === "object" && !Array.isArray(mapped[key]) ? (mapped[key] as Record<string, unknown>) : {};
+		const block: Record<string, unknown> = { ...oldBlock, ...newBlock };
+		if (item.type === "login" && Array.isArray(newBlock.uris)) {
+			const oldUris = Array.isArray(oldBlock.uris) ? oldBlock.uris : [];
+			block.uris = newBlock.uris.map((entry) => {
+				const uri = entry && typeof entry === "object" ? (entry as Record<string, unknown>).uri : undefined;
+				const kept = oldUris.find((old) => old && typeof old === "object" && (old as Record<string, unknown>).uri === uri);
+				return kept ?? entry;
+			});
+		}
+		payload = { ...before, ...mapped, [key]: block };
+	}
+	// `bw create/edit item` accepts the base64 JSON on stdin. Keeping it off
+	// argv means the secret is not visible in the process command line.
+	const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString("base64");
+	const args = edit ? ["edit", "item", item.source!.id] : ["create", "item"];
+	const out = await runBw(args, { session, input: `${encoded}\n`, signal });
+	let saved: unknown;
+	try {
+		saved = JSON.parse(out);
+	} catch {
+		throw new Error("Bitwarden saved the item but returned an unreadable response; check the vault before retrying");
+	}
+	const rec = saved && typeof saved === "object" ? (saved as Record<string, unknown>) : {};
+	const id = typeof rec.id === "string" ? rec.id : edit ? item.source!.id : "";
+	if (!id) throw new Error("Bitwarden saved the item but returned no id; check the vault before retrying");
+	const name = typeof rec.name === "string" ? rec.name : item.name;
+	await auditEvent("bw.save", `${edit ? "update" : "create"} item="${name}" (${id})`, sessionLabel(ctx));
+	return { id, name, mode: edit ? "updated" : "created" };
 }
 
 function normalizeEnvName(raw: string): string {

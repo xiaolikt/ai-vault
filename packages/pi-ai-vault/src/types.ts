@@ -40,6 +40,23 @@ export interface Draft {
 	source?: Source;
 }
 
+/** One full local entry as returned by `ai-vault get --json`. */
+export interface VaultItem {
+	id: string;
+	name: string;
+	type: ItemType;
+	username?: string | null;
+	password?: string;
+	uris?: string[] | null;
+	data?: Record<string, unknown> | null;
+	notes?: string | null;
+	fields?: Field[] | null;
+	source?: Source | null;
+	createdAt?: string;
+	updatedAt?: string;
+	via?: string;
+}
+
 /** What `list` returns: metadata only, every secret masked. */
 export interface ItemSummary {
 	name: string;
