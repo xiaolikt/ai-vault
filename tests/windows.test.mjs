@@ -23,11 +23,11 @@ const PS_ARGS = ["-NoProfile", "-NonInteractive", "-STA"];
 const CSC = join(process.env.SystemRoot ?? "C:/", "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe");
 const windowsOnly = { skip: WIN32 ? false : "Windows only" };
 
-// On the Windows runner every test here passed and the process stayed alive
-// all the same: `node --test` then prints no summary, and the job waits for its
-// six-hour timeout. The failures are counted here; after the last test the
-// suite says what still holds the event loop, and if the process is still up a
-// moment later it is ended with the code the tests earned.
+// A test that fails after starting a timer can leave the process alive, and
+// `node --test` then prints no summary: the job waits for its six-hour timeout
+// (v0.21.0 sat on that). The failures are counted here; after the last test
+// the suite says what still holds the event loop, and if the process is still
+// up a moment later it is ended with the code the tests earned.
 let failures = 0;
 const test = (name, options, run) => {
 	const body = typeof options === "function" ? options : run;
@@ -358,13 +358,23 @@ test("Windows: a command that is killed takes what it started with it", windowsO
 	const child = spawn(bash.program, [...bash.pre, "-c", "sleep 60 & wait"], { stdio: "ignore", windowsHide: true });
 	await new Promise((resolve) => setTimeout(resolve, 1500)); // let `sleep` start
 	// Asynchronous on purpose: a kill happens while the host's UI must stay live.
-	let ticks = 0;
-	const beat = setInterval(() => ticks++, 10);
+	// The loop must get a tick in before the kill is done: a kill that blocked
+	// it would finish first. (Waiting a fixed 5 ms and counting 10 ms ticks said
+	// nothing: the wait ended before the first tick was due.)
 	const killing = killTree(child.pid);
-	await Promise.race([killing, new Promise((resolve) => setTimeout(resolve, 5))]);
-	assert.ok(ticks > 0, "the event loop kept running while the tree was being killled");
+	let beat;
+	const ticked = new Promise((resolve) => {
+		beat = setInterval(() => {
+			clearInterval(beat);
+			resolve(true);
+		}, 10);
+	});
+	try {
+		assert.equal(await Promise.race([killing.then(() => false), ticked]), true, "the event loop kept running while the tree was being killed");
+	} finally {
+		clearInterval(beat);
+	}
 	await killing;
-	clearInterval(beat);
 	await new Promise((resolve) => setTimeout(resolve, 800));
 	assert.notEqual(child.exitCode, null, "the shell itself is gone");
 	const left = spawnSync(
