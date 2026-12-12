@@ -417,6 +417,14 @@ check "set ente.confirm off" 0 setting ente.confirm false
 setting ente.confirm >"$TMP/entecf-off"
 [[ "$(setting_value "$TMP/entecf-off")" == "false" ]] && ok "the Ente confirm policy was stored" || bad "ente.confirm was not stored"
 check "turning ente.confirm back on needs no password" 0 bash -c "env -u AI_VAULT_HOST -u AI_VAULT_HOST_SECRET '$BIN' settings ente.confirm true --token '$TOKEN_HUMAN' --json"
+check "extension.allowReveal on with a wrong password is refused" 5 bash -c "printf 'wrong\n' | env -u AI_VAULT_HOST -u AI_VAULT_HOST_SECRET '$BIN' settings extension.allowReveal true --password-stdin --token '$TOKEN_HUMAN'"
+check "set extension.allowReveal on" 0 bash -c "printf 'correct horse\n' | env -u AI_VAULT_HOST -u AI_VAULT_HOST_SECRET '$BIN' settings extension.allowReveal true --password-stdin --token '$TOKEN_HUMAN' --json"
+setting extension.allowReveal >"$TMP/ext-reveal"
+[[ "$(setting_value "$TMP/ext-reveal")" == "true" ]] && ok "the extension reveal switch was stored" || bad "extension.allowReveal was not stored"
+check "set extension.autoLockMinutes (a lock sooner: no password)" 0 setting extension.autoLockMinutes 15
+setting extension.autoLockMinutes >"$TMP/ext-lock"
+[[ "$(setting_value "$TMP/ext-lock")" == "15" ]] && ok "the extension idle window was stored" || bad "extension.autoLockMinutes was not stored"
+check "turning extension.allowReveal off needs no password" 0 bash -c "env -u AI_VAULT_HOST -u AI_VAULT_HOST_SECRET '$BIN' settings extension.allowReveal false --token '$TOKEN_HUMAN' --json"
 setting bitwarden.import >"$TMP/set1"
 python3 - "$TMP/set1" <<'PY' && ok "the import policy was stored" || bad "the import policy was not stored"
 import json,sys

@@ -1,7 +1,7 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -408,6 +408,30 @@ test("vault_export copies a batch with one window, links what it creates, and sk
 	assert.equal(none.isError, true);
 	assert.match(textOf(none), /no local entries match/);
 	rmSync(join(dir, "passwords"), { force: true });
+});
+
+test("the extension's knobs are settings in the store; a plugin config file grants nothing", async () => {
+	const b = bind(aiVault, true);
+	const ctx = makeCtx().ctx;
+	answers.master(dir, PW);
+	await b.cmd("unlock", ctx);
+	// The file an older extension kept is not read any more, even when it
+	// says reveal is allowed.
+	const old = join(dir, "home", ".bw", "pi-extension");
+	mkdirSync(old, { recursive: true });
+	writeFileSync(join(old, "config.json"), JSON.stringify({ allowReveal: true, autoLockMinutes: 15 }));
+	await assert.rejects(b.tool("bw_reveal", { item: "TestService", reason: "test" }, ctx), /disabled/);
+	const on = setSetting("extension.allowReveal", "true");
+	assert.equal(on.status, 0, on.stderr);
+	try {
+		answers.master(dir, "testmaster");
+		answers.questions(dir, "n");
+		// Past the switch now: the tool asks, and the answer is the user's.
+		await assert.rejects(b.tool("bw_reveal", { item: "TestService", reason: "test" }, ctx), /declined/);
+	} finally {
+		setSetting("extension.allowReveal", "false");
+		rmSync(join(dir, "home", ".bw"), { recursive: true, force: true });
+	}
 });
 
 test("/vault export runs the same copy from the command line", async () => {

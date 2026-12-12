@@ -303,6 +303,18 @@ Bitwarden 工具每次使用前的 `Allow`。要关的是
 
 Provider 密钥是机器级的，所以只有 `time` 和 `never`：没有按进程/对话生效的 `session`，也没有每次调用都要密码的 `every`。降到 `never` 要主密码。
 
+### 插件自己的开关
+
+| 设置 | 含义 |
+|---|---|
+| `extension.autoLockMinutes` | 闲置多少分钟后锁掉 Bitwarden 会话和注入的变量（默认 **0**：整个会话有效）。窗口更长或设为 0 要主密码 |
+| `extension.keepOnResume` | `/resume` 后是否保留解锁（默认**开**）；`/new`、`/fork` 始终锁定。打开要主密码 |
+| `extension.clipboardClearSeconds` | `bw_clipboard` 复制的内容几秒后清除（默认 **30**，`0` = 不清）。更长或 0 要主密码 |
+| `extension.allowReveal` | 是否允许 `bw_reveal`（明文给模型，每次确认；默认**关**）。打开要主密码 |
+| `extension.maxInjectedEnv` | `bw_inject` 最多同时保留多少个变量（默认 **12**）；调大要主密码 |
+
+这些原来是插件自己的 `~/.bw/pi-extension/config.json`。现在存在库里，pi 和 omp 看到的是同一份，也没有明文文件可改。旧版留下的文件会在下次解锁时带进来——但 `allowReveal` 保持关闭、剪贴板保持默认，因为那个文件可能被 agent 改过。
+
 ### 设置存在哪里
 
 不在文件里。设置在 `store.json` 里面，和密码用同一把 key 封在一起，所以读写设置都需要库的 key——主密码，或一个用它打开的会话。磁盘上没有东西可改：动 `store.json` 一个字节就是篡改，整个库会被拒。旧版留下的明文 `config.json` 会在下次解锁时带进去，但只带无害的键；`confirm = false` 和 `unlock = never` 不会从文件里来，所以趁文件还是明文时做的改动什么都换不到。

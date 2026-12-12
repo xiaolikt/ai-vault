@@ -428,6 +428,22 @@ does **not** disable the direct Bitwarden tools' per-use `Allow` window. Use
 `bitwarden.confirm = false` for that. If the local vault is locked and its
 policy cannot be read, Bitwarden fails closed and still asks.
 
+### The extension's own knobs
+
+| Setting | Meaning |
+|---|---|
+| `extension.autoLockMinutes` | idle minutes before the Bitwarden session and the injected variables drop (default **0**: the unlock lasts for the session). A longer window, or 0, costs the master password |
+| `extension.keepOnResume` | keep the unlock across `/resume` (default **on**); `/new` and `/fork` always lock. Turning it on costs the master password |
+| `extension.clipboardClearSeconds` | seconds before `bw_clipboard`'s copy is cleared (default **30**, `0` = never). A longer window, or 0, costs the master password |
+| `extension.allowReveal` | allow `bw_reveal` (plain text to the model, approved per call; default **off**). Turning it on costs the master password |
+| `extension.maxInjectedEnv` | most variables `bw_inject` may keep at once (default **12**); raising it costs the master password |
+
+These used to be the extension's own `~/.bw/pi-extension/config.json`. They
+live in the store now, so pi and omp agree and there is no plaintext file to
+edit. A file left by an older version is brought in at the next unlock — with
+`allowReveal` kept off and the clipboard kept at its default, because an agent
+could have edited it.
+
 Provider credentials are machine-wide, so these keys have only `time` and
 `never`: there is no per-process `session` mode and no password-on-every-call
 `every` mode. Lowering them to `never` costs the master password.

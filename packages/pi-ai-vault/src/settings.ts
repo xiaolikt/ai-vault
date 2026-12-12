@@ -23,12 +23,21 @@ export interface Settings {
 	};
 	/** Ente's ENTE_CLI_VAULT_KEY: time expires the sealed key; never keeps it. */
 	ente: { unlock: UnlockModeName; hours: number; confirm: boolean; persisted: boolean; expiresAt: number | null };
+	/** The extension's own knobs, kept in the store so every host agrees. */
+	extension: {
+		autoLockMinutes: number;
+		keepOnResume: boolean;
+		clipboardClearSeconds: number;
+		allowReveal: boolean;
+		maxInjectedEnv: number;
+	};
 }
 
 export const DEFAULT_SETTINGS: Settings = {
 	vault: { unlock: "time", hours: 4, confirm: false, auto: false },
 	bitwarden: { unlock: "time", hours: 8, import: "ask", confirm: true, persisted: false, expiresAt: null },
 	ente: { unlock: "time", hours: 8, confirm: true, persisted: false, expiresAt: null },
+	extension: { autoLockMinutes: 0, keepOnResume: true, clipboardClearSeconds: 30, allowReveal: false, maxInjectedEnv: 12 },
 };
 
 /**

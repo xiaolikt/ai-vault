@@ -74,9 +74,7 @@ enum Cmd {
     },
     /// Show or change machine-wide settings
     Settings {
-        /// Dotted key (vault.unlock, vault.hours, vault.confirm,
-        /// bitwarden.unlock, bitwarden.hours, bitwarden.import,
-        /// bitwarden.confirm, ente.*); omit
+        /// Dotted key (vault.*, bitwarden.*, ente.*, extension.*); omit
         /// to print everything
         key: Option<String>,
         /// New value; omit to print the current one
@@ -1146,6 +1144,15 @@ fn unlock(paths: &Paths, out: &Out, password_stdin: bool, requester: &str, idle_
         // password unlock, even if no settings or entries need to change.
         write_config(paths, &store, &key, &payload.items, &payload.config)?;
     }
+    // The extension's own config.json, from before its knobs moved in here, is
+    // carried in on the first password unlock. A switch that lowers protection
+    // keeps its default, as above.
+    if let Some(extension) = config::take_extension_legacy(paths) {
+        if payload.config.extension != extension {
+            payload.config.extension = extension;
+            write_config(paths, &store, &key, &payload.items, &payload.config)?;
+        }
+    }
     // A damaged provider file must not stop the local vault from unlocking.
     let _ = sealed::reconcile(paths, Kind::Bitwarden, payload.config.bitwarden.store);
     let _ = sealed::reconcile(paths, Kind::Ente, payload.config.ente.store);
@@ -1196,6 +1203,22 @@ fn setting_key(raw: &str) -> Option<&'static str> {
         "ente.unlock" | "ente.mode" => Some("ente.unlock"),
         "ente.hours" => Some("ente.hours"),
         "ente.confirm" => Some("ente.confirm"),
+        "extension.autolockminutes" | "extension.autolock" | "autolockminutes" | "autolock" => {
+            Some("extension.autoLockMinutes")
+        }
+        "extension.keeponresume" | "keeponresume" => Some("extension.keepOnResume"),
+        "extension.clipboardclearseconds" | "extension.clipboard" => Some("extension.clipboardClearSeconds"),
+        "extension.allowreveal" | "allowreveal" => Some("extension.allowReveal"),
+        "extension.maxinjecteden" | "maxinjecteden" => Some("extension.maxInjectedEnv"),
+        _ => None,
+    }
+}
+
+/// `true`/`false` as a human types it.
+fn parse_bool(raw: &str) -> Option<bool> {
+    match raw {
+        "true" | "1" | "yes" | "on" | "ask" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
         _ => None,
     }
 }
@@ -1225,6 +1248,13 @@ fn settings_value(config: &config::Config, paths: &Paths) -> serde_json::Value {
             "confirm": config.ente.confirm,
             "persisted": ente_saved.is_some(),
             "expiresAt": ente_saved.as_ref().and_then(|s| s.expires_at),
+        },
+        "extension": {
+            "autoLockMinutes": config.extension.auto_lock_minutes,
+            "keepOnResume": config.extension.keep_on_resume,
+            "clipboardClearSeconds": config.extension.clipboard_clear_seconds,
+            "allowReveal": config.extension.allow_reveal,
+            "maxInjectedEnv": config.extension.max_injected_env,
         },
     })
 }
@@ -1277,6 +1307,23 @@ fn settings_human(config: &config::Config, paths: &Paths) -> String {
             tr("ente persisted key:", "ente 已落盘的密钥:"),
             yes_no(sealed::load(paths, Kind::Ente).ok().flatten().is_some())
         ),
+        format!(
+            "extension.autoLockMinutes: {}{}",
+            config.extension.auto_lock_minutes,
+            tr("   (0 = the whole session)", "   （0 = 整个会话）")
+        ),
+        format!("extension.keepOnResume: {}", config.extension.keep_on_resume),
+        format!(
+            "extension.clipboardClearSeconds: {}{}",
+            config.extension.clipboard_clear_seconds,
+            tr("   (0 = never clear)", "   （0 = 不自动清除）")
+        ),
+        format!(
+            "extension.allowReveal: {}{}",
+            config.extension.allow_reveal,
+            tr("   (bw_reveal: plain text to the model)", "   （bw_reveal：明文给模型）")
+        ),
+        format!("extension.maxInjectedEnv: {}", config.extension.max_injected_env),
     ]
     .join("\n")
 }
@@ -1305,7 +1352,7 @@ fn settings(
     };
     let key = setting_key(raw_key).ok_or_else(|| {
         Fault::Usage(format!(
-            "unknown setting \"{raw_key}\" — vault.unlock, vault.hours, bitwarden.unlock, bitwarden.hours, bitwarden.import, bitwarden.confirm, ente.unlock, ente.hours, ente.confirm"
+            "unknown setting \"{raw_key}\" — vault.unlock, vault.hours, vault.confirm, bitwarden.unlock, bitwarden.hours, bitwarden.import, bitwarden.confirm, ente.unlock, ente.hours, ente.confirm, extension.autoLockMinutes, extension.keepOnResume, extension.clipboardClearSeconds, extension.allowReveal, extension.maxInjectedEnv"
         ))
     })?;
 
@@ -1321,6 +1368,11 @@ fn settings(
             "ente.unlock" => config.ente.store.unlock.as_str().to_string(),
             "ente.hours" => config.ente.store.hours.to_string(),
             "ente.confirm" => config.ente.confirm.to_string(),
+            "extension.autoLockMinutes" => config.extension.auto_lock_minutes.to_string(),
+            "extension.keepOnResume" => config.extension.keep_on_resume.to_string(),
+            "extension.clipboardClearSeconds" => config.extension.clipboard_clear_seconds.to_string(),
+            "extension.allowReveal" => config.extension.allow_reveal.to_string(),
+            "extension.maxInjectedEnv" => config.extension.max_injected_env.to_string(),
             _ => config.bitwarden.import.as_str().to_string(),
         };
         out.value(json!({ "ok": true, "key": key, "value": shown }), || format!("{key}: {shown}"));
@@ -1340,12 +1392,8 @@ fn settings(
         "vault.confirm" => {
             // Turning the per-read window off is a security decision, priced
             // like the unlock policy: the master password.
-            let on = matches!(raw_value, "true" | "1" | "yes" | "on" | "ask")
-                || if matches!(raw_value, "false" | "0" | "no" | "off") {
-                    false
-                } else {
-                    return Err(Fault::Usage(format!("\"{raw_value}\" is not true or false")));
-                };
+            let on =
+                parse_bool(raw_value).ok_or_else(|| Fault::Usage(format!("\"{raw_value}\" is not true or false")))?;
             if !on {
                 verify_master(
                     paths,
@@ -1397,12 +1445,8 @@ fn settings(
             config_write(paths, &session, &previous, &config, Some(Kind::Ente))?;
         }
         "bitwarden.confirm" => {
-            let on = matches!(raw_value, "true" | "1" | "yes" | "on" | "ask")
-                || if matches!(raw_value, "false" | "0" | "no" | "off") {
-                    false
-                } else {
-                    return Err(Fault::Usage(format!("\"{raw_value}\" is not true or false")));
-                };
+            let on =
+                parse_bool(raw_value).ok_or_else(|| Fault::Usage(format!("\"{raw_value}\" is not true or false")))?;
             if !on {
                 verify_master(
                     paths,
@@ -1422,12 +1466,8 @@ fn settings(
             );
         }
         "ente.confirm" => {
-            let on = matches!(raw_value, "true" | "1" | "yes" | "on" | "ask")
-                || if matches!(raw_value, "false" | "0" | "no" | "off") {
-                    false
-                } else {
-                    return Err(Fault::Usage(format!("\"{raw_value}\" is not true or false")));
-                };
+            let on =
+                parse_bool(raw_value).ok_or_else(|| Fault::Usage(format!("\"{raw_value}\" is not true or false")))?;
             if !on {
                 verify_master(
                     paths,
@@ -1445,6 +1485,90 @@ fn settings(
                 None,
                 Some(if on { "ente.confirm=on" } else { "ente.confirm=off" }),
             );
+        }
+        "extension.autoLockMinutes" => {
+            let minutes: u32 =
+                raw_value.parse().map_err(|_| Fault::Usage(format!("\"{raw_value}\" is not a number of minutes")))?;
+            let minutes = minutes.min(24 * 60);
+            // A longer idle window, or none at all, keeps the key around longer.
+            // Weaker = never locking, or a longer idle window than one already set.
+            if minutes != config.extension.auto_lock_minutes
+                && (minutes == 0
+                    || (config.extension.auto_lock_minutes != 0 && minutes > config.extension.auto_lock_minutes))
+            {
+                verify_master(paths, &store, password_stdin, tr("keeping the vault unlocked longer", "让库解锁更久"))?;
+            }
+            config.extension.auto_lock_minutes = minutes;
+            config_write(paths, &session, &previous, &config, None)?;
+        }
+        "extension.keepOnResume" => {
+            let on =
+                parse_bool(raw_value).ok_or_else(|| Fault::Usage(format!("\"{raw_value}\" is not true or false")))?;
+            if on && !config.extension.keep_on_resume {
+                verify_master(
+                    paths,
+                    &store,
+                    password_stdin,
+                    tr("keeping the unlock across /resume", "在 /resume 后保留解锁"),
+                )?;
+            }
+            config.extension.keep_on_resume = on;
+            config_write(paths, &session, &previous, &config, None)?;
+        }
+        "extension.clipboardClearSeconds" => {
+            let seconds: u32 =
+                raw_value.parse().map_err(|_| Fault::Usage(format!("\"{raw_value}\" is not a number of seconds")))?;
+            let seconds = seconds.min(3600);
+            // Never clearing, or clearing later, keeps a secret in the clipboard longer.
+            if seconds != config.extension.clipboard_clear_seconds
+                && (seconds == 0
+                    || (config.extension.clipboard_clear_seconds != 0
+                        && seconds > config.extension.clipboard_clear_seconds))
+            {
+                verify_master(
+                    paths,
+                    &store,
+                    password_stdin,
+                    tr("keeping a copied secret longer", "让复制的密钥留得更久"),
+                )?;
+            }
+            config.extension.clipboard_clear_seconds = seconds;
+            config_write(paths, &session, &previous, &config, None)?;
+        }
+        "extension.allowReveal" => {
+            let on =
+                parse_bool(raw_value).ok_or_else(|| Fault::Usage(format!("\"{raw_value}\" is not true or false")))?;
+            if on && !config.extension.allow_reveal {
+                verify_master(
+                    paths,
+                    &store,
+                    password_stdin,
+                    tr("enabling bw_reveal (plain text to the model)", "启用 bw_reveal（明文给模型）"),
+                )?;
+            }
+            config.extension.allow_reveal = on;
+            config_write(paths, &session, &previous, &config, None)?;
+            audit::append(
+                &paths.audit(),
+                "cli",
+                "settings",
+                None,
+                Some(if on { "extension.allowReveal=on" } else { "extension.allowReveal=off" }),
+            );
+        }
+        "extension.maxInjectedEnv" => {
+            let max: u32 = raw_value.parse().map_err(|_| Fault::Usage(format!("\"{raw_value}\" is not a number")))?;
+            let max = max.clamp(1, 64);
+            if max > config.extension.max_injected_env {
+                verify_master(
+                    paths,
+                    &store,
+                    password_stdin,
+                    tr("allowing more injected variables", "允许更多注入变量"),
+                )?;
+            }
+            config.extension.max_injected_env = max;
+            config_write(paths, &session, &previous, &config, None)?;
         }
         _ => {
             let import = ImportPolicy::parse(raw_value)

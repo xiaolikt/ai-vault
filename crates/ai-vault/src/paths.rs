@@ -36,6 +36,15 @@ impl Paths {
         self.dir.join("config.json")
     }
 
+    /// The pi/omp extension's own config, from before its knobs moved into the
+    /// store. `OMP_VAULT_BW_DIR` is where the extension lets a caller put it.
+    pub fn extension_config(&self) -> PathBuf {
+        let dir = env::var_os("OMP_VAULT_BW_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home().join(".bw").join("pi-extension"));
+        dir.join("config.json")
+    }
+
     /// The machine-wide token `never` mode keeps, so no prompt is ever needed.
     pub fn auto_session(&self) -> PathBuf {
         self.dir.join("agent.session.json")

@@ -1030,7 +1030,7 @@ const HELP = [
 	tr("/vault unlock | lock               unlock / lock (clears this session's grants)", "/vault unlock | lock               解锁 / 锁定（清空本会话的授权）"),
 	tr("/vault mode [never|time|session]   show/switch the unlock policy (switching needs the master password)", "/vault mode [never|time|session]   查看/切换解锁模式（切换要主密码）"),
 	tr("/vault confirm [off|on]           a window per read while unlocked (off asks the master password)", "/vault confirm [off|on]           解锁后每次读取是否弹确认窗（关要主密码）"),
-	tr("/vault settings [key value]        show/change settings (vault.unlock, bitwarden.*, ente.* …)", "/vault settings [键 值]            查看/修改设置（vault.unlock、bitwarden.*、ente.* …）"),
+	tr("/vault settings [key value]        show/change settings (vault.*, bitwarden.*, ente.*, extension.*)", "/vault settings [键 值]            查看/修改设置（vault.*、bitwarden.*、ente.*、extension.*）"),
 	tr("/vault ente-key                    save Ente's ENTE_CLI_VAULT_KEY (no keychain, no login)", "/vault ente-key                    保存 ente 的 ENTE_CLI_VAULT_KEY（免钥匙串/免登录）"),
 	tr("/vault status                      state and grants left", "/vault status                      状态与授权剩余时间"),
 	tr("/vault list                        local entry metadata", "/vault list                        本地条目元数据"),

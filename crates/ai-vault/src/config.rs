@@ -245,6 +245,54 @@ impl Default for EntePolicy {
     }
 }
 
+/// Knobs the pi/omp extension used to keep in its own
+/// `~/.bw/pi-extension/config.json`. They live in the store now: one machine,
+/// one answer, and inside the ciphertext like every other setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionPolicy {
+    /// Minutes of idle before the vault locks and the injected variables go;
+    /// 0 = the unlock lasts for the whole session.
+    #[serde(default)]
+    pub auto_lock_minutes: u32,
+    /// Keep the unlock across `/resume`; a `/new` or `/fork` always locks.
+    #[serde(default = "default_keep_on_resume")]
+    pub keep_on_resume: bool,
+    /// Seconds before a copied secret is cleared; 0 = never.
+    #[serde(default = "default_clipboard_seconds")]
+    pub clipboard_clear_seconds: u32,
+    /// Allow `bw_reveal`: the plaintext goes to the model, approved per call.
+    #[serde(default)]
+    pub allow_reveal: bool,
+    /// Most environment variables `bw_inject` may have live at once.
+    #[serde(default = "default_max_injected_env")]
+    pub max_injected_env: u32,
+}
+
+fn default_keep_on_resume() -> bool {
+    true
+}
+
+fn default_clipboard_seconds() -> u32 {
+    30
+}
+
+fn default_max_injected_env() -> u32 {
+    12
+}
+
+impl Default for ExtensionPolicy {
+    fn default() -> Self {
+        ExtensionPolicy {
+            auto_lock_minutes: 0,
+            keep_on_resume: default_keep_on_resume(),
+            clipboard_clear_seconds: default_clipboard_seconds(),
+            allow_reveal: false,
+            max_injected_env: default_max_injected_env(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Config {
     #[serde(default)]
@@ -255,6 +303,9 @@ pub struct Config {
     /// `never` keeps it without an expiry.
     #[serde(default)]
     pub ente: EntePolicy,
+    /// The pi/omp extension's own knobs, kept here so every host agrees.
+    #[serde(default)]
+    pub extension: ExtensionPolicy,
     /// Rotated when the vault revokes all cached unlocks. Not a user setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_epoch: Option<u64>,
@@ -281,6 +332,40 @@ pub fn take_legacy(paths: &Paths) -> Option<Config> {
     config.bitwarden.confirm = true;
     config.ente.confirm = true;
     Some(config)
+}
+
+/// The pi/omp extension's old plaintext config, returned once so the next
+/// unlock can carry its values in; the file is then removed. What lowers
+/// protection keeps the default: `allowReveal` comes in off, a clipboard that
+/// never clears stays at the default, and the injected-variable cap is not
+/// raised, because an agent could have edited the file.
+pub fn take_extension_legacy(paths: &Paths) -> Option<ExtensionPolicy> {
+    let text = fs::read_to_string(paths.extension_config()).ok()?;
+    let _ = fs::remove_file(paths.extension_config());
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Legacy {
+        #[serde(default)]
+        auto_lock_minutes: u32,
+        #[serde(default = "default_keep_on_resume")]
+        keep_on_resume: bool,
+        #[serde(default = "default_clipboard_seconds")]
+        clipboard_clear_seconds: u32,
+        #[serde(default = "default_max_injected_env")]
+        max_injected_env: u32,
+    }
+    let legacy: Legacy = serde_json::from_str(&text).ok()?;
+    Some(ExtensionPolicy {
+        auto_lock_minutes: legacy.auto_lock_minutes,
+        keep_on_resume: legacy.keep_on_resume,
+        clipboard_clear_seconds: if legacy.clipboard_clear_seconds == 0 {
+            default_clipboard_seconds()
+        } else {
+            legacy.clipboard_clear_seconds
+        },
+        allow_reveal: false,
+        max_injected_env: legacy.max_injected_env.clamp(1, default_max_injected_env()),
+    })
 }
 
 #[cfg(test)]
@@ -338,5 +423,30 @@ mod tests {
         assert_eq!(parsed.bitwarden.import, ImportPolicy::Ask);
         assert!(parsed.bitwarden.confirm);
         assert_eq!(parsed.bitwarden.store.hours, 8);
+    }
+
+    #[test]
+    fn the_extension_defaults_match_the_ones_the_extension_had() {
+        let extension = Config::default().extension;
+        assert_eq!(extension.auto_lock_minutes, 0, "a session-lifetime unlock");
+        assert!(extension.keep_on_resume);
+        assert_eq!(extension.clipboard_clear_seconds, 30);
+        assert!(!extension.allow_reveal);
+        assert_eq!(extension.max_injected_env, 12);
+    }
+
+    #[test]
+    fn extension_knobs_round_trip_in_the_store_format() {
+        let config: Config = serde_json::from_str(
+            r#"{"extension":{"autoLockMinutes":15,"keepOnResume":false,"clipboardClearSeconds":0,"allowReveal":true,"maxInjectedEnv":4}}"#,
+        )
+        .unwrap();
+        assert_eq!(config.extension.auto_lock_minutes, 15);
+        assert!(!config.extension.keep_on_resume);
+        assert_eq!(config.extension.clipboard_clear_seconds, 0);
+        assert!(config.extension.allow_reveal);
+        assert_eq!(config.extension.max_injected_env, 4);
+        let written = serde_json::to_value(config).unwrap();
+        assert_eq!(written["extension"]["autoLockMinutes"], 15);
     }
 }

@@ -46,7 +46,7 @@
  */
 
 import { spawn, spawnSync } from "node:child_process";
-import { constants as fsConstants, accessSync, existsSync, readFileSync, promises as fs } from "node:fs";
+import { constants as fsConstants, accessSync, existsSync, promises as fs } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition, ToolResultEventResult } from "@earendil-works/pi-coding-agent";
@@ -57,83 +57,24 @@ import type { Draft, VaultItem } from "./types.js";
 import { onSessionLeave, sessionLabel, withTier } from "./host.js";
 import { confirmWindow, hasDisplay, promptSecret } from "./prompt.js";
 import { npmShimLaunch, type CliLaunch } from "./cli.js";
-import { getSettingsSafe, settingsCli, type SettingsAuth } from "./settings.js";
+import { getSettingsSafe, settingsCli, type Settings, type SettingsAuth } from "./settings.js";
 import { tr } from "./i18n.js";
 import { scrubDeep, scrubText } from "./scrub.js";
 
 // ---------------------------------------------------------------------------
-// Configuration (defaults overridable via ~/.bw/pi-extension/config.json)
+// Configuration: the extension's knobs are settings in the store
 // ---------------------------------------------------------------------------
 const STATE_DIR = process.env.OMP_VAULT_BW_DIR ?? path.join(homedir(), ".bw", "pi-extension");
-const CONFIG_PATH = path.join(STATE_DIR, "config.json");
 
-const DEFAULTS = {
-	/** Idle minutes before the vault session and injected secrets drop.
-	 *  0 = unlock lasts for the whole pi session (lock only on /bw lock or exit). */
-	autoLockMinutes: 0,
-	/** Keep the unlock state when switching sessions with /resume in the same pi process. */
-	keepOnResume: true,
-	/** Clipboard auto-clear delay. */
-	clipboardClearSeconds: 30,
-	/** Allow bw_reveal (plain-text secret to the model, per-call confirmation). */
-	allowReveal: false,
-	/** Upper bound on concurrently injected env vars. */
-	maxInjectedEnv: 12,
-};
-
-function loadConfig(): typeof DEFAULTS {
-	type Config = typeof DEFAULTS;
-	const fail = (key: keyof Config, expected: string, fallback: unknown) =>
-		process.stderr.write(
-			`pi-bitwarden: invalid ${key} in ${CONFIG_PATH} (expected ${expected}); using ${String(fallback)}\n`,
-		);
-	const int = (
-		raw: Record<string, unknown>,
-		key: keyof Config,
-		min: number,
-		max: number,
-		invalidFallback: number = DEFAULTS[key] as number,
-	): number => {
-		const value = raw[key];
-		if (value === undefined) return DEFAULTS[key] as number;
-		if (typeof value === "number" && Number.isInteger(value) && value >= min && value <= max) return value;
-		fail(key, `integer ${min}..${max}`, invalidFallback);
-		return invalidFallback;
-	};
-	const bool = (raw: Record<string, unknown>, key: keyof Config, invalidValue: boolean): boolean => {
-		const fallback = DEFAULTS[key] as boolean;
-		const value = raw[key];
-		if (value === undefined) return fallback;
-		if (typeof value === "boolean") return value;
-		// Explicit but wrong type: fail closed for security switches.
-		fail(key, "true or false", invalidValue);
-		return invalidValue;
-	};
-
-	let parsed: unknown;
-	try {
-		parsed = JSON.parse(readFileSync(CONFIG_PATH, "utf-8"));
-	} catch {
-		return { ...DEFAULTS };
-	}
-	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { ...DEFAULTS };
-	const raw = parsed as Record<string, unknown>;
-	return {
-		autoLockMinutes: int(raw, "autoLockMinutes", 0, 10_080, 15),
-		keepOnResume: bool(raw, "keepOnResume", false),
-		clipboardClearSeconds: int(raw, "clipboardClearSeconds", 0, 3600),
-		allowReveal: bool(raw, "allowReveal", false),
-		maxInjectedEnv: int(raw, "maxInjectedEnv", 1, 64),
-	};
+/**
+ * The extension's own knobs (idle lock, clipboard, injected variables,
+ * reveal) are settings in the store now, like every other switch: one machine,
+ * one answer, inside the ciphertext. A locked store means the defaults.
+ */
+async function extensionConfig(): Promise<Settings["extension"]> {
+	return (await getSettingsSafe()).extension;
 }
 
-const CONFIG = loadConfig();
-/** 0 = no idle lock (session-lifetime unlock). */
-const autoLockMs = CONFIG.autoLockMinutes > 0 ? CONFIG.autoLockMinutes * 60_000 : 0;
-const CLIPBOARD_CLEAR_TEXT =
-	CONFIG.clipboardClearSeconds > 0
-		? `auto-cleared after ${CONFIG.clipboardClearSeconds}s`
-		: "auto-clear disabled (lock/exit still clear)";
 const BW_TIMEOUT_MS = 120_000;
 
 /** Env names the model may never claim (shell/loader injection vectors + Bitwarden internals). */
@@ -637,9 +578,12 @@ function touchActivity(st: BwState): void {
 	st.lastActivity = Date.now();
 }
 
-function startAutoLock(st: BwState, ctx: ExtensionContext | undefined): void {
+async function startAutoLock(st: BwState, ctx: ExtensionContext | undefined): Promise<void> {
 	st.lastActivity = Date.now();
-	if (st.lockTimer || !autoLockMs) return;
+	if (st.lockTimer) return;
+	const { autoLockMinutes } = await extensionConfig();
+	const autoLockMs = autoLockMinutes > 0 ? autoLockMinutes * 60_000 : 0;
+	if (!autoLockMs) return;
 	const tick = () => {
 		if (st.key && autoLockMs && Date.now() - st.lastActivity > autoLockMs) {
 			void lock(st, "auto-idle");
@@ -729,7 +673,7 @@ async function ensureUnlocked(st: BwState, ctx: ExtensionContext | undefined, si
 					st.key = saved.key;
 					st.verifiedAt = Date.now();
 					acquireSessionKey();
-					startAutoLock(st, ctx);
+					await startAutoLock(st, ctx);
 					return saved.key;
 				}
 			}
@@ -764,7 +708,7 @@ async function ensureUnlocked(st: BwState, ctx: ExtensionContext | undefined, si
 		st.key = key;
 		st.verifiedAt = Date.now();
 		acquireSessionKey();
-		startAutoLock(st, ctx);
+		await startAutoLock(st, ctx);
 		if ((!auth || auth.current()) && epoch === st.epoch) {
 			// Provider keys are machine-wide (`never` or `time`), so keep the key
 			// where the CLI can hand it back; the file's expiry comes from the
@@ -1353,8 +1297,9 @@ async function copyToClipboard(value: string): Promise<void> {
 		clipboardTimer.unref?.();
 		throw new Error("Bitwarden was locked while copying; the clipboard is being cleared.");
 	}
-	if (CONFIG.clipboardClearSeconds > 0) {
-		clipboardTimer = setTimeout(() => void clearClipboardIfOwner(), CONFIG.clipboardClearSeconds * 1000);
+	const { clipboardClearSeconds } = await extensionConfig();
+	if (clipboardClearSeconds > 0) {
+		clipboardTimer = setTimeout(() => void clearClipboardIfOwner(), clipboardClearSeconds * 1000);
 		clipboardTimer.unref?.();
 	}
 }
@@ -1588,8 +1533,9 @@ export function registerBitwarden(pi: ExtensionAPI, st: BwState, ompHost: boolea
 					throw new Error(`Invalid field "${field}". Use password | totp | code | notes | field:<name>.`);
 				}
 				const envName = normalizeEnvName(params.env);
-				if (!st.injected.has(envName) && st.injected.size >= CONFIG.maxInjectedEnv) {
-					throw new Error(`Too many injected vars (max ${CONFIG.maxInjectedEnv}). Run /bw clear to drop some.`);
+				const cfg = await extensionConfig();
+				if (!st.injected.has(envName) && st.injected.size >= cfg.maxInjectedEnv) {
+					throw new Error(`Too many injected vars (max ${cfg.maxInjectedEnv}). Run /bw clear to drop some.`);
 				}
 
 				const replaced = st.injected.get(envName);
@@ -1605,7 +1551,9 @@ export function registerBitwarden(pi: ExtensionAPI, st: BwState, ompHost: boolea
 						`\n\nCommands run by the AI in this session will see $${envName}.` +
 						`\nThe value itself is never shown to the AI nor stored in the chat.` +
 						`\nDropped on ` +
-						(autoLockMs ? `idle lock (${Math.round(autoLockMs / 60000)} min) or /bw lock` : `/bw lock or session end`) +
+						(cfg.autoLockMinutes > 0
+							? `idle lock (${cfg.autoLockMinutes} min) or /bw lock`
+							: `/bw lock or session end`) +
 						`.`,
 					signal,
 				);
@@ -1716,9 +1664,8 @@ export function registerBitwarden(pi: ExtensionAPI, st: BwState, ompHost: boolea
 		name: "bw_clipboard",
 		label: "Bitwarden clipboard",
 		description:
-			"Copy a Bitwarden secret to the system clipboard; " +
-			CLIPBOARD_CLEAR_TEXT +
-			". The value never enters the conversation. Confirmation follows bitwarden.confirm (default on). " +
+			"Copy a Bitwarden secret to the system clipboard; it is cleared after extension.clipboardClearSeconds (0 = never). " +
+			"The value never enters the conversation. Confirmation follows bitwarden.confirm (default on). " +
 			"field: 'password' (default) | 'totp' (seed) | 'code' (rotating TOTP code) | 'notes' | 'field:<customFieldName>'.",
 		promptSnippet: "Copy a Bitwarden secret to clipboard (auto-clear)",
 		parameters: bwSecretParams,
@@ -1732,7 +1679,7 @@ export function registerBitwarden(pi: ExtensionAPI, st: BwState, ompHost: boolea
 				"Bitwarden: copy secret to clipboard",
 				params.item,
 				field,
-				`The value is copied to the system clipboard; ${CLIPBOARD_CLEAR_TEXT}. It never enters the chat.`,
+				`The value is copied to the system clipboard; it is cleared after extension.clipboardClearSeconds. It never enters the chat.`,
 				signal,
 			);
 			if (!approved) throw new Error("User declined.");
@@ -1742,8 +1689,8 @@ export function registerBitwarden(pi: ExtensionAPI, st: BwState, ompHost: boolea
 			rememberScrubValue("CLIPBOARD", value);
 			await copyToClipboard(value);
 			await auditEvent("clipboard", `allow item="${itemName}" field=${field}`, st.sessionLabel);
-			const clears =
-				CONFIG.clipboardClearSeconds > 0 ? `Clears in ${CONFIG.clipboardClearSeconds}s.` : "Auto-clear disabled.";
+			const { clipboardClearSeconds } = await extensionConfig();
+			const clears = clipboardClearSeconds > 0 ? `Clears in ${clipboardClearSeconds}s.` : "Auto-clear disabled.";
 			return {
 				content: [{ type: "text", text: `Copied "${itemName}" (${field}) to clipboard. ${clears}` }],
 				details: { item: itemName, field },
@@ -1758,7 +1705,7 @@ export function registerBitwarden(pi: ExtensionAPI, st: BwState, ompHost: boolea
 		label: "Bitwarden reveal (danger)",
 		description:
 			"Return a Bitwarden secret in PLAIN TEXT. DANGEROUS: the value will be sent to the LLM provider and stored in the session file. " +
-			"Requires explicit user confirmation every single call, and is disabled unless allowReveal is set in the config. " +
+			"Requires explicit user confirmation every single call, and is disabled unless extension.allowReveal is set. " +
 			"Only use when bw_inject / bw_clipboard genuinely cannot do the job. " +
 			"field: 'password' (default) | 'totp' (seed) | 'code' (rotating TOTP code) | 'notes' | 'field:<customFieldName>'.",
 		promptSnippet: "Reveal a Bitwarden secret in plain text (per-call approval)",
@@ -1767,8 +1714,8 @@ export function registerBitwarden(pi: ExtensionAPI, st: BwState, ompHost: boolea
 		],
 		parameters: bwRevealParams,
 		async execute(_id, params, signal, _onUpdate, ctx) {
-			if (!CONFIG.allowReveal) {
-				throw new Error("bw_reveal is disabled in this installation (set allowReveal in ~/.bw/pi-extension/config.json to enable it).");
+			if (!(await extensionConfig()).allowReveal) {
+				throw new Error("bw_reveal is disabled: enable it with `ai-vault settings extension.allowReveal true` (costs the master password).");
 			}
 			const field = (params.field ?? "password").trim();
 			if (!FIELD_RE.test(field)) throw new Error(`Invalid field "${field}".`);
@@ -1874,12 +1821,14 @@ export function registerBitwarden(pi: ExtensionAPI, st: BwState, ompHost: boolea
 			} catch (e: unknown) {
 				cli = `error: ${tail(e instanceof Error ? e.message : String(e), 80)}`;
 			}
+			const cfg = await extensionConfig();
+			const autoLockMs = cfg.autoLockMinutes > 0 ? cfg.autoLockMinutes * 60_000 : 0;
 			const ttl = st.key && autoLockMs ? Math.max(0, Math.round((autoLockMs - (Date.now() - st.lastActivity)) / 60000)) : 0;
 			ctx.ui.notify(
 				`bw CLI: ${cli}\n` +
 					`extension: ${st.key ? (autoLockMs ? `unlocked (auto-lock in ${ttl} min)` : "unlocked (session-lifetime)") : "locked"}\n` +
 					`injected env: ${injectedListText(st)}\n` +
-					`bw_reveal: ${CONFIG.allowReveal ? "enabled" : "disabled"}`,
+					`bw_reveal: ${cfg.allowReveal ? "enabled" : "disabled"}`,
 				"info",
 			);
 		},
@@ -1890,7 +1839,7 @@ export function registerBitwarden(pi: ExtensionAPI, st: BwState, ompHost: boolea
 	// /resume keeps it when keepOnResume is set. Which event reports that is
 	// the host's business (see host.ts).
 	onSessionLeave(pi, ompHost, async (reason, ctx) => {
-		if (reason === "resume" && CONFIG.keepOnResume) return;
+		if (reason === "resume" && (await extensionConfig()).keepOnResume) return;
 		await lock(st, `session-${reason}`);
 		safeStatus(ctx, undefined);
 	});
