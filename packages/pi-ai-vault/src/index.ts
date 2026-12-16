@@ -18,16 +18,18 @@ import {
 	auditEvent,
 	lookupBitwardenItem,
 	newBwState,
+	normalizeEnvName,
 	pullBitwardenItems,
 	queryBitwarden,
 	findBitwardenFolder,
 	registerBitwarden,
+	runWithSecret,
 	saveLocalItemToBitwarden,
 	type BitwardenMeta,
 	type BitwardenSaveResult,
 	type BwState,
 } from "./bitwarden.js";
-import { CliError } from "./cli.js";
+import { CliError, EXIT } from "./cli.js";
 import { ITEM_TYPES, isSecretField, parseItemType } from "./import-map.js";
 import type { Draft, ItemType, ItemSummary, VaultItem } from "./types.js";
 import { registerEnte } from "./ente.js";
@@ -70,7 +72,7 @@ interface UnlockResult {
 interface ListResult {
 	ok: boolean;
 	count: number;
-	items: { name: string; username?: string | null; uris: string[]; updatedAt: string }[];
+	items: ItemSummary[];
 }
 
 interface RemovingResult {
@@ -120,7 +122,17 @@ const describe = (error: unknown): string => (error instanceof Error ? error.mes
 /** What a tool call hands back; every error path uses the same shape. */
 interface ToolOutcome {
 	content: { type: "text"; text: string }[];
-	details: { ok?: boolean; denied?: boolean; item?: string; via?: string; count?: number };
+	details: {
+		ok?: boolean;
+		denied?: boolean;
+		item?: string;
+		via?: string;
+		count?: number;
+		field?: string;
+		env?: string;
+		exit?: number;
+		truncated?: boolean;
+	};
 	isError?: boolean;
 }
 
@@ -322,8 +334,8 @@ function vaultListTool(scope: Scope): ToolDefinition<typeof vaultListParams, { o
 		description:
 			"List entries in the machine-wide ai-vault store (metadata only: name, username, uris). " +
 			"This is NOT Bitwarden — use bw_list to query Bitwarden live, and vault_import to copy Bitwarden logins into this store. " +
-			"Use vault_get to read a secret; that opens a confirm window and the grant expires.",
-		promptSnippet: "List local vault metadata; secrets need vault_get plus a user grant.",
+			"Use vault_get to read one entry's metadata; use vault_run to use a secret without showing it.",
+		promptSnippet: "List local vault metadata (no secrets); vault_get reads one entry's metadata, vault_run uses a secret.",
 		parameters: vaultListParams,
 		async execute(_id, _params, signal, _onUpdate, ctx) {
 			const auth = await ensureUnlocked(scope, ctx, signal);
@@ -346,14 +358,42 @@ function vaultListTool(scope: Scope): ToolDefinition<typeof vaultListParams, { o
 
 const vaultGetParams = Type.Object({
 	name: Type.String({ description: "Entry name, e.g. 'cloudcone-panel'" }),
-	reason: Type.Optional(Type.String({ description: "Why this secret is needed (shown to the user in the confirm window)" })),
+	reason: Type.Optional(Type.String({ description: "Optional context, used only when reporting a Bitwarden hit" })),
 });
 type VaultGetDetails = { ok?: boolean; denied?: boolean; item?: string; via?: string };
 
 /**
- * The local vault is the first stop; Bitwarden is the fallback. A hit there is
- * offered to the user twice: read it this once, then optionally import it so
- * later reads never touch Bitwarden.
+ * Metadata of a Bitwarden draft without any secret value: what vault_get may
+ * show. Passwords, TOTP seeds, keys, PINs, card numbers, note bodies (a secure
+ * note *is* its body) and hidden custom fields are all left out.
+ */
+function draftMetadata(draft: Draft): Record<string, unknown> {
+	const fields: Record<string, string> = {};
+	if (draft.username) fields.username = draft.username;
+	if (draft.type !== "login" && draft.data) {
+		for (const [key, value] of Object.entries(draft.data)) {
+			if (key === "password" || isSecretField(draft.type, key)) continue;
+			if (typeof value === "string" && value.length > 0) fields[key] = value;
+		}
+	}
+	for (const field of draft.fields ?? []) {
+		if (field.type !== 1 && field.name && field.value) fields[field.name] = field.value;
+	}
+	return {
+		name: draft.name,
+		type: draft.type,
+		username: draft.username ?? null,
+		uris: draft.uris ?? [],
+		fields,
+		hasNotes: !!(draft.notes && draft.notes.length > 0),
+	};
+}
+
+/**
+ * The local vault is the first stop; Bitwarden is the fallback. A hit is shown
+ * as metadata only; it can be imported so later reads never touch Bitwarden.
+ * No secret is ever returned here: Bitwarden values are used with bw_run /
+ * bw_inject, local ones with vault_run.
  */
 async function bitwardenFallback(
 	scope: Scope,
@@ -377,13 +417,14 @@ async function bitwardenFallback(
 	if (!auth.current()) return cancelled();
 	if (!hit) return fail(`${missing} — not in Bitwarden either${reason ? ` (reason: ${reason})` : ""}`);
 	const draft = hit.draft;
-	const secret = draft.type === "login" ? draft.password : (draft.data?.[ITEM_TYPES[draft.type].primary ?? ""] ?? "");
+	const metadata = draftMetadata(draft);
+	const useHint = "Secrets are withheld; use bw_run (or bw_inject) to use this Bitwarden entry without showing it.";
 
-	const asValue = (via: string): ToolOutcome => !auth.current() ? cancelled() : ({
+	const responded = (via: string, note: string): ToolOutcome => !auth.current() ? cancelled() : ({
 		content: [
 			{
 				type: "text" as const,
-				text: JSON.stringify({ ...draft, password: secret ?? draft.password, via }, null, 1),
+				text: JSON.stringify({ ...metadata, via, note }, null, 1),
 			},
 		],
 		details: { item: draft.name, via },
@@ -402,114 +443,228 @@ async function bitwardenFallback(
 			if (!auth.current()) return cancelled();
 			return fail(`found "${draft.name}" in Bitwarden but could not import it: ${describe(error)}`);
 		}
-		return asValue("imported-from-bitwarden");
+		return responded("imported-from-bitwarden", "Imported into ai-vault. Secrets are withheld; use vault_run to use it.");
 	};
 
 	const settings = await getSettingsSafe(signal, auth);
 	const policy = settings.bitwarden.import;
-	const confirmRead = settings.bitwarden.confirm;
 	if (!auth.current()) return cancelled();
 	if (policy === "always") {
 		// bitwarden.import = always: the user opted into pulling hits in silently.
 		return importIt();
 	}
-
-	if (confirmRead) {
-		const allow = await confirmWindow(
-			dialogs(ctx),
-			tr("pi-ai-vault · found in Bitwarden", "pi-ai-vault · Bitwarden 里找到"),
-			tr(
-				`Not in the local store as "${forDialog(name)}", but Bitwarden has:\n${forDialog(hit.label)}\n\nRead it this once?`,
-				`本地库没有「${forDialog(name)}」，Bitwarden 里有：\n${forDialog(hit.label)}\n\n读取这一次吗？`,
-			),
-			signal,
-		);
-		if (!auth.current()) return cancelled();
-		if (!allow) return fail(`user denied reading "${draft.name}" from Bitwarden — do not retry`, true);
-	}
-	if (policy === "never") return asValue("bitwarden-once");
+	if (policy === "never") return responded("bitwarden-meta", useHint);
 
 	const confirmed = await confirmWindow(
 		dialogs(ctx),
 		tr("pi-ai-vault · import into ai-vault", "pi-ai-vault · 导入到 ai-vault"),
 		tr(
-			`Write "${forDialog(draft.name)}" into ai-vault?\n\nAllow → read from the local store from now on (no password under the current unlock policy)\nDeny → use it once only; nothing is written to the local store`,
-			`把「${forDialog(draft.name)}」写进 ai-vault 吗？\n\n允许 → 以后直接读本地库（按当前解锁模式，可能免密）\n拒绝 → 只用这一次，不写入本地库`,
+			`Not in the local store as "${forDialog(name)}", but Bitwarden has:\n${forDialog(hit.label)}\n\nWrite "${forDialog(draft.name)}" into ai-vault?\n\nAllow → vault_run can use it from the local store from now on\nDeny → nothing is written; use bw_run to use the Bitwarden entry`,
+			`本地库没有「${forDialog(name)}」，Bitwarden 里有：\n${forDialog(hit.label)}\n\n把「${forDialog(draft.name)}」写进 ai-vault 吗？\n\n允许 → 以后可以用 vault_run 从本地库使用\n拒绝 → 不写入；用 bw_run 使用 Bitwarden 里的这一条`,
 		),
 		signal,
 	);
 	if (!auth.current()) return cancelled();
-	return confirmed ? importIt() : asValue("bitwarden-once");
+	return confirmed ? importIt() : responded("bitwarden-meta", useHint);
 }
 
 function vaultGetTool(scope: Scope, bw: BwState): ToolDefinition<typeof vaultGetParams, VaultGetDetails> {
-	const viaOf = (stdout: string): string => {
-		try {
-			return (JSON.parse(stdout) as { via?: string }).via ?? "grant";
-		} catch {
-			return "grant";
-		}
-	};
 	const tool: ToolDefinition<typeof vaultGetParams, VaultGetDetails> = {
 		name: "vault_get",
-		label: "Vault: read a secret (local first, Bitwarden second)",
+		label: "Vault: read entry metadata (never the secret)",
 		description:
-			"Read one secret. The machine-wide ai-vault store is asked first; that is the vault the agent may use freely, and in `never` unlock mode it answers without any window. " +
-			"If the entry is not local, Bitwarden is searched: the user is shown the hit, then asked whether to read it once or import it into ai-vault (the read prompt is skipped when bitwarden.confirm is off). " +
-			"If the user denies, do not retry. Use bw_run when the value must never enter the chat.",
-		promptSnippet: "Read a secret: local vault first, then Bitwarden (with an import offer).",
+			"Read one entry's metadata from the machine-wide ai-vault store: name, type, username, URIs, non-secret fields, and whether it has notes. " +
+			"Secrets (passwords, TOTP seeds, keys, PINs, card numbers, note bodies, hidden fields) NEVER leave the vault through this tool. " +
+			"To use a secret without showing it to the model, call vault_run: it runs a command with $VAULT_SECRET in its environment and scrubs the output. " +
+			"If the entry is not local, Bitwarden is searched and metadata is reported; the entry can be imported into ai-vault (following bitwarden.import). " +
+			"Use vault_list to browse local entries; bw_list / bw_run for live Bitwarden.",
+		promptSnippet: "Read one vault entry's metadata (no secrets); use vault_run to use a secret",
+		promptGuidelines: [
+			"Use vault_get to inspect an entry (username, URIs, field names); it never returns the secret.",
+			"Use vault_run for a command that needs the secret; reference it as $VAULT_SECRET and prefer piping it into the consumer.",
+		],
 		parameters: vaultGetParams,
 		async execute(_id, params, signal, _onUpdate, ctx) {
 			const auth = await ensureUnlocked(scope, ctx, signal);
 			if (!auth) return fail(LOCKED);
-			const base = ["get", params.name, ...(params.reason ? ["--reason", params.reason] : []), ...tokenArgs(auth)];
 			try {
-				try {
-					const run = await cli.run([...base, "--json"], callOpts(auth, signal));
+				const result = await cli.json<ListResult>(["list", ...tokenArgs(auth)], callOpts(auth, signal));
+				if (!auth.current()) return fail(tr("cancelled: vault session changed", "已取消：密码库会话已更改"), true);
+				const wanted = params.name.trim().toLowerCase();
+				const hit = result.items.find((item) => item.name.toLowerCase() === wanted);
+				if (hit) {
 					setStatus(ctx, scope, "·ok");
 					return {
-						content: [{ type: "text" as const, text: run.stdout.trim() }],
-						details: { item: params.name, via: viaOf(run.stdout) },
+						content: [
+							{
+								type: "text" as const,
+								text: JSON.stringify(
+									{ ...hit, via: "local", note: "Secrets are withheld; use vault_run to use this entry's secret." },
+									null,
+									1,
+								),
+							},
+						],
+						details: { item: hit.name, via: "local" },
 					};
-				} catch (error) {
-					if (error instanceof CliError && error.needsUi === "confirm") {
-						const sub = subagentId(ctx);
-						const allowed = await confirmWindow(
-							dialogs(ctx),
-							tr("ai-vault · read local password", "ai-vault · 读取本地密码"),
-							tr(`Entry: ${forDialog(params.name)}\nRequester: ${sub ? `subagent ${forDialog(sub, 32)}` : "main session"}\nReason: ${forDialog(params.reason ?? "(none given)", 120)}\n\n`, `条目: ${forDialog(params.name)}\n请求方: ${sub ? `子代理 ${forDialog(sub, 32)}` : "主会话"}\n原因: ${forDialog(params.reason ?? "(未说明)", 120)}\n\n`) +
-								tr("Allowing lets the same requester read it again for 5 minutes. The password enters the conversation.", "允许后 5 分钟内同一请求方可再次读取。密码会进入对话。"),
-							auth.signal,
-						);
-						// Relaying is our privilege as the host: sign the answer under the
-						// host secret so the CLI can tell us from the model's own bash.
-						const token = auth.token ?? "";
-						const approval = cli.host.approve(token, params.name, allowed);
-						if (!approval) {
-							return fail("cannot relay an approval: no host secret for this session — run /vault unlock again");
-						}
-						const run = await cli.run([...base, "--json", "--answer-stdin", "--approval", approval], {
-							stdin: allowed ? "y\n" : "n\n",
-							...callOpts(auth, signal),
-						});
-						setStatus(ctx, scope, "·granted");
-						return {
-							content: [{ type: "text" as const, text: run.stdout.trim() }],
-							details: { item: params.name, via: viaOf(run.stdout) },
-						};
-					}
-					if (error instanceof CliError && /^no such entry/.test(error.message)) {
-						return await bitwardenFallback(scope, auth, ctx, bw, params.name, params.reason, error.message, auth.signal);
-					}
-					throw error;
 				}
+				const names = result.items.map((item) => item.name);
+				const missing = `no such entry: "${params.name}". available: ${names.length > 0 ? names.join(", ") : "(empty)"}`;
+				return await bitwardenFallback(scope, auth, ctx, bw, params.name, params.reason, missing, auth.signal);
 			} catch (error) {
 				if (error instanceof CliError && error.denied) setStatus(ctx, scope, "·denied");
 				return failure(scope, auth, error);
 			}
 		},
 	};
-	return tool;
+	return withTier(tool, "read");
+}
+
+const vaultRunParams = Type.Object({
+	name: Type.String({ description: "Local ai-vault entry name, e.g. 'github'" }),
+	command: Type.String({ description: "Shell command; use $VAULT_SECRET for the value" }),
+	field: Type.Optional(
+		Type.String({
+			description:
+				"password (default) | totp (seed) | notes | field:<customFieldName> | a data field by name (number, privateKey, pin, …)",
+		}),
+	),
+	env: Type.Optional(Type.String({ description: "Env var name available to the command (default VAULT_SECRET)" })),
+	reason: Type.Optional(Type.String({ description: "Why the secret is needed (shown in the confirm window)" })),
+	cwd: Type.Optional(Type.String({ description: "Working directory (default: current session cwd)" })),
+	timeout: Type.Optional(Type.Number({ description: "Seconds (default 120, max 600)" })),
+});
+type VaultRunDetails = {
+	ok?: boolean;
+	denied?: boolean;
+	item?: string;
+	field?: string;
+	env?: string;
+	exit?: number;
+	truncated?: boolean;
+};
+
+const LOCAL_FIELD_RE = /^(password|notes|field:[\w.\- ]{1,64}|[A-Za-z][A-Za-z0-9_-]{0,63})$/;
+
+/** One field of a local entry, by name. The value is never printed by the caller. */
+function localSecretOf(item: VaultItem, field: string): string | undefined {
+	const data = (item.data ?? {}) as Record<string, unknown>;
+	const text = (value: unknown): string | undefined => (typeof value === "string" && value.length > 0 ? value : undefined);
+	if (field === "password") {
+		return text(item.password) ?? text(data.password) ?? text(data[ITEM_TYPES[item.type]?.primary ?? ""]);
+	}
+	if (field === "notes") return text(item.notes);
+	if (field.startsWith("field:")) {
+		const name = field.slice(6);
+		return text(item.fields?.find((f) => f.name === name)?.value);
+	}
+	return text(data[field]);
+}
+
+function vaultRunTool(scope: Scope): ToolDefinition<typeof vaultRunParams, VaultRunDetails> {
+	const tool: ToolDefinition<typeof vaultRunParams, VaultRunDetails> = {
+		name: "vault_run",
+		label: "Vault: run a command with a local secret in its env",
+		description:
+			"Run a shell command with a local ai-vault entry's secret in its environment as $VAULT_SECRET (or a chosen env name). " +
+			"The value never enters the conversation; stdout/stderr are scrubbed of the value and its base64/hex/URL forms. " +
+			"The read is confirmed like any local read (unless a live grant, confirm-off or never mode covers it). " +
+			"field: 'password' (default) | totp (seed) | notes | field:<customFieldName> | a data field by name (number, privateKey, pin, …).",
+		promptSnippet: "Run one command with a local vault secret in its env (value hidden)",
+		promptGuidelines: [
+			"Use vault_run when a command needs a local vault secret; reference it as $VAULT_SECRET.",
+			"Never print or echo the value; prefer piping it into the consumer (e.g. --password-stdin).",
+		],
+		parameters: vaultRunParams,
+		async execute(_id, params, signal, _onUpdate, ctx) {
+			const field = (params.field ?? "password").trim();
+			if (!LOCAL_FIELD_RE.test(field)) {
+				throw new Error(`Invalid field "${field}". Use password | notes | field:<name> | a data field name.`);
+			}
+			if (!params.command.trim()) throw new Error("Command is empty.");
+			const envName = normalizeEnvName(params.env ?? "VAULT_SECRET");
+			const timeoutInput = params.timeout;
+			const seconds =
+				typeof timeoutInput === "number" && Number.isFinite(timeoutInput)
+					? Math.min(600, Math.max(1, Math.trunc(timeoutInput)))
+					: 120;
+			const cwd = params.cwd?.trim() || ctx.cwd || process.cwd();
+			const auth = await ensureUnlocked(scope, ctx, signal);
+			if (!auth) return fail(LOCKED);
+			const cancelled = () => fail(tr("cancelled: vault session changed", "已取消：密码库会话已更改"), true);
+			try {
+				const base = ["get", params.name, ...(params.reason ? ["--reason", params.reason] : []), ...tokenArgs(auth), "--json"];
+				const read = async (extra: string[] = [], stdin?: string): Promise<string> => {
+					// AI_VAULT_NO_UI: the confirmation is the host's window, with this
+					// tool's wording (the value enters a command, not the conversation);
+					// the CLI's own window says it enters the conversation.
+					const run = await cli.run([...base, ...extra], {
+						...callOpts(auth, signal),
+						...(stdin !== undefined ? { stdin } : {}),
+						env: { AI_VAULT_NO_UI: "1" },
+					});
+					if (!auth.current()) throw new CliError(EXIT.denied, undefined, "cancelled: vault session changed", "");
+					return run.stdout;
+				};
+				let stdout: string;
+				try {
+					stdout = await read();
+				} catch (error) {
+					if (!(error instanceof CliError) || error.needsUi !== "confirm") throw error;
+					const sub = subagentId(ctx);
+					const allowed = await confirmWindow(
+						dialogs(ctx),
+						tr("ai-vault · run with local secret", "ai-vault · 用本地密钥运行命令"),
+						tr(
+							`Entry: ${forDialog(params.name)}\nRequester: ${sub ? `subagent ${forDialog(sub, 32)}` : "main session"}\nReason: ${forDialog(params.reason ?? "(none given)", 120)}\nEnv: $${envName}\nCommand:\n${forDialog(params.command, 400)}\n\n`,
+							`条目: ${forDialog(params.name)}\n请求方: ${sub ? `子代理 ${forDialog(sub, 32)}` : "主会话"}\n原因: ${forDialog(params.reason ?? "(未说明)", 120)}\n环境变量: $${envName}\n命令:\n${forDialog(params.command, 400)}\n\n`,
+						) +
+							tr(
+								"Allowing lets the same requester read it again for 5 minutes. The value goes into the command's environment, not the conversation; the command's output is scrubbed.",
+								"允许后 5 分钟内同一请求方可再次读取。值只进入命令的环境变量，不会进入对话；命令输出会被擦洗。",
+							),
+						auth.signal,
+					);
+					if (!auth.current()) return cancelled();
+					// Relaying is our privilege as the host: sign the answer under the
+					// host secret so the CLI can tell us from the model's own bash.
+					const token = auth.token ?? "";
+					const approval = cli.host.approve(token, params.name, allowed);
+					if (!approval) {
+						return fail("cannot relay an approval: no host secret for this session — run /vault unlock again");
+					}
+					stdout = await read(["--answer-stdin", "--approval", approval], allowed ? "y\n" : "n\n");
+					setStatus(ctx, scope, "·granted");
+				}
+				let item: VaultItem;
+				try {
+					item = JSON.parse(stdout) as VaultItem;
+				} catch {
+					return fail("ai-vault returned an unreadable entry");
+				}
+				const itemName = item.name ?? params.name;
+				const value = localSecretOf(item, field);
+				if (!value) return fail(`Field "${field}" is empty or missing on item "${itemName}".`);
+				const r = await runWithSecret({ envName, value, command: params.command, cwd, timeoutMs: seconds * 1000, signal });
+				const dropped = r.truncated ? "(command output past 8 MiB was dropped)\n" : "";
+				return {
+					content: [
+						{
+							type: "text" as const,
+							text:
+								`Ran with $${envName} (item "${itemName}", field ${field}); exit ${r.code}.\n${dropped}` +
+								(r.output ? `--- output ---\n${r.output}` : "(no output)"),
+						},
+					],
+					details: { item: itemName, field, env: envName, exit: r.code, truncated: r.truncated },
+				};
+			} catch (error) {
+				if (error instanceof CliError && error.denied) setStatus(ctx, scope, "·denied");
+				return failure(scope, auth, error);
+			}
+		},
+	};
+	return withTier(tool, "exec");
 }
 
 const vaultAddParams = Type.Object({
@@ -771,7 +926,7 @@ async function exportToBitwarden(scope: Scope, ctx: Ctx, bw: BwState, req: Expor
 	}
 
 	// A read the CLI wants confirmed is covered by the window above, which
-	// named these entries. The answer is signed with the host secret, as for vault_get.
+	// named these entries. The answer is signed with the host secret, as for vault_run.
 	const readFull = async (name: string): Promise<VaultItem> => {
 		const base = ["get", name, ...tokenArgs(auth)];
 		try {
@@ -1561,6 +1716,7 @@ export default function aiVault(pi: ExtensionAPI): void {
 	const bw = newBwState();
 	pi.registerTool(vaultListTool(scope));
 	pi.registerTool(vaultGetTool(scope, bw));
+	pi.registerTool(vaultRunTool(scope));
 	pi.registerTool(vaultAddTool(scope));
 	pi.registerTool(vaultImportTool(scope, bw));
 	pi.registerTool(vaultExportTool(scope, bw));

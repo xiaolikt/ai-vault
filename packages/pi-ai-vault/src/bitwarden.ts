@@ -403,6 +403,37 @@ function exec(cmd: string, args: string[], opts: ExecOptions = {}): Promise<Exec
 	return promise;
 }
 
+/**
+ * Run one shell command with a secret in its environment and scrub the value
+ * (and its common encodings) from what the command prints. The value itself
+ * never enters the returned result. Shared by `bw_run` and `vault_run`.
+ */
+export async function runWithSecret(opts: {
+	envName: string;
+	value: string;
+	command: string;
+	cwd: string;
+	timeoutMs: number;
+	signal?: AbortSignal;
+}): Promise<{ code: number; output: string; truncated: boolean }> {
+	rememberScrubValue(opts.envName, opts.value);
+	const bash = resolveBash();
+	const r = await exec(bash.program, [...bash.pre, "-c", opts.command], {
+		env: { [opts.envName]: opts.value },
+		cwd: opts.cwd,
+		timeout: opts.timeoutMs,
+		signal: opts.signal,
+		group: true,
+	});
+	const raw = [r.stdout, r.stderr].filter((s) => s.length > 0).join("\n");
+	const scrubbed = scrubText(raw, scrubValues.values()).text;
+	const output =
+		scrubbed.length > 32_000
+			? `... (truncated to the last 32000 chars)\n${scrubbed.slice(-32_000)}`
+			: scrubbed;
+	return { code: r.code, output, truncated: r.truncated };
+}
+
 const AUDIT_MAX_BYTES = 1024 * 1024;
 let auditModeFixed = false;
 
@@ -1127,7 +1158,7 @@ export async function findBitwardenFolder(
 	throw new Error(`several Bitwarden folders match "${name}": ${hits.map((folder) => folder.name).join(", ")}. Name one exactly.`);
 }
 
-function normalizeEnvName(raw: string): string {
+export function normalizeEnvName(raw: string): string {
 	const name = raw.trim().toUpperCase();
 	if (!/^[A-Z_][A-Z0-9_]*$/.test(name)) {
 		throw new Error(`Invalid env var name "${raw}". Use letters, digits, underscores; must not start with a digit.`);
@@ -1627,22 +1658,8 @@ export function registerBitwarden(pi: ExtensionAPI, st: BwState, ompHost: boolea
 			);
 			if (!approved) throw new Error("User declined the command.");
 			const { value, itemName } = await secretOf(approved.session, approved.item, field, signal);
-			rememberScrubValue(envName, value);
-			const bash = resolveBash();
-			const r = await exec(bash.program, [...bash.pre, "-c", params.command], {
-				env: { [envName]: value },
-				cwd,
-				timeout: seconds * 1000,
-				signal,
-				group: true,
-			});
+			const r = await runWithSecret({ envName, value, command: params.command, cwd, timeoutMs: seconds * 1000, signal });
 			await auditEvent("run", `allow env=${envName} item="${itemName}" field=${field} exit=${r.code}`, st.sessionLabel);
-			const raw = [r.stdout, r.stderr].filter((s) => s.length > 0).join("\n");
-			const scrubbed = scrubText(raw, scrubValues.values()).text;
-			const output =
-				scrubbed.length > 32_000
-					? `... (truncated to the last 32000 chars)\n${scrubbed.slice(-32_000)}`
-					: scrubbed;
 			const dropped = r.truncated ? "(command output past 8 MiB was dropped)\n" : "";
 			return {
 				content: [
@@ -1650,7 +1667,7 @@ export function registerBitwarden(pi: ExtensionAPI, st: BwState, ompHost: boolea
 						type: "text",
 						text:
 							`Ran with $${envName} (item "${itemName}", field ${field}); exit ${r.code}.\n${dropped}` +
-							(output ? `--- output ---\n${output}` : "(no output)"),
+							(r.output ? `--- output ---\n${r.output}` : "(no output)"),
 					},
 				],
 				details: { item: itemName, field, env: envName, exit: r.code, truncated: r.truncated },
@@ -1744,9 +1761,9 @@ export function registerBitwarden(pi: ExtensionAPI, st: BwState, ompHost: boolea
 
 	// --- Scrubber: active secrets never reach the model via tool results ---
 	pi.on("tool_result", async (event) => {
-		// bw_reveal and vault_get are intentional, user-approved plain-text
-		// reveals; scrubbing them would corrupt the value the user asked for.
-		if (event.toolName === "bw_reveal" || event.toolName === "vault_get") return undefined;
+		// bw_reveal is the only intentional plain-text reveal (user-approved per
+		// call); scrubbing it would corrupt the value the user asked for.
+		if (event.toolName === "bw_reveal") return undefined;
 		if (scrubValues.size === 0) return undefined;
 		let changed = false;
 		const content = event.content.map((block: any) => {

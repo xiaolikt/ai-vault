@@ -127,17 +127,36 @@ test("bw_save creates the Bitwarden item once and links it: a second save finds 
 	assert.equal(writes[0].item.login.password, "pw-one");
 	rmSync(join(dir, "passwords"), { force: true });
 });
-test("vault_get: a confirm window, then a grant reused without another window", async () => {
+test("vault_get: metadata only, never the secret", async () => {
 	const b = bind(aiVault, true);
 	const ctx = makeCtx().ctx;
 	answers.master(dir, PW);
 	const before = prompts("--question");
-	const first = await b.tool("vault_get", { name: "GitHub", reason: "test" }, ctx);
-	assert.equal(first.details.via, "interactive-grant");
-	assert.match(textOf(first), /pw-one/);
+	const result = await b.tool("vault_get", { name: "GitHub" }, ctx);
+	assert.equal(result.isError, undefined, textOf(result));
+	assert.equal(result.details.via, "local");
+	const body = JSON.parse(textOf(result));
+	assert.equal(body.name, "GitHub");
+	assert.equal(body.type, "login");
+	assert.equal(body.via, "local");
+	assert.doesNotMatch(textOf(result), /pw-one/);
+	assert.equal(prompts("--question"), before, "reading metadata opens no window");
+});
 
-	const second = await b.tool("vault_get", { name: "GitHub" }, ctx);
-	assert.equal(second.details.via, "existing-grant");
+test("vault_run: a confirm window, then a grant reused without another window", async () => {
+	const b = bind(aiVault, true);
+	const ctx = makeCtx().ctx;
+	answers.master(dir, PW);
+	const before = prompts("--question");
+	const first = await b.tool("vault_run", { name: "GitHub", reason: "test", command: 'printf %s "$VAULT_SECRET"' }, ctx);
+	assert.equal(first.isError, undefined, textOf(first));
+	assert.equal(first.details.exit, 0);
+	assert.match(textOf(first), /BW_SCRUBBED:VAULT_SECRET/);
+	assert.doesNotMatch(textOf(first), /pw-one/);
+
+	const second = await b.tool("vault_run", { name: "GitHub", command: 'test "$VAULT_SECRET" = pw-one && echo matched' }, ctx);
+	assert.equal(second.isError, undefined, textOf(second));
+	assert.match(textOf(second), /matched/);
 	assert.equal(prompts("--question"), before + 1, "a live grant must not open a second window");
 });
 
@@ -146,7 +165,7 @@ test("a denied window is reported and not retried", async () => {
 	const ctx = makeCtx().ctx;
 	answers.master(dir, PW);
 	answers.deny(dir);
-	const result = await b.tool("vault_get", { name: "GitHub" }, ctx);
+	const result = await b.tool("vault_run", { name: "GitHub", command: "true" }, ctx);
 	assert.equal(result.isError, true);
 	assert.equal(result.details.denied, true);
 	assert.match(textOf(result), /do not retry/);
@@ -158,12 +177,13 @@ test("a subagent has its own session: the parent's grant is not inherited", asyn
 	const sub = bind(aiVault, true);
 	const pc = makeCtx().ctx;
 	answers.master(dir, PW);
-	await parent.tool("vault_get", { name: "GitHub" }, pc);
+	await parent.tool("vault_run", { name: "GitHub", command: "true" }, pc);
 
 	const before = prompts("--question");
 	answers.master(dir, PW);
-	const result = await sub.tool("vault_get", { name: "GitHub" }, subCtx().ctx);
-	assert.match(textOf(result), /pw-one/);
+	const result = await sub.tool("vault_run", { name: "GitHub", command: 'test -n "$VAULT_SECRET" && echo sub-ok' }, subCtx().ctx);
+	assert.equal(result.isError, undefined, textOf(result));
+	assert.match(textOf(result), /sub-ok/);
 	assert.equal(prompts("--question"), before + 1, "the subagent needs its own approval");
 });
 
@@ -224,25 +244,26 @@ test("a missing entry names what is available", async () => {
 	assert.match(textOf(result), /GitHub/);
 });
 
-test("a local miss falls back to Bitwarden: read once, no import", async () => {
+test("a local miss falls back to Bitwarden: metadata only, no import", async () => {
 	const b = bind(aiVault, true);
 	const ctx = makeCtx().ctx;
 	answers.master(dir, PW);
 	await b.cmd("unlock", ctx);
-	// The Bitwarden mock unlocks with "testmaster"; the two windows are the
-	// read approval (yes) and the import offer (no).
+	// The Bitwarden mock unlocks with "testmaster"; one window offers the import (no).
 	answers.master(dir, "testmaster");
-	answers.questions(dir, "y", "n");
+	answers.questions(dir, "n");
 	const result = await b.tool("vault_get", { name: "TestService" }, ctx);
-	assert.equal(result.details.via, "bitwarden-once");
-	assert.match(textOf(result), /supersecret-value-123/);
+	assert.equal(result.details.via, "bitwarden-meta");
+	assert.match(textOf(result), /alice/);
+	assert.match(textOf(result), /TestService/);
+	assert.doesNotMatch(textOf(result), /supersecret-value-123|note-secret-abc|hf_sk-abc987xyz456/);
 
 	answers.master(dir, PW);
 	const listed = await b.tool("vault_list", {}, ctx);
 	assert.equal(
 		JSON.parse(textOf(listed)).some((i) => i.name === "TestService"),
 		false,
-		"a one-off read must not write the entry",
+		"metadata without import must not write the entry",
 	);
 });
 
@@ -252,10 +273,10 @@ test("a local miss can be imported from Bitwarden", async () => {
 	answers.master(dir, PW);
 	await b.cmd("unlock", ctx);
 	answers.master(dir, "testmaster");
-	answers.questions(dir, "y", "y");
+	answers.questions(dir, "y");
 	const result = await b.tool("vault_get", { name: "TestService" }, ctx);
 	assert.equal(result.details.via, "imported-from-bitwarden");
-	assert.match(textOf(result), /supersecret-value-123/);
+	assert.doesNotMatch(textOf(result), /supersecret-value-123/);
 
 	answers.master(dir, PW);
 	const listed = await b.tool("vault_list", {}, ctx);
@@ -447,7 +468,7 @@ test("/vault export runs the same copy from the command line", async () => {
 	for (const write of moves) assert.equal(write.item.folderId, "folder-1");
 	rmSync(join(dir, "passwords"), { force: true });
 });
-test("a denied Bitwarden read is not retried", async () => {
+test("a denied Bitwarden import writes nothing", async () => {
 	const b = bind(aiVault, true);
 	const ctx = makeCtx().ctx;
 	answers.master(dir, PW);
@@ -455,15 +476,23 @@ test("a denied Bitwarden read is not retried", async () => {
 	answers.master(dir, "testmaster");
 	answers.questions(dir, "n");
 	const result = await b.tool("vault_get", { name: "OtherService" }, ctx);
-	assert.equal(result.isError, true);
-	assert.match(textOf(result), /do not retry/);
+	assert.equal(result.isError, undefined, textOf(result));
+	assert.equal(result.details.via, "bitwarden-meta");
+	assert.doesNotMatch(textOf(result), /other-pw-999/);
+	answers.master(dir, PW);
+	const listed = await b.tool("vault_list", {}, ctx);
+	assert.equal(
+		JSON.parse(textOf(listed)).some((i) => i.name === "OtherService"),
+		false,
+		"a denied import must not write the entry",
+	);
 });
 
-test("a local lock or abort during Bitwarden confirmation discards the fallback result", { timeout: 15_000 }, async () => {
+test("a local lock or abort during Bitwarden import confirmation discards the fallback result", { timeout: 15_000 }, async () => {
 	const saved = [process.env.DISPLAY, process.env.WAYLAND_DISPLAY];
-	const run = async ({ policy, abort }) => {
-		const change = setSetting("bitwarden.import", policy);
-		assert.equal(change.status, 0, change.stderr);
+	const change = setSetting("bitwarden.import", "ask");
+	assert.equal(change.status, 0, change.stderr);
+	const run = async ({ abort }) => {
 		const b = bind(aiVault, true);
 		answers.master(dir, PW);
 		await b.cmd("unlock", makeCtx().ctx);
@@ -472,12 +501,9 @@ test("a local lock or abort during Bitwarden confirmation discards the fallback 
 		const controller = new AbortController();
 		const { promise: showing, resolve: started } = Promise.withResolvers();
 		const { promise: answer, resolve: finish } = Promise.withResolvers();
-		let confirmations = 0;
 		const { ctx } = makeCtx({
 			input: async () => "testmaster",
 			confirm: async () => {
-				confirmations++;
-				if (policy === "ask" && confirmations === 1) return true;
 				started();
 				return answer;
 			},
@@ -487,7 +513,7 @@ test("a local lock or abort during Bitwarden confirmation discards the fallback 
 			await Promise.race([showing, pending.then((r) => assert.fail(`expected fallback confirmation: ${r.details?.via ?? r.isError}`))]);
 			if (abort) controller.abort();
 			else await b.cmd("lock", ctx);
-			finish(policy === "never");
+			finish(true);
 			const result = await pending;
 			assert.equal(result.isError, true);
 			assert.equal(result.details.denied, true);
@@ -501,8 +527,8 @@ test("a local lock or abort during Bitwarden confirmation discards the fallback 
 			}
 		}
 	};
-	await run({ policy: "never", abort: false });
-	await run({ policy: "ask", abort: true });
+	await run({ abort: false });
+	await run({ abort: true });
 });
 
 test("never mode reads without any window, and the switch needs the password", async () => {
@@ -516,9 +542,10 @@ test("never mode reads without any window, and the switch needs the password", a
 	const b = bind(aiVault, true);
 	const ctx = makeCtx().ctx;
 	const before = prompts("--question") + prompts("--password");
-	const result = await b.tool("vault_get", { name: "GitHub" }, ctx);
-	assert.equal(result.details.via, "no-password", textOf(result));
-	assert.match(textOf(result), /pw-one/);
+	const result = await b.tool("vault_run", { name: "GitHub", command: 'test -n "$VAULT_SECRET" && echo secret-present' }, ctx);
+	assert.equal(result.isError, undefined, textOf(result));
+	assert.match(textOf(result), /secret-present/);
+	assert.doesNotMatch(textOf(result), /pw-one/);
 	assert.equal(prompts("--question") + prompts("--password"), before, "no window in never mode");
 
 	// A wrong password must not change the policy.
@@ -529,7 +556,7 @@ test("never mode reads without any window, and the switch needs the password", a
 	assert.equal(back.status, 0, back.stderr);
 });
 
-test("bitwarden.import=never reads once with a single window", async () => {
+test("bitwarden.import=never reports metadata without any window or import", async () => {
 	const bin = process.env.AI_VAULT_BIN;
 	setSetting("bitwarden.import", "never");
 	const b = bind(aiVault, true);
@@ -538,10 +565,10 @@ test("bitwarden.import=never reads once with a single window", async () => {
 	await b.cmd("unlock", ctx);
 	answers.master(dir, "testmaster");
 	const before = prompts("--question");
-	answers.questions(dir, "y");
 	const result = await b.tool("vault_get", { name: "OtherService" }, ctx);
-	assert.equal(result.details.via, "bitwarden-once");
-	assert.equal(prompts("--question"), before + 1, "never: read approval only, no import question");
+	assert.equal(result.details.via, "bitwarden-meta");
+	assert.equal(prompts("--question"), before, "never: no window at all");
+	assert.doesNotMatch(textOf(result), /other-pw-999/);
 });
 
 test("bitwarden.import=always pulls the entry in without a window", async () => {
@@ -674,13 +701,19 @@ test("vault_get falls back to Bitwarden for a non-login hit and imports it with 
 	answers.master(dir, PW);
 	await b.cmd("unlock", ctx);
 	answers.master(dir, "testmaster");
-	answers.questions(dir, "y", "y");
+	answers.questions(dir, "y");
 	const result = await b.tool("vault_get", { name: "CorpCard" }, ctx);
 	assert.equal(result.details.via, "imported-from-bitwarden");
 	const body = JSON.parse(textOf(result));
 	assert.equal(body.type, "card");
-	assert.equal(body.data.number, "4111111111111111");
-	assert.equal(body.data.code, "123");
+	assert.equal(body.fields.cardholderName, "Li Jun");
+	assert.equal(JSON.stringify(body).includes("4111111111111111"), false, "the card number must stay in the vault");
+	assert.equal(JSON.stringify(body).includes("\"code\""), false, "the CVV must stay in the vault");
+	// The imported secret is usable through vault_run without being shown.
+	const used = await b.tool("vault_run", { name: "CorpCard", field: "number", command: 'test ${#VAULT_SECRET} -eq 16 && echo number-ok' }, ctx);
+	assert.equal(used.isError, undefined, textOf(used));
+	assert.match(textOf(used), /number-ok/);
+	assert.doesNotMatch(textOf(used), /4111111111111111/);
 	answers.master(dir, PW);
 	const listed = JSON.parse(textOf(await b.tool("vault_list", {}, ctx)));
 	const card = listed.find((i) => i.name === "CorpCard");
@@ -830,10 +863,15 @@ test("every mode keeps separate approvals and never opens overlapping desktop pr
 		process.env.AI_VAULT_PASSWORD = PW;
 		let prompts = 0;
 		const { ctx: tui, notes } = makeCtx({ input: async () => { prompts++; return PW; } });
-		const reads = await Promise.all(Array.from({ length: 2 }, () => b.tool("vault_get", { name: "EveryRead" }, tui)));
+		const reads = await Promise.all(
+			Array.from({ length: 2 }, () =>
+				b.tool("vault_run", { name: "EveryRead", command: 'test -n "$VAULT_SECRET" && echo every-ok' }, tui),
+			),
+		);
 		for (const read of reads) {
 			assert.equal(read.isError, undefined, textOf(read));
-			assert.match(textOf(read), /every-pw/);
+			assert.match(textOf(read), /every-ok/);
+			assert.doesNotMatch(textOf(read), /every-pw/);
 		}
 		assert.equal(prompts, 2, "one master-password prompt per overlapping call");
 		await b.cmd("settings vault.unlock", tui);
@@ -1189,9 +1227,10 @@ test("an external switch to never drops the stale token; reads use the machine s
 		// stale Normal token plays no part in either the unlock or the read.
 		answers.master(box, PW);
 		const promptsBefore = dialogTrace(box).split("\n").filter((line) => line.startsWith("--password")).length;
-		const read = await b.tool("vault_get", { name: "StaleRead" }, ctx);
+		const read = await b.tool("vault_run", { name: "StaleRead", command: 'test -n "$VAULT_SECRET" && echo stale-ok' }, ctx);
 		assert.equal(read.isError, undefined, textOf(read));
-		assert.match(textOf(read), /stale-pw/);
+		assert.match(textOf(read), /stale-ok/);
+		assert.doesNotMatch(textOf(read), /stale-pw/);
 		const promptsAfter = dialogTrace(box).split("\n").filter((line) => line.startsWith("--password")).length;
 		assert.equal(promptsAfter, promptsBefore + 1, "one re-unlock prompt, not a stale-token read");
 		assert.ok(existsSync(join(box, "store", "agent.session.json")), "never mode runs on the machine session");

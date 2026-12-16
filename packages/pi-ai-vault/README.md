@@ -32,7 +32,8 @@ Do not install `pi-bitwarden` or `omp-vault` as well: they register the same `bw
 | Tool | What it does | Model sees the secret? |
 |---|---|---|
 | `vault_list` | local store metadata | no |
-| `vault_get` | read one: local store first, then Bitwarden; a Bitwarden hit follows `bitwarden.import` (ask / import / read once) | yes, user-approved on the spot |
+| `vault_get` | read one entry's metadata: local store first, then Bitwarden; a Bitwarden hit follows `bitwarden.import` (ask / import) | no |
+| `vault_run` | run one command with a local entry's secret in `$VAULT_SECRET`; output scrubbed | no |
 | `vault_add` | store one, any Bitwarden type (login, note, card, identity, sshkey, bankaccount, driverslicense, passport); secret fields are typed in a dialog | no |
 | `vault_import` | copy Bitwarden logins into the local store (asks first) | no |
 | `bw_save` | copy one local entry back to Bitwarden (asks first) | no |
@@ -67,7 +68,7 @@ By default (`time`) a read opens no window either: the master password that unlo
 | `time` | asks again N hours after the unlock (default 8) |
 | `time` (default, 4 h) | once, then every pi/omp process on the machine uses that unlock for N hours |
 
-`vault_get` searches Bitwarden on a local miss; a hit is shown to you, then read once, then — following `bitwarden.import` — offered for import into ai-vault (so it never touches Bitwarden again) or used just this once. So **only the passwords you approve for import ever enter ai-vault**.
+`vault_get` returns metadata only (never the secret). On a local miss it searches Bitwarden and shows you the metadata; following `bitwarden.import`, the hit is imported into ai-vault (so it never touches Bitwarden again). Use `vault_run` to use a local secret without showing it, and `bw_run` / `bw_inject` / `bw_clipboard` for Bitwarden. So **only the passwords you approve for import ever enter ai-vault**.
 
 Bitwarden's own master-password prompts follow their own switch (`bitwarden.unlock`), and Ente's keychain is bypassed by `ente.unlock` — see `/vault settings`.
 

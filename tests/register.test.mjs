@@ -11,6 +11,7 @@ test("omp: one extension registers the local vault, Bitwarden and Ente, without 
 	assert.deepEqual([...b.tools.keys()], [
 		"vault_list",
 		"vault_get",
+		"vault_run",
 		"vault_add",
 		"vault_import",
 		"vault_export",
@@ -50,7 +51,9 @@ test("tools declare the approval tier omp prompts by: reads read, writes write",
 	assert.equal(b.tools.get("bw_run").approval, "exec");
 	assert.equal(b.tools.get("ente_list").approval, "read");
 	assert.equal(b.tools.get("ente_code").approval, "write");
+	// vault_get is metadata-only now; secrets are used through vault_run.
+	assert.equal(b.tools.get("vault_get").approval, "read");
+	assert.equal(b.tools.get("vault_run").approval, "exec");
 	// A secret handed to the model keeps the strictest tier.
-	assert.equal(b.tools.get("vault_get").approval, undefined);
 	assert.equal(b.tools.get("bw_reveal").approval, undefined);
 });

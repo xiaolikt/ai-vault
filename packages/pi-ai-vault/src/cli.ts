@@ -344,6 +344,8 @@ interface CallOptions {
 	current?: () => boolean;
 	/** A successful write is still a success if its caller left while it committed. */
 	write?: boolean;
+	/** Extra environment for the CLI child (e.g. AI_VAULT_NO_UI=1 to route a prompt through the host). */
+	env?: Record<string, string>;
 }
 
 export class VaultCli {
@@ -394,7 +396,7 @@ export class VaultCli {
 			for (const key of Object.keys(env)) {
 				if (owned.has(process.platform === "win32" ? key.toUpperCase() : key)) delete env[key];
 			}
-			Object.assign(env, hostEnv);
+			Object.assign(env, hostEnv, opts.env);
 			if (opts.password !== undefined) env.AI_VAULT_PASSWORD = opts.password;
 			const child = startCli(launch, args, env, () => {
 				opts.signal?.removeEventListener("abort", onAbort);

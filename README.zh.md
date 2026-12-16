@@ -190,7 +190,8 @@ ai-vault get <条目> --token <T> --answer-stdin --approval <hex> <<< 'y'
 | 工具 | 作用 | 等级 | 模型看到密码？ |
 |---|---|---|---|
 | `vault_list` | 本地库元数据 | read | 否 |
-| `vault_get` | 读一条，任意类型：**先本地库，再 Bitwarden**；命中后按 `bitwarden.import` 处理 | exec | 是，除非 `bitwarden.confirm` 关闭 |
+| `vault_get` | 读一条的元数据：**先本地库，再 Bitwarden**；命中后按 `bitwarden.import` 处理 | read | 否 |
+| `vault_run` | 用本地条目的密钥（`$VAULT_SECRET`）跑一条命令，输出擦洗 | exec | 否 |
 | `vault_add` | 存一条，任意类型；秘密字段在弹窗里输 | write | 否 |
 | `vault_import` | 把 Bitwarden 每种类型的条目按字段抄进本地库（先确认） | write | 否 |
 | `bw_save` | 把本地单条条目复制到 Bitwarden；有来源 ID 时更新原条目（先确认） | write | 否 |
@@ -239,18 +240,17 @@ ai-vault add --name server --type sshkey --field publicKey="ssh-ed25519 AAAA"   
 
 ### 查询顺序：本地优先，Bitwarden 兜底
 
-`vault_get` 先问 `ai-vault`（这台机器共用的库），只有本地没有才去搜 Bitwarden：
+`vault_get` 先问 `ai-vault`（这台机器共用的库），只有本地没有才去搜 Bitwarden。它只返回元数据，永不返回密钥：
 
 ```
 vault_get "github"
-  └─ ai-vault 有 → 直接返回（按解锁模式决定要不要窗口）
+  └─ ai-vault 有 → 元数据（名称、类型、用户名、URI、非秘密字段）
   └─ ai-vault 没有 → Bitwarden 搜索
        ├─ 没命中 → 报「本地没有、Bitwarden 也没有」
-       └─ 命中 → ① 给你看这一条（名称/用户名），问读不读
-                 ② 读了再问：导入 ai-vault（以后免 Bitwarden）还是只用这一次
+       └─ 命中 → 给看元数据（名称/用户名），再问：要导入 ai-vault 吗？
 ```
 
-这样两者就隔离了：**只有你同意导入的密码才进 ai-vault**，ai-vault 里的就是「agent 可以自由使用」的那批；其余仍留在 Bitwarden 里，每次都要你点。
+要使用密钥：本地条目用 `vault_run`，Bitwarden 条目用 `bw_run` / `bw_inject` / `bw_clipboard`——值只进命令的环境变量或剪贴板，输出会被擦洗，模型永远看不到。这样两者就隔离了：**只有你同意导入的密码才进 ai-vault**，ai-vault 里的就是「agent 可以自由使用」的那批；其余仍留在 Bitwarden 里，每次都要你点。
 
 ### 解锁模式
 
@@ -292,7 +292,7 @@ ai-vault mode set never            # 降低保护：要主密码
 |---|---|---|
 | `bitwarden.unlock` / `ente.unlock` | `time`（默认） | 落盘，用库的 wrap key 封存，`bitwarden.hours` / `ente.hours` 后失效 |
 | | `never` | 落盘，用库的 wrap key 封存（`~/.ai-vault/bitwarden.session.json` / `ente.session.json`，0600），不过期 |
-| `bitwarden.import` | `ask`（默认）/ `always` / `never` | 本地没命中、Bitwarden 命中时：问、直接导入、只读一次 |
+| `bitwarden.import` | `ask`（默认）/ `always` / `never` | 本地没命中、Bitwarden 命中时：问是否导入、直接导入、只返回元数据（不导入） |
 | `bitwarden.confirm` | `true`（默认）/ `false` | 每次直接用 `bw_run`、`bw_inject`、`bw_clipboard` 前的 `Allow` 窗口。关闭要主密码；`bw_reveal` 因为会把明文送进模型上下文，仍然每次确认 |
 | `ente.confirm` | `true`（默认）/ `false` | 每次 `ente_code` 前的 `Allow` 窗口。关闭要主密码 |
 
@@ -418,7 +418,7 @@ pi-ai-vault 只是这套 CLI 的客户端，本身不保存 Ente 的任何密钥
 
 ### 怎么做到的
 
-- **确认窗不能被绕过。** `vault_get` 的确认要么是 CLI 自己开的 zenity 窗口，要么是宿主转发的答案。转发的答案必须带 `--approval`：用**宿主进程内存里的 secret** 对 `allow:<token>:<条目>:<y|n>` 做 HMAC。模型的 bash 能找到令牌文件，但没有 secret，签不出来；拿别的条目的签名重放、把 `n` 改成 `y`，都会对不上。
+- **确认窗不能被绕过。** 读取密钥（`vault_run`、`vault_export` 等）的确认要么是 CLI 自己开的 zenity 窗口，要么是宿主转发的答案。转发的答案必须带 `--approval`：用**宿主进程内存里的 secret** 对 `allow:<token>:<条目>:<y|n>` 做 HMAC。模型的 bash 能找到令牌文件，但没有 secret，签不出来；拿别的条目的签名重放、把 `n` 改成 `y`，都会对不上。
 - **令牌文件不能改。** 每个会话文件带 HMAC（宿主会话用 host secret，手敲 CLI 的会话用库目录的 wrap key）。改了 `grants`、改了 `requester`、哪怕只改一个字节，CLI 都报 `session file was modified outside ai-vault` 并删掉文件。
 - **`grant` 不再是免费的。** 给一条条目「N 分钟免确认」是一次长期授权，现在要主密码（和切模式同一级别）。
 - **`never` 模式是明确放弃上面这些。** 密钥写在 `~/.ai-vault/agent.session.json`，读取不再有任何窗口。它的意义是把「可以让 AI 随便用」和「每次都要问我」分开；开了它，就等于信任 agent 的输出渠道，不只是 agent。

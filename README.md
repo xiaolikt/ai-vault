@@ -261,7 +261,8 @@ cannot sign an "allow".
 | Tool | What it does | Tier | Model sees the secret? |
 |---|---|---|---|
 | `vault_list` | local store metadata | read | no |
-| `vault_get` | read one, any type: **local store first, Bitwarden second**; a Bitwarden hit follows `bitwarden.import` (ask / import / read once) | exec | yes, unless `bitwarden.confirm` is off |
+| `vault_get` | read one entry's metadata: **local store first, Bitwarden second**; a Bitwarden hit follows `bitwarden.import` (ask / import) | read | no |
+| `vault_run` | run one command with a local entry's secret in `$VAULT_SECRET`; output scrubbed | exec | no |
 | `vault_add` | store one, any type; secret fields are typed in a dialog | write | no |
 | `vault_import` | copy Bitwarden items of every type into the local store, field for field (asks first) | write | no |
 | `vault_export` | copy local entries into Bitwarden, a batch behind one window; updates the originals, creates and links the rest | write | no |
@@ -335,20 +336,22 @@ history are not stored locally, so a brand-new item carries none of them.
 ### Lookup order: local first, Bitwarden as fallback
 
 `vault_get` asks `ai-vault` (the store this machine shares) first and only
-searches Bitwarden on a miss:
+searches Bitwarden on a miss. It returns metadata only — never the secret:
 
 ```
 vault_get "github"
-  ├─ in ai-vault     → returned (the unlock policy decides whether a window opens)
+  ├─ in ai-vault     → metadata (name, type, username, URIs, non-secret fields)
   └─ not in ai-vault → search Bitwarden
        ├─ no hit  → "not local, not in Bitwarden"
-       └─ hit      → ① show you the entry (name/user), ask whether to read it
-                     ② after reading, ask: import into ai-vault, or use once?
+       └─ hit      → show metadata (name/user), then ask: import into ai-vault?
 ```
 
-That keeps the two apart: **only the passwords you approve for import ever
-enter ai-vault**, and ai-vault is the set "the agent may use freely". Everything
-else stays in Bitwarden and asks every time.
+To use a secret, call `vault_run` (local entries) or `bw_run` / `bw_inject` /
+`bw_clipboard` (Bitwarden): the value goes into the command's environment or
+the clipboard and is scrubbed from the output, never shown to the model. That
+keeps the two apart: **only the passwords you approve for import ever enter
+ai-vault**, and ai-vault is the set "the agent may use freely". Everything else
+stays in Bitwarden and asks every time.
 
 ### Unlock policies
 
@@ -419,7 +422,7 @@ call is the approval.
 |---|---|---|
 | `bitwarden.unlock` / `ente.unlock` | `time` (default) | kept on disk, sealed under the store's wrap key, and expired after `bitwarden.hours` / `ente.hours` |
 | | `never` | kept on disk, sealed under the store's wrap key (`~/.ai-vault/bitwarden.session.json` / `ente.session.json`, 0600), with no expiry |
-| `bitwarden.import` | `ask` (default) / `always` / `never` | a Bitwarden hit on a local miss: ask, import silently, or read once only |
+| `bitwarden.import` | `ask` (default) / `always` / `never` | a Bitwarden hit on a local miss: ask to import, import silently, or return metadata only (never import) |
 | `bitwarden.confirm` | `true` (default) / `false` | the `Allow` window before each direct `bw_run`, `bw_inject`, or `bw_clipboard` use. Turning it off costs the master password; `bw_reveal` always asks because it puts the plaintext in the model context |
 | `ente.confirm` | `true` (default) / `false` | the `Allow` window before each `ente_code`. Turning it off costs the master password |
 
@@ -598,8 +601,9 @@ may *use* passwords but cannot *get around you* to take them.
 
 ### How
 
-- **The confirm window cannot be bypassed.** `vault_get`'s confirmation is
-  either the CLI's own window or an answer relayed by the host. A relayed
+- **The confirm window cannot be bypassed.** A secret read (`vault_run`,
+  `vault_export`, ...) is confirmed either in the CLI's own window or by an
+  answer relayed by the host. A relayed
   answer must carry `--approval`: an HMAC under the **host process's in-memory
   secret** over `allow:<token>:<entry>:<y|n>`. The model's bash can find the
   token file but not the secret, so it cannot sign; a signature for another

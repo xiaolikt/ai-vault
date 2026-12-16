@@ -30,7 +30,8 @@ omp plugin install npm:pi-ai-vault  # omp，同一个包
 | 工具 | 作用 | 模型看到密码？ |
 |---|---|---|
 | `vault_list` | 本地库条目元数据 | 否 |
-| `vault_get` | 读一条：**先本地库，再 Bitwarden**；Bitwarden 命中会问「读一次 / 导入 ai-vault」 | 是，用户当场允许 |
+| `vault_get` | 读一条的元数据：**先本地库，再 Bitwarden**；Bitwarden 命中按 `bitwarden.import` 处理（问 / 导入） | 否 |
+| `vault_run` | 用本地条目的密钥（`$VAULT_SECRET`）跑一条命令，输出擦洗 | 否 |
 | `vault_add` | 存一条，Bitwarden 的全部类型（登录、笔记、银行卡、身份、SSH 密钥、银行账户、驾照、护照）；秘密字段在弹窗里输 | 否 |
 | `vault_import` | 把 Bitwarden 登录项抄进本地库（先确认） | 否 |
 | `bw_save` | 把本地单条条目复制回 Bitwarden（先确认） | 否 |
@@ -62,13 +63,15 @@ omp plugin install npm:pi-ai-vault  # omp，同一个包
 | `time`（默认，4 小时） | 问一次，之后机器上所有 pi/omp 进程共用这次解锁 N 小时 |
 | `every` | 每次调用都问；不留任何能打开库的东西 |
 
-`vault_get` 找不到本地条目时会去 Bitwarden 搜；命中后按 `bitwarden.import` 处理：
+`vault_get` 只返回元数据，不返回密钥。找不到本地条目时会去 Bitwarden 搜；命中后按 `bitwarden.import` 处理：
 
 | `bitwarden.import` | 行为 |
 |---|---|
-| `ask`（默认） | 给你看这一条 → 读一次 → 问「导入 ai-vault / 只用这一次」 |
-| `always` | 命中直接导入并返回，不开窗口 |
-| `never` | 只读一次，永不写入本地库 |
+| `ask`（默认） | 给你看元数据 → 问「导入 ai-vault 吗？」 |
+| `always` | 命中直接导入并返回元数据，不开窗口 |
+| `never` | 只返回元数据，永不写入本地库 |
+
+要用密钥：本地条目用 `vault_run`，Bitwarden 条目用 `bw_run` / `bw_inject` / `bw_clipboard`；值都不会进入对话。
 
 `bitwarden.import = always` 不会关掉 `bw_run` / `bw_inject` / `bw_clipboard`
 每次使用前的 `Allow`。要关这个窗口，用 `/vault settings bitwarden.confirm false`
