@@ -909,7 +909,9 @@ async function approveItem(
 	const item = await resolveItem(st, session, itemRef, signal);
 	const name = item.name || "?";
 	const user = item.username ? ` (user: ${item.username})` : "";
-	const ok = await confirmAction(ctx, title, `Item:   ${name}${user}\nField:  ${field}\n${detail}\n\nAllow?`, signal, event === "reveal");
+	// reveal and delete open their window whatever bitwarden.confirm says:
+	// one puts plaintext in the model's context, the other cannot be undone.
+	const ok = await confirmAction(ctx, title, `Item:   ${name}${user}\nField:  ${field}\n${detail}\n\nAllow?`, signal, event === "reveal" || event === "delete");
 	if (!ok) {
 		await auditEvent(event, `deny item="${name}" field=${field}`, st.sessionLabel);
 		return undefined;
@@ -1118,6 +1120,10 @@ export async function saveLocalItemToBitwarden(
 		const id = typeof rec.id === "string" ? rec.id : sourceId && !relinked ? sourceId : "";
 		if (!id) throw new Error("Bitwarden saved the item but returned no id; check the vault before retrying");
 		const name = typeof rec.name === "string" ? rec.name : item.name;
+		// The listing this binding cached no longer describes the vault: a name
+		// that is looked up next (bw_save again, bw_delete) must resolve to the
+		// new item, not to "no such item".
+		st.cache = undefined;
 		await auditEvent("bw.save", `${mode} item="${name}" (${id})`, sessionLabel(ctx));
 		return { id, name, mode, relinked };
 	}
@@ -1156,6 +1162,66 @@ export async function findBitwardenFolder(
 	if (hits.length === 1) return hits[0] as BitwardenFolder;
 	if (hits.length === 0) throw new Error(`no Bitwarden folder matches "${name}". folders: ${known}`);
 	throw new Error(`several Bitwarden folders match "${name}": ${hits.map((folder) => folder.name).join(", ")}. Name one exactly.`);
+}
+
+/** What `bw_delete` removed, and how. */
+export interface BitwardenDeleteResult {
+	id: string;
+	name: string;
+	username: string;
+	/** `true`: gone for good. `false`: in Bitwarden's trash, restorable there for 30 days. */
+	permanent: boolean;
+}
+
+/**
+ * Delete one item from Bitwarden. The window names the item that was really
+ * matched (name and username, as the read approvals do), so a mistyped
+ * reference cannot delete some other item; it opens on every call whatever
+ * `bitwarden.confirm` says, because nothing here asks again. By default the
+ * item goes to Bitwarden's trash, where it can be restored; `permanent`
+ * skips the trash and says so in the window. The reference resolves to
+ * exactly one item or nothing is deleted. Nothing here reads a secret: the
+ * id is enough for `bw delete item`.
+ */
+export async function deleteBitwardenItem(
+	st: BwState,
+	ctx: ExtensionContext | undefined,
+	itemRef: string,
+	options: { permanent?: boolean } = {},
+	signal?: AbortSignal,
+): Promise<BitwardenDeleteResult> {
+	const session = await ensureUnlocked(st, ctx, signal);
+	const permanent = options.permanent === true;
+	const approved = await approveItem(
+		st,
+		ctx,
+		"delete",
+		tr("Bitwarden · delete item", "Bitwarden · 删除条目"),
+		itemRef,
+		tr("(the whole item)", "（整个条目）"),
+		permanent
+			? tr(
+					"PERMANENT delete: the item and its passwords, notes, cards, attachments and history are gone for good. This cannot be undone.",
+					"永久删除：该条目及其密码、备注、卡片、附件和历史将被彻底清除。无法撤销。",
+				)
+			: tr(
+					"Delete the item from Bitwarden, with its passwords, notes, cards and attachments. It goes to Bitwarden's trash, where it can be restored for 30 days.",
+					"从 Bitwarden 删除该条目，包括密码、备注、卡片和附件。它会进入 Bitwarden 回收站，30 天内可恢复。",
+				),
+		signal,
+	);
+	if (!approved) throw new Error("User declined the deletion.");
+	if (!approved.item.id) throw new Error(`Bitwarden item "${approved.item.name}" has no id, so it cannot be deleted.`);
+	// The id is the whole request; `--nointeraction` makes bw ask nothing more.
+	await runBw(["delete", "item", approved.item.id, ...(permanent ? ["--permanent"] : [])], { session, signal });
+	await auditEvent(
+		"bw.delete",
+		`${permanent ? "permanent" : "trash"} item="${approved.item.name}" (${approved.item.id})`,
+		sessionLabel(ctx),
+	);
+	// The list no longer holds it; the next lookup must not resolve to it.
+	st.cache = undefined;
+	return { id: approved.item.id, name: approved.item.name, username: approved.item.username, permanent };
 }
 
 export function normalizeEnvName(raw: string): string {
@@ -1460,6 +1526,15 @@ const bwRevealParams = Type.Object({
 	...itemField,
 	reason: Type.String({ description: "Why the plain-text value is needed (shown to the user)" }),
 });
+const bwDeleteParams = Type.Object({
+	item: Type.String({ description: "Item name or id (see bw_list); must match exactly one item" }),
+	permanent: Type.Optional(
+		Type.Boolean({
+			description:
+				"false (default): the item goes to Bitwarden's trash, where it can be restored for 30 days. true: gone for good.",
+		}),
+	),
+});
 
 /**
  * Register the Bitwarden tools for one binding. `st` is that binding's own
@@ -1538,6 +1613,33 @@ export function registerBitwarden(pi: ExtensionAPI, st: BwState, ompHost: boolea
 		},
 	};
 	pi.registerTool(withTier(bwList, "read"));
+
+	// --- bw_delete: removes an item; always asks, naming what it resolved to ---
+	const bwDelete: ToolDefinition<typeof bwDeleteParams, BitwardenDeleteResult> = {
+		name: "bw_delete",
+		label: "Bitwarden: delete an item",
+		description:
+			"Delete one item from Bitwarden (bw delete item). Asks for confirmation on every call, naming the item that was really matched; a denial is final, do not retry. " +
+			"By default the item goes to Bitwarden's trash, where it can be restored for 30 days; permanent: true deletes it for good. " +
+			"An entry in the local ai-vault store that came from this item keeps its (now dangling) copy: it is not deleted here. " +
+			"Never returns secret values.",
+		promptSnippet: "Delete a Bitwarden item after the user confirms; trash by default, permanent only when asked.",
+		promptGuidelines: [
+			"Only call bw_delete when the user asked for that item to be deleted; say whether it will be trashed or permanently deleted.",
+			"A local ai-vault entry that was imported from the item is a separate copy; ask before removing that too (vault remove).",
+		],
+		parameters: bwDeleteParams,
+		async execute(_id, params, signal, _onUpdate, ctx) {
+			const gone = await deleteBitwardenItem(st, ctx, params.item, { permanent: params.permanent }, signal);
+			const where = gone.permanent ? "permanently deleted from Bitwarden" : "moved to Bitwarden's trash (restorable there for 30 days)";
+			const who = gone.username ? ` (user: ${gone.username})` : "";
+			return {
+				content: [{ type: "text", text: `${gone.name}${who} ${where}. (${gone.id})` }],
+				details: gone,
+			};
+		},
+	};
+	pi.registerTool(withTier(bwDelete, "write"));
 
 	// --- bw_inject: secret -> bash env, model never sees the value ---
 	// OMP drops the bash spawnHook env, so there the tool is not offered at all.

@@ -371,6 +371,107 @@ test("bw_save puts the item in a folder the user names; an unknown or ambiguous 
 	rmSync(join(dir, "passwords"), { force: true });
 });
 
+/** A local entry to delete the Bitwarden item of. The window before its read is answered "y". */
+async function savedBitwardenItem(b, ctx, name) {
+	answers.master(dir, PW);
+	answers.entries(dir, "octo");
+	answers.entryPassword(dir, "pw-one");
+	await b.cmd(`add ${name}`, ctx);
+	// bw_save unlocks Bitwarden on its first use: that window takes the Bitwarden password.
+	answers.master(dir, "testmaster");
+	answers.questions(dir, "y");
+	const saved = await b.tool("bw_save", { name }, ctx);
+	assert.equal(saved.isError, undefined, textOf(saved));
+	return saved.details.items[0].id;
+}
+const bwDeletes = () =>
+	bitwardenLog()
+		.split("\n")
+		.filter((line) => line.startsWith("delete item "));
+
+test("bw_delete moves the item to Bitwarden's trash, naming what it resolved to", async () => {
+	const b = bind(aiVault, true);
+	const ctx = makeCtx().ctx;
+	const id = await savedBitwardenItem(b, ctx, "ToDelete");
+	answers.questions(dir, "y");
+	const before = prompts("--question");
+	const result = await b.tool("bw_delete", { item: "ToDelete" }, ctx);
+	assert.equal(result.isError, undefined, textOf(result));
+	assert.equal(result.details.id, id);
+	assert.equal(result.details.name, "ToDelete");
+	assert.equal(result.details.permanent, false);
+	assert.equal(prompts("--question"), before + 1, "exactly one window for the deletion");
+	// The window names the item that was really matched, and says it is a trash.
+	const window = dialogTrace(dir).split("\n").filter((line) => line.startsWith("--question")).at(-1);
+	assert.match(window, /Bitwarden · delete item/);
+	assert.match(window, /Item:   ToDelete⏎Field:  \(the whole item\)/);
+	assert.match(window, /trash/i);
+	assert.deepEqual(bwDeletes(), [`delete item ${id} --nointeraction`], "the id was deleted, and nothing else");
+	// Gone from Bitwarden: a later lookup no longer finds it.
+	answers.questions(dir, "y");
+	const listed = await b.tool("bw_list", { search: "ToDelete" }, ctx);
+	assert.equal(listed.isError, undefined, textOf(listed));
+	assert.match(textOf(listed), /0 of 0 item\(s\) matching "ToDelete"/);
+	assert.equal(listed.details?.length ?? 0, 0, "the listing no longer holds the deleted item");
+	rmSync(join(dir, "passwords"), { force: true });
+});
+
+test("bw_delete permanent: true deletes for good and says so in the window", async () => {
+	const b = bind(aiVault, true);
+	const ctx = makeCtx().ctx;
+	const id = await savedBitwardenItem(b, ctx, "ToPurge");
+	answers.questions(dir, "y");
+	const result = await b.tool("bw_delete", { item: "ToPurge", permanent: true }, ctx);
+	assert.equal(result.isError, undefined, textOf(result));
+	assert.equal(result.details.permanent, true);
+	assert.equal(bwDeletes().at(-1), `delete item ${id} --permanent --nointeraction`);
+	const window = dialogTrace(dir).split("\n").filter((line) => line.startsWith("--question")).at(-1);
+	assert.match(window, /Item:   ToPurge/);
+	assert.match(window, /PERMANENT/i);
+	assert.match(window, /cannot be undone/i);
+	rmSync(join(dir, "passwords"), { force: true });
+});
+
+test("bw_delete: a denial is final and bw delete never runs; nothing reads a secret", async () => {
+	const b = bind(aiVault, true);
+	const ctx = makeCtx().ctx;
+	const id = await savedBitwardenItem(b, ctx, "Kept");
+	const deletesBefore = bwDeletes().length;
+	const getsBefore = bitwardenLog().split("\n").filter((line) => line.startsWith("get item")).length;
+	answers.deny(dir);
+	await assert.rejects(b.tool("bw_delete", { item: "Kept" }, ctx), /declined the deletion/i);
+	assert.equal(bwDeletes().length, deletesBefore, "a denied deletion must not reach bw");
+	// Resolving the reference reads the listing only; no item body was fetched.
+	assert.equal(bitwardenLog().split("\n").filter((line) => line.startsWith("get item")).length, getsBefore);
+	// The denial is audited, without a value.
+	assert.match(bitwardenLog(), /delete/);
+	// Still there.
+	answers.deny(dir, false);
+	answers.questions(dir, "y");
+	const listed = await b.tool("bw_list", { search: "Kept" }, ctx);
+	assert.match(textOf(listed), /Kept/);
+	assert.equal(id.startsWith("saved-item-"), true);
+	rmSync(join(dir, "passwords"), { force: true });
+});
+
+test("bw_delete opens its window even with bitwarden.confirm off", async () => {
+	const b = bind(aiVault, true);
+	const ctx = makeCtx().ctx;
+	await savedBitwardenItem(b, ctx, "ToTrash");
+	const off = setSetting("bitwarden.confirm", "false", { password: PW });
+	assert.equal(off.status, 0, off.stderr);
+	answers.questions(dir, "n");
+	const before = prompts("--question");
+	await assert.rejects(b.tool("bw_delete", { item: "ToTrash" }, ctx), /declined the deletion/i);
+	assert.equal(prompts("--question"), before + 1, "a deletion asks whatever bitwarden.confirm says");
+	// An unknown reference deletes nothing and opens no window.
+	await assert.rejects(b.tool("bw_delete", { item: "no-such-item-here" }, ctx), /No Bitwarden item matches/);
+	assert.equal(prompts("--question"), before + 1, "an unknown reference opens no window");
+	const on = setSetting("bitwarden.confirm", "true", { password: PW });
+	assert.equal(on.status, 0, on.stderr);
+	rmSync(join(dir, "passwords"), { force: true });
+});
+
 test("vault_export copies a batch with one window, links what it creates, and skips what has not changed", async () => {
 	const b = bind(aiVault, true);
 	const ctx = makeCtx().ctx;

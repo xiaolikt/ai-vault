@@ -18,6 +18,19 @@ bw_store_get() {
 	line="$(grep -m1 "^$1$(printf '\t')" "$MOCK_DIR/bw-items.tsv" 2>/dev/null)" || return 1
 	printf '%s' "${line#*"$(printf '\t')"}" | base64 -d
 }
+# Deleted ids, one per line, so a later get or list no longer shows the item.
+bw_store_deleted() {
+	[[ -f "$MOCK_DIR/bw-deleted" ]] && grep -qx "$1" "$MOCK_DIR/bw-deleted"
+}
+bw_store_delete() {
+	local file
+	file="$MOCK_DIR/bw-items.tsv"
+	if [[ -f "$file" ]]; then
+		grep -v "^$1$(printf '\t')" "$file" >"$file.new" || true
+		mv "$file.new" "$file"
+	fi
+	printf '%s\n' "$1" >>"$MOCK_DIR/bw-deleted"
+}
 # $3 = "full": the item is already the whole object bw handed back (an edit).
 bw_store_put() {
 	local body file item
@@ -54,14 +67,39 @@ case "$args" in
 		fi ;;
 	"sync --nointeraction") exit 0 ;;
 	"list items --nointeraction")
-		echo '[{"id":"aaaa1111-1111-4111-8111-111111111111","name":"TestService","login":{"username":"alice","password":"supersecret-value-123","totp":null,"uris":[{"uri":"https://test.example.com"}]},"notes":"note-secret-abc","fields":[{"name":"API_KEY","value":"hf_sk-abc987xyz456","type":1}]},{"id":"bbbb2222-2222-4222-8222-222222222222","name":"OtherService","login":{"username":"bob","password":"other-pw-999","uris":[]},"fields":[]},{"id":"cccc3333-3333-4333-8333-333333333333","type":3,"name":"CorpCard","card":{"cardholderName":"Li Jun","brand":"Visa","number":"4111111111111111","expMonth":"12","expYear":"2029","code":"123"}},{"id":"dddd4444-4444-4444-8444-444444444444","type":2,"name":"WifiNote","secureNote":{},"notes":"guest network: hunter2"}]' ;;
+		# The four fixed items, less any this mock has deleted (ids in bw-deleted).
+		fixed='[{"id":"aaaa1111-1111-4111-8111-111111111111","name":"TestService","login":{"username":"alice","password":"supersecret-value-123","totp":null,"uris":[{"uri":"https://test.example.com"}]},"notes":"note-secret-abc","fields":[{"name":"API_KEY","value":"hf_sk-abc987xyz456","type":1}]},{"id":"bbbb2222-2222-4222-8222-222222222222","name":"OtherService","login":{"username":"bob","password":"other-pw-999","uris":[]},"fields":[]},{"id":"cccc3333-3333-4333-8333-333333333333","type":3,"name":"CorpCard","card":{"cardholderName":"Li Jun","brand":"Visa","number":"4111111111111111","expMonth":"12","expYear":"2029","code":"123"}},{"id":"dddd4444-4444-4444-8444-444444444444","type":2,"name":"WifiNote","secureNote":{},"notes":"guest network: hunter2"}]'
+		# The four fixed items plus what this mock created (bw-items.tsv), less
+		# any it deleted (bw-deleted): the way a real vault lists what it holds.
+		deleted_file="$MOCK_DIR/bw-deleted" store="$MOCK_DIR/bw-items.tsv" fixed="$fixed" node -e '
+			const fs = require("fs");
+			const gone = new Set(fs.existsSync(process.env.deleted_file) ? fs.readFileSync(process.env.deleted_file, "utf8").split("\n") : []);
+			const items = JSON.parse(process.env.fixed);
+			if (fs.existsSync(process.env.store)) {
+				for (const line of fs.readFileSync(process.env.store, "utf8").split("\n").filter(Boolean)) {
+					const tab = line.indexOf("\t");
+					if (tab > 0) items.push(JSON.parse(Buffer.from(line.slice(tab + 1), "base64").toString("utf8")));
+				}
+			}
+			process.stdout.write(JSON.stringify(items.filter((i) => !gone.has(i.id))));
+		'
+		echo ;;
+	"delete item "*" --nointeraction"|"delete item "*" --permanent --nointeraction")
+		# Logs the call; the item leaves the store and is hidden from list items.
+		id="${args#delete item }"; id="${id%% *}"
+		bw_store_delete "$id"
+		echo ;;
 	"get item aaaa1111-1111-4111-8111-111111111111 --nointeraction")
+		if bw_store_deleted "aaaa1111-1111-4111-8111-111111111111"; then echo "Not found." >&2; exit 1; fi
 		echo '{"id":"aaaa1111-1111-4111-8111-111111111111","name":"TestService","login":{"username":"alice","password":"supersecret-value-123","uris":[]},"fields":[{"name":"API_KEY","value":"hf_sk-abc987xyz456","type":1}]}' ;;
 	"get item bbbb2222-2222-4222-8222-222222222222 --nointeraction")
+		if bw_store_deleted "bbbb2222-2222-4222-8222-222222222222"; then echo "Not found." >&2; exit 1; fi
 		echo '{"id":"bbbb2222-2222-4222-8222-222222222222","name":"OtherService","login":{"username":"bob","password":"other-pw-999","uris":[]},"fields":[]}' ;;
 	"get item cccc3333-3333-4333-8333-333333333333 --nointeraction")
+		if bw_store_deleted "cccc3333-3333-4333-8333-333333333333"; then echo "Not found." >&2; exit 1; fi
 		echo '{"id":"cccc3333-3333-4333-8333-333333333333","type":3,"name":"CorpCard","card":{"cardholderName":"Li Jun","brand":"Visa","number":"4111111111111111","expMonth":"12","expYear":"2029","code":"123"}}' ;;
 	"get item dddd4444-4444-4444-8444-444444444444 --nointeraction")
+		if bw_store_deleted "dddd4444-4444-4444-8444-444444444444"; then echo "Not found." >&2; exit 1; fi
 		echo '{"id":"dddd4444-4444-4444-8444-444444444444","type":2,"name":"WifiNote","secureNote":{},"notes":"guest network: hunter2"}' ;;
 	"create item --nointeraction"|"edit item "*" --nointeraction")
 		# One line per write (bw-created.jsonl): the command, and the base64 item
@@ -81,6 +119,7 @@ case "$args" in
 	"list folders --nointeraction")
 		echo '[{"object":"folder","id":"folder-1","name":"Clients"},{"object":"folder","id":"folder-2","name":"Personal"}]' ;;
 	"get item eeee5555-5555-4555-8555-555555555555 --nointeraction")
+		if bw_store_deleted "eeee5555-5555-4555-8555-555555555555"; then echo "Not found." >&2; exit 1; fi
 		echo '{"object":"item","id":"eeee5555-5555-4555-8555-555555555555","organizationId":null,"folderId":"folder-1","type":1,"name":"LinkedLogin","notes":null,"favorite":true,"reprompt":0,"fields":[{"name":"API_KEY","value":"hf_sk-abc987xyz456","type":1,"linkedId":null}],"login":{"username":"alice","password":"changed-in-bitwarden","passwordRevisionDate":"2026-01-01T00:00:00Z","totp":null,"uris":[{"uri":"https://test.example.com","match":1}]}}' ;;
 	"lock --nointeraction") touch "$MOCK_DIR/locked"; exit 0 ;;
 	"get item "*" --nointeraction")

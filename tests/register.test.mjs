@@ -17,6 +17,7 @@ test("omp: one extension registers the local vault, Bitwarden and Ente, without 
 		"vault_export",
 		"bw_save",
 		"bw_list",
+		"bw_delete",
 		"bw_run",
 		"bw_clipboard",
 		"bw_reveal",
@@ -47,6 +48,7 @@ test("tools declare the approval tier omp prompts by: reads read, writes write",
 	assert.equal(b.tools.get("vault_import").approval, "write");
 	assert.equal(b.tools.get("vault_export").approval, "write");
 	assert.equal(b.tools.get("bw_save").approval, "write");
+	assert.equal(b.tools.get("bw_delete").approval, "write");
 	assert.equal(b.tools.get("bw_clipboard").approval, "write");
 	assert.equal(b.tools.get("bw_run").approval, "exec");
 	assert.equal(b.tools.get("ente_list").approval, "read");

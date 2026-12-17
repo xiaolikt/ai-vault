@@ -268,6 +268,7 @@ cannot sign an "allow".
 | `vault_export` | copy local entries into Bitwarden, a batch behind one window; updates the originals, creates and links the rest | write | no |
 | `bw_save` | copy one local entry into Bitwarden; updates the original when it has a Bitwarden source id (asks first) | write | no |
 | `bw_list` | live Bitwarden metadata | read | no |
+| `bw_delete` | delete one Bitwarden item: to its trash by default (restorable for 30 days), for good with `permanent: true`; asks every time | write | no |
 | `bw_run` | run one command with `$VAULT_SECRET` in its env; output scrubbed | exec | no |
 | `bw_inject` | inject into the bash env (**pi only**) | exec | no |
 | `bw_clipboard` | copy to the clipboard, cleared after a delay | write | no |
@@ -317,6 +318,15 @@ field, a TOTP seed, or a secure note's body. `get` returns the whole entry.
 The `vault_add` tool takes `type` and `fields` the same way. A secret field the
 model fills in itself is refused: those are typed by the user in a dialog, one
 window per field.
+
+`bw_delete` removes one Bitwarden item (`bw delete item`). Its window names
+the item that was really matched, by name and username, and it opens on every
+call whatever `bitwarden.confirm` says: a deletion is never waved through.
+Without `permanent: true` the item goes to Bitwarden's trash, where it can be
+restored for 30 days; with it the window says so and the item is gone for good.
+A reference that matches nothing, or more than one item, deletes nothing. An
+entry in the local store that was imported from the item is a separate copy
+and is left alone.
 
 `bw_save` copies one local entry into Bitwarden; `vault_export` (or
 `/vault export [search]`) copies a batch, behind one window for the whole
