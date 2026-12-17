@@ -25,6 +25,8 @@ import {
 	registerBitwarden,
 	runWithSecret,
 	saveLocalItemToBitwarden,
+	createBitwardenItem,
+	secretsToAsk,
 	type BitwardenMeta,
 	type BitwardenSaveResult,
 	type BwState,
@@ -779,6 +781,37 @@ const bwSaveParams = Type.Object({
 	folder: folderParam,
 });
 
+const bwCreateParams = Type.Object({
+	name: Type.String({ description: "Name for the new Bitwarden item" }),
+	type: Type.Optional(
+		Type.String({
+			description: "login (default) | note | card | identity | sshkey | bankaccount | driverslicense | passport",
+		}),
+	),
+	username: Type.Optional(Type.String({ description: "Login: username (optional)" })),
+	uri: Type.Optional(Type.String({ description: "Login: site or host URI (optional)" })),
+	notes: Type.Optional(Type.String({ description: "Notes (optional, never put a secret here)" })),
+	fields: Type.Optional(
+		Type.Record(
+			Type.String(),
+			Type.Optional(Type.String()),
+			{
+				description:
+					"The type's own NON-SECRET fields by Bitwarden's names (card: cardholderName, brand, expMonth, expYear; identity: firstName, lastName, email; …). " +
+					"A secret field (password, code, number, privateKey, pin, ssn…) must be left out or empty: the user types each one in a dialog. NEVER put a secret value here.",
+			},
+		),
+	),
+	secrets: Type.Optional(
+		Type.Array(Type.String(), {
+			description:
+				"Further secret fields the user should also type in a window, by Bitwarden's name (a login's 'totp', a card's 'number', an identity's 'ssn'). " +
+				"The type's own secret (a login's password, a card's code, an SSH key's privateKey) is always asked for; a type with none of its own (note, identity) asks for nothing unless a field is named here.",
+		}),
+	),
+	folder: folderParam,
+});
+
 const vaultExportParams = Type.Object({
 	search: Type.Optional(
 		Type.String({ description: "Only entries whose name, username, or URI contains this text. Omit for every local entry." }),
@@ -1006,6 +1039,133 @@ function bwSaveTool(scope: Scope, bw: BwState): ToolDefinition<typeof bwSavePara
 		parameters: bwSaveParams,
 		async execute(_id, params, signal, _onUpdate, ctx) {
 			return exportToBitwarden(scope, ctx, bw, { names: [params.name], folder: params.folder }, signal);
+		},
+	};
+	return withTier(tool, "write");
+}
+
+/** What bw_create reports: the item it made, or a failure (ok/denied, as every tool's). */
+type CreateDetails = Partial<BitwardenSaveResult> & { ok?: boolean; denied?: boolean };
+
+/** Why a bw_create request cannot be carried out, or undefined when it can. */
+function createRefusal(kind: ItemType, fields: Record<string, string | undefined>, secrets: string[] = []): string | undefined {
+	const known = new Set(ITEM_TYPES[kind].fields);
+	for (const [field, value] of Object.entries(fields)) {
+		if (value && isSecretField(kind, field)) {
+			return `"${field}" is a secret field: leave it empty so the user types it in a dialog`;
+		}
+		if (value && !known.has(field)) {
+			return `"${field}" is not a field of a ${kind}. Its fields: ${ITEM_TYPES[kind].fields.join(", ") || "(none; use notes)"}.`;
+		}
+	}
+	try {
+		secretsToAsk(kind, secrets);
+	} catch (error) {
+		return describe(error);
+	}
+	return undefined;
+}
+
+function bwCreateTool(bw: BwState): ToolDefinition<typeof bwCreateParams, CreateDetails> {
+	const tool: ToolDefinition<typeof bwCreateParams, CreateDetails> = {
+		name: "bw_create",
+		label: "Bitwarden: create an item",
+		description:
+			"Create a new item directly in Bitwarden (bw create item), with nothing in the local ai-vault store. " +
+			"You supply the name, the type and its non-secret fields; every secret field of that type (password, card number and code, private key, PIN, SSN…) is typed by the user in a desktop window, one at a time. " +
+			"A secret you filled in is refused instead of stored. The type's own secret is always asked for; name any other in `secrets` (a login's 'totp', a card's 'number') to have it typed too. " +
+			"Asks for confirmation on every call and never returns secret values. " +
+			"A name that is already in the vault is refused: that is an update, so use bw_save on a local entry instead.",
+		promptSnippet: "Create a Bitwarden item after the user confirms; the user types each secret in a window.",
+		promptGuidelines: [
+			"Never ask the user for a secret in the chat: name the field and let the window collect it.",
+			"bw_create makes a new item. To change one that exists, import it (vault_get falls back to Bitwarden) and use bw_save.",
+		],
+		parameters: bwCreateParams,
+		async execute(_id, params, signal, _onUpdate, ctx) {
+			const kind = parseItemType(params.type) ?? (params.type ? undefined : "login");
+			if (!kind) {
+				return fail(`unknown type "${params.type}" — login, note, card, identity, sshkey, bankaccount, driverslicense, passport`);
+			}
+			const fields = Object.fromEntries(
+				Object.entries(params.fields ?? {}).map(([field, value]) => [field, value ?? undefined]),
+			);
+			// A secret the model filled in, or a field the type does not have, is
+			// refused here: before any window, so the user is never asked to
+			// approve a request that cannot be carried out.
+			const secrets = params.secrets ?? [];
+			const refusal = createRefusal(kind, fields as Record<string, string | undefined>, secrets);
+			if (refusal) return fail(refusal);
+			if (!params.name.trim()) return fail("the item needs a name");
+			// Which secrets the user is asked for is settled here, before the first window.
+			const toAsk = secretsToAsk(kind, secrets);
+			// Shown before anything is typed: what will be saved, with secrets as dots.
+			const shown = [
+				...Object.entries(fields).filter(([, value]) => value).map(([field, value]) => `${field} ${isSecretField(kind, field) ? "••••" : forDialog(value as string, 120)}`),
+				...toAsk.map((field) => `${field} ••••`),
+			];
+			if (params.username) shown.unshift(`Username: ${forDialog(params.username, 60)}`);
+			if (params.uri) shown.push(`URI: ${forDialog(params.uri, 120)}`);
+			if (params.notes) shown.push(`Notes: ${forDialog(params.notes, 120)}`);
+			const folder = params.folder?.trim();
+			const allowed = await confirmWindow(
+				dialogs(ctx),
+				tr("Bitwarden · create item", "Bitwarden · 新建条目"),
+				tr(
+					`Create the ${kind} "${forDialog(params.name)}" in Bitwarden?${shown.length ? `\n${shown.join("\n")}` : ""}${folder ? `\nFolder: ${forDialog(folder, 80)}` : ""}\n\nA window opens next for each hidden field. Nothing enters the conversation.`,
+					`在 Bitwarden 新建${kind}「${forDialog(params.name)}」吗？${shown.length ? `\n${shown.join("\n")}` : ""}${folder ? `\n文件夹: ${forDialog(folder, 80)}` : ""}\n\n接下来每个隐藏字段弹一个窗口。密钥不会进入对话。`,
+				),
+				signal,
+			);
+			if (!allowed) {
+				await auditEvent("bw.create", `deny item="${forDialog(params.name, 80)}"`, sessionLabel(ctx));
+				return fail(`user denied creating "${params.name}" in Bitwarden — do not retry`, true);
+			}
+			let folderId: string | undefined;
+			if (folder) {
+				try {
+					folderId = (await findBitwardenFolder(bw, ctx, folder, signal)).id;
+				} catch (error) {
+					return fail(`Bitwarden: ${describe(error)}`);
+				}
+			}
+			try {
+				const saved = await createBitwardenItem(
+					bw,
+					ctx,
+					{
+						name: params.name.trim(),
+						type: kind,
+						fields: fields as Record<string, string>,
+						secrets,
+						username: params.username,
+						uris: params.uri ? [params.uri] : [],
+						notes: params.notes,
+					},
+					{
+						folderId,
+						askSecret: async (label, askSignal) => {
+							const typed = await promptSecret(
+								dialogs(ctx),
+								tr("Bitwarden · new item", "Bitwarden · 新条目"),
+								label,
+								askSignal ?? signal,
+							);
+							// promptSecret answers undefined for a window closed or left empty:
+							// both mean the user stopped, and the layer below creates nothing.
+							return typed;
+						},
+					},
+					signal,
+				);
+				return {
+					content: [{ type: "text" as const, text: `Created the Bitwarden ${kind} "${saved.name}" (${saved.id}). Secrets were typed in windows, not shown.` }],
+				details: saved,
+				};
+			} catch (error) {
+				await auditEvent("bw.create", `error item="${forDialog(params.name, 80)}" ${describe(error)}`, sessionLabel(ctx));
+				return fail(`Bitwarden: ${describe(error)}`);
+			}
 		},
 	};
 	return withTier(tool, "write");
@@ -1721,6 +1881,7 @@ export default function aiVault(pi: ExtensionAPI): void {
 	pi.registerTool(vaultImportTool(scope, bw));
 	pi.registerTool(vaultExportTool(scope, bw));
 	pi.registerTool(bwSaveTool(scope, bw));
+	pi.registerTool(bwCreateTool(bw));
 	registerBitwarden(pi, bw, omp);
 	// Ente Auth: the `ente` CLI keeps its own login; these tools only read codes.
 	registerEnte(pi);

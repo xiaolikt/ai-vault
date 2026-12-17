@@ -268,6 +268,7 @@ cannot sign an "allow".
 | `vault_export` | copy local entries into Bitwarden, a batch behind one window; updates the originals, creates and links the rest | write | no |
 | `bw_save` | copy one local entry into Bitwarden; updates the original when it has a Bitwarden source id (asks first) | write | no |
 | `bw_list` | live Bitwarden metadata | read | no |
+| `bw_create` | create a Bitwarden item directly, nothing in the local store; the model gives the non-secret fields, the user types each secret in a window (asks first) | write | no |
 | `bw_delete` | delete one Bitwarden item: to its trash by default (restorable for 30 days), for good with `permanent: true`; asks every time | write | no |
 | `bw_run` | run one command with `$VAULT_SECRET` in its env; output scrubbed | exec | no |
 | `bw_inject` | inject into the bash env (**pi only**) | exec | no |
@@ -318,6 +319,18 @@ field, a TOTP seed, or a secure note's body. `get` returns the whole entry.
 The `vault_add` tool takes `type` and `fields` the same way. A secret field the
 model fills in itself is refused: those are typed by the user in a dialog, one
 window per field.
+
+`bw_create` makes an item in Bitwarden with nothing in the local store. The
+model gives the name, the type and the non-secret fields; the type's own
+secret (a login's password, a card's code, an SSH key's private key) is typed
+by the user in a window, as `ai-vault add` asks for it, and any further secret
+(a login's TOTP seed, a card's number) only when the request names it in
+`secrets` — a window left empty cannot be told from one closed, so a secret
+the item may well lack is not asked for uninvited. A secret the model filled
+in, a field the type does not have, or a name that is already in the vault is
+refused before any window opens. The item goes to `bw create item` as JSON on
+stdin: it is in no argv, no conversation and no result, and only the id comes
+back. A name that exists is an update, so that is `bw_save`'s job.
 
 `bw_delete` removes one Bitwarden item (`bw delete item`). Its window names
 the item that was really matched, by name and username, and it opens on every

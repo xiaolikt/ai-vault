@@ -197,6 +197,7 @@ ai-vault get <条目> --token <T> --answer-stdin --approval <hex> <<< 'y'
 | `bw_save` | 把本地单条条目复制到 Bitwarden；有来源 ID 时更新原条目（先确认） | write | 否 |
 | `vault_export` | 把本地条目批量复制到 Bitwarden，整批一个确认窗；有来源的更新，其余新建并关联 | write | 否 |
 | `bw_list` | 查在线 Bitwarden 元数据 | read | 否 |
+| `bw_create` | 直接在 Bitwarden 新建条目，不经过本地库；模型给非密钥字段，用户在窗口里逐个输入密钥（先确认） | write | 否 |
 | `bw_delete` | 删除一个 Bitwarden 条目：默认进回收站（30 天内可恢复），`permanent: true` 则彻底删除；每次都确认 | write | 否 |
 | `bw_run` | 用 `$VAULT_SECRET` 跑一条命令，输出擦洗 | exec | 否 |
 | `bw_inject` | 注入 bash 环境（**仅 pi**） | exec | 否 |
@@ -236,6 +237,8 @@ ai-vault add --name server --type sshkey --field publicKey="ssh-ed25519 AAAA"   
 `list` 显示类型和非秘密字段（持卡人、品牌、有效期、人名、密钥指纹……）；绝不显示密码、卡号和 CVV、私钥、PIN、账号和证件号、隐藏的自定义字段、TOTP 种子、安全笔记的正文。`get` 返回整条。
 
 `vault_add` 工具同样接受 `type` 和 `fields`。模型自己填秘密字段会被拒绝：那些由用户在弹窗里输，一个字段一个窗口。
+
+`bw_create` 直接在 Bitwarden 新建条目，本地库不留任何东西。模型给出名称、类型和非密钥字段；该类型自己的密钥（登录的密码、卡的 CVV、SSH 的私钥）由用户在窗口里输入，与 `ai-vault add` 问的是同一个；其余密钥（登录的 TOTP 种子、卡的卡号）只有请求在 `secrets` 里点名时才问——窗口留空和关掉分不出来，所以条目很可能没有的密钥不主动问。模型自己填了密钥、字段不属于该类型、或者名称已在保险库里，都会在弹任何窗口之前被拒绝。条目以 JSON 经 stdin 交给 `bw create item`：不进 argv、不进对话、不进结果，只返回 id。名称已存在属于更新，那是 `bw_save` 的事。
 
 `bw_delete` 删除一个 Bitwarden 条目（`bw delete item`）。确认窗显示真正匹配到的那一条（名称和用户名），并且不管 `bitwarden.confirm` 怎么设，每次调用都会弹窗：删除永远不会被放行。不带 `permanent: true` 时条目进入 Bitwarden 回收站，30 天内可恢复；带上则窗口明说，条目彻底删除。引用匹配不到、或匹配到多条时，什么也不删。本地库里从该条目导入的那一份是独立的副本，不受影响。
 

@@ -472,6 +472,194 @@ test("bw_delete opens its window even with bitwarden.confirm off", async () => {
 	rmSync(join(dir, "passwords"), { force: true });
 });
 
+/** One bw_create call: the Bitwarden password, a "y" for its window, then one typed value per secret window. */
+async function createInBitwarden(b, ctx, params, passwords = ["typed-secret"]) {
+	answers.master(dir, "testmaster");
+	answers.questions(dir, "y");
+	// One line per secret window, in the order they open.
+	writeFileSync(join(dir, "entry-passwords"), passwords.map((value) => `${value}\n`).join(""));
+	return b.tool("bw_create", params, ctx);
+}
+
+/** What bw was asked to create, in order: the item JSON it was given on stdin. */
+const bitwardenCreates = () =>
+	bitwardenWrites()
+		.filter((write) => write.args === "create item --nointeraction")
+		.map((write) => write.item);
+
+test("bw_create makes a Bitwarden item from the model's fields and the user's typed secret", async () => {
+	const b = bind(aiVault, true);
+	const ctx = makeCtx().ctx;
+	const before = prompts("--question");
+	const result = await createInBitwarden(b, ctx, {
+		name: "DirectLogin",
+		type: "login",
+		username: "octo",
+		uri: "https://direct.example.com",
+		notes: "made by bw_create",
+	});
+	assert.equal(result.isError, undefined, textOf(result));
+	assert.equal(result.details.mode, "created");
+	assert.match(textOf(result), /Created the Bitwarden login "DirectLogin"/);
+	assert.equal(prompts("--question"), before + 1, "one window asks before the secrets are typed");
+	// The window lists what will be saved, the password as dots.
+	const window = dialogTrace(dir).split("\n").filter((line) => line.startsWith("--question")).at(-1);
+	assert.match(window, /DirectLogin/);
+	assert.match(window, /Username: octo/);
+	assert.match(window, /password ••••/);
+	assert.doesNotMatch(window, /typed-secret/);
+	// One item, built as bw takes it; the secret went in on stdin. (Looked up
+	// by name: the bw_save tests above have created items of their own.)
+	const item = bitwardenCreates().find((entry) => entry.name === "DirectLogin");
+	assert.ok(item, "the item was created");
+	assert.equal(item.type, 1);
+	assert.equal(item.login.username, "octo");
+	assert.deepEqual(item.login.uris, [{ uri: "https://direct.example.com", match: null }]);
+	assert.equal(item.notes, "made by bw_create");
+	// The secret is in no argument line, no window text and no result.
+	assert.doesNotMatch(bitwardenLog(), /typed-secret/);
+	assert.doesNotMatch(dialogTrace(dir), /typed-secret/);
+	assert.doesNotMatch(JSON.stringify(result), /typed-secret/);
+	// Nothing was written to the local store.
+	answers.master(dir, PW);
+	const local = await b.tool("vault_list", {}, ctx);
+	assert.doesNotMatch(textOf(local), /DirectLogin/);
+	// A login is asked for its password only: TOTP is typed just when it is named.
+	const asked = dialogTrace(dir)
+		.split("\n")
+		.filter((line) => line.startsWith("--password") && line.includes("DirectLogin"))
+		.map((line) => (line.match(/DirectLogin · (\w+)/) ?? [])[1]);
+	assert.deepEqual(asked, ["password"]);
+	const withTotp = await createInBitwarden(b, ctx, { name: "WithTotp", secrets: ["totp"] }, ["typed-secret", "JBSWY3DPEHPK3PXP"]);
+	assert.equal(withTotp.isError, undefined, textOf(withTotp));
+	const made = bitwardenCreates().at(-1);
+	assert.equal(made.login.totp, "JBSWY3DPEHPK3PXP");
+	const askedTotp = dialogTrace(dir)
+		.split("\n")
+		.filter((line) => line.startsWith("--password") && line.includes("WithTotp"))
+		.map((line) => (line.match(/WithTotp · (\w+)/) ?? [])[1]);
+	assert.deepEqual(askedTotp, ["password", "totp"]);
+	assert.doesNotMatch(dialogTrace(dir), /JBSWY3DPEHPK3PXP/);
+	// Naming an optional secret the type does not have is refused before any window.
+	const beforeBogus = prompts("--question");
+	const bogus = await b.tool("bw_create", { name: "Bogus", secrets: ["privateKey"] }, ctx);
+	assert.equal(bogus.isError, true);
+	assert.match(textOf(bogus), /"privateKey" is not a secret field of a login/);
+	assert.match(textOf(bogus), /optional secrets: totp/);
+	assert.equal(prompts("--question"), beforeBogus, "a refused request opens no window");
+	rmSync(join(dir, "passwords"), { force: true });
+});
+
+test("bw_create refuses a secret the model filled in, and stores nothing", async () => {
+	const b = bind(aiVault, true);
+	const ctx = makeCtx().ctx;
+	const before = prompts("--question");
+	const createdBefore = bitwardenCreates().length;
+	const logBefore = bitwardenLog().length;
+	const result = await createInBitwarden(b, ctx, { name: "Slipped", fields: { password: "model-supplied" } });
+	assert.equal(result.isError, true);
+	assert.match(textOf(result), /"password" is a secret field/);
+	assert.equal(prompts("--question"), before, "a refused call opens no window at all");
+	assert.equal(bitwardenCreates().length, createdBefore, "nothing reached bw");
+	assert.doesNotMatch(bitwardenLog().slice(logBefore), /model-supplied/);
+	assert.doesNotMatch(dialogTrace(dir), /model-supplied/);
+	// An unknown field is refused the same way, before any window.
+	const unknown = await b.tool("bw_create", { name: "Slipped", fields: { notAField: "x" } }, ctx);
+	assert.equal(unknown.isError, true);
+	assert.match(textOf(unknown), /not a field of a login/);
+	assert.equal(prompts("--question"), before);
+	rmSync(join(dir, "passwords"), { force: true });
+});
+
+test("bw_create: a name already in the vault is refused before any secret is typed", async () => {
+	const b = bind(aiVault, true);
+	const ctx = makeCtx().ctx;
+	const before = prompts("--question");
+	const createdBefore = bitwardenCreates().length;
+	const result = await createInBitwarden(b, ctx, { name: "TestService" });
+	assert.equal(result.isError, true);
+	assert.match(textOf(result), /already exists/);
+	assert.match(textOf(result), /bw_save/);
+	// The duplicate is caught at the window, so no secret window follows it.
+	assert.equal(prompts("--question"), before + 1, "the window opened");
+	assert.equal(dialogTrace(dir).includes("TestService · password"), false, "no window asked for a secret");
+	assert.equal(bitwardenCreates().length, createdBefore, "a refused create must not reach bw");
+	rmSync(join(dir, "passwords"), { force: true });
+});
+
+test("bw_create: a denied confirmation or a cancelled secret window creates nothing", async () => {
+	const b = bind(aiVault, true);
+	const ctx = makeCtx().ctx;
+	const createdBefore = bitwardenCreates().length;
+	// Denied at the first window.
+	answers.master(dir, "testmaster");
+	answers.deny(dir);
+	const denied = await b.tool("bw_create", { name: "DeniedOne" }, ctx);
+	assert.equal(denied.isError, true);
+	assert.equal(denied.details.denied, true);
+	assert.match(textOf(denied), /do not retry/);
+	assert.equal(bitwardenCreates().length, createdBefore, "a denied create must not reach bw");
+	answers.deny(dir, false);
+	// Allowed, then the password window is cancelled: still nothing.
+	answers.questions(dir, "y");
+	answers.entryPassword(dir, "");
+	const cancelled = await b.tool("bw_create", { name: "CancelledOne" }, ctx);
+	assert.equal(cancelled.isError, true);
+	assert.match(textOf(cancelled), /Cancelled/);
+	assert.equal(bitwardenCreates().length, createdBefore, "a create with no typed secret must not reach bw");
+	rmSync(join(dir, "passwords"), { force: true });
+});
+
+test("bw_create: a note opens no secret window; a card asks for its code, and for its number only when named", async () => {
+	const b = bind(aiVault, true);
+	const ctx = makeCtx().ctx;
+	const createdBefore = bitwardenCreates().length;
+	// A note has no secret of its own: confirmed, then written, with no password window.
+	const pwBefore = dialogTrace(dir).split("\n").filter((line) => line.startsWith("--password")).length;
+	answers.master(dir, "testmaster");
+	answers.questions(dir, "y");
+	const note = await b.tool("bw_create", { name: "PlainNote", type: "note", notes: "just a note" }, ctx);
+	assert.equal(note.isError, undefined, textOf(note));
+	assert.equal(note.details.mode, "created");
+	assert.equal(bitwardenCreates().length, createdBefore + 1);
+	assert.equal(dialogTrace(dir).split("\n").filter((line) => line.startsWith("--password") && line.includes("PlainNote")).length, 0);
+	assert.equal(bitwardenCreates().at(-1).type, 2);
+	assert.equal(bitwardenCreates().at(-1).notes, "just a note");
+	// A card: its code is always typed; its number only when the request names it.
+	// cardholderName and brand come from the model.
+	writeFileSync(join(dir, "entry-passwords"), "123\n");
+	const codeOnly = await b.tool(
+		"bw_create",
+		{ name: "Plastic", type: "card", fields: { cardholderName: "Li Jun", brand: "Visa" } },
+		ctx,
+	);
+	assert.equal(codeOnly.isError, undefined, textOf(codeOnly));
+	const made = bitwardenCreates().at(-1);
+	assert.equal(made.type, 3);
+	assert.equal(made.card.cardholderName, "Li Jun");
+	assert.equal(made.card.brand, "Visa");
+	assert.equal(made.card.code, "123");
+	assert.equal("number" in made.card, false, "a number nobody typed is left out, not stored empty");
+	const windowsFor = (name) =>
+		dialogTrace(dir)
+			.split("\n")
+			.filter((line) => line.startsWith("--password") && line.includes(`${name} · `))
+			.map((line) => (line.match(new RegExp(`${name} · (\\w+)`)) ?? [])[1]);
+	assert.deepEqual(windowsFor("Plastic"), ["code"]);
+	// Named, the number is asked for too: after the code.
+	writeFileSync(join(dir, "entry-passwords"), "454\n4111111111111111\n");
+	const both = await b.tool("bw_create", { name: "Plastic2", type: "card", secrets: ["number"] }, ctx);
+	assert.equal(both.isError, undefined, textOf(both));
+	assert.equal(bitwardenCreates().at(-1).card.number, "4111111111111111");
+	assert.equal(bitwardenCreates().at(-1).card.code, "454");
+	assert.deepEqual(windowsFor("Plastic2"), ["code", "number"]);
+	// No typed value is in a window title, the log, or a result.
+	assert.doesNotMatch(dialogTrace(dir), /4111111111111111|· 123|· 454/);
+	assert.doesNotMatch(bitwardenLog(), /4111111111111111/);
+	assert.doesNotMatch(JSON.stringify([codeOnly, both]), /4111111111111111|"123"|"454"/);
+	rmSync(join(dir, "passwords"), { force: true });
+});
+
 test("vault_export copies a batch with one window, links what it creates, and skips what has not changed", async () => {
 	const b = bind(aiVault, true);
 	const ctx = makeCtx().ctx;

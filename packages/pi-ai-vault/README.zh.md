@@ -37,6 +37,7 @@ omp plugin install npm:pi-ai-vault  # omp，同一个包
 | `bw_save` | 把本地单条条目复制回 Bitwarden（先确认） | 否 |
 | `vault_export` | 把本地条目批量复制回 Bitwarden，整批一次确认 | 否 |
 | `bw_list` / `bw_run` / `bw_clipboard` / `bw_reveal` | 在线 Bitwarden（`bw` CLI） | 否，`bw_reveal` 除外 |
+| `bw_create` | 直接在 Bitwarden 新建条目（先确认；用户在窗口里输入每个密钥） | 否 |
 | `bw_delete` | 删除一个 Bitwarden 条目；默认进回收站，`permanent: true` 彻底删除（每次都确认） | 否 |
 | `bw_inject` | 注入 bash 环境（**仅 pi**，omp 不注册） | 否 |
 | `ente_list` | Ente Auth 条目元数据 | 否 |

@@ -52,8 +52,8 @@ import path from "node:path";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition, ToolResultEventResult } from "@earendil-works/pi-coding-agent";
 import { createBashTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { bitwardenItems, filterItems, ITEM_TYPES, localItemToBitwarden } from "./import-map.js";
-import type { Draft, VaultItem } from "./types.js";
+import { bitwardenItems, filterItems, isSecretField, ITEM_TYPES, localItemToBitwarden } from "./import-map.js";
+import type { Draft, ItemType, VaultItem } from "./types.js";
 import { onSessionLeave, sessionLabel, withTier } from "./host.js";
 import { confirmWindow, hasDisplay, promptSecret } from "./prompt.js";
 import { npmShimLaunch, type CliLaunch } from "./cli.js";
@@ -1129,6 +1129,161 @@ export async function saveLocalItemToBitwarden(
 	}
 	await auditEvent("bw.save", `unchanged item="${item.name}" (${sourceId})`, sessionLabel(ctx));
 	return { id: sourceId ?? "", name: item.name, mode, relinked };
+}
+
+export interface BitwardenCreateRequest {
+	name: string;
+	type: ItemType;
+	/** The type's own non-secret fields, by Bitwarden's names. Values the model gave. */
+	fields?: Record<string, string>;
+	/**
+	 * Optional secret fields the user is to be asked for as well, by name
+	 * (a login's `totp`). The type's primary secret is always asked for; the
+	 * other secrets are asked for only when they are named here, because most
+	 * items have none, and a window left empty cannot be told from one closed.
+	 */
+	secrets?: string[];
+	/** Login only, kept apart the way the local store keeps them. */
+	username?: string;
+	uris?: string[];
+	notes?: string;
+}
+
+export interface BitwardenCreateOptions {
+	folderId?: string;
+	/**
+	 * Collects one secret field from the user, in a window. It resolves to the
+	 * typed value, to "" when the window was left empty, and to undefined when
+	 * it was closed.
+	 */
+	askSecret: (label: string, signal?: AbortSignal) => Promise<string | undefined>;
+}
+
+/**
+ * The secret every new item of the type is asked for, in a window of its own:
+ * the same one `ai-vault add` asks for, the type's primary (a login's
+ * password, a card's code, an SSH key's private key). A type with no primary
+ * (a note, an identity) is asked for nothing unless the request says so.
+ */
+export function primarySecretOf(type: ItemType): string | undefined {
+	return ITEM_TYPES[type].primary;
+}
+
+/**
+ * The secrets to ask the user for, in order: the type's own, then the others
+ * the request named. A window left empty cannot be told from one closed, so a
+ * secret the type has but this item may lack is asked for only on request;
+ * naming one the type does not have is an error.
+ */
+export function secretsToAsk(type: ItemType, wanted: string[] = []): string[] {
+	const own = primarySecretOf(type);
+	const out: string[] = own ? [own] : [];
+	const all = ITEM_TYPES[type].fields.filter((field) => isSecretField(type, field));
+	for (const name of wanted) {
+		const field = name.trim();
+		if (!field) continue;
+		if (!all.includes(field)) {
+			const others = all.filter((secret) => secret !== own);
+			throw new Error(
+				`"${field}" is not a secret field of a ${type}.` +
+					(others.length ? ` Its optional secrets: ${others.join(", ")}.` : "") +
+					(own ? ` ${own} is always asked for.` : ""),
+			);
+		}
+		if (!out.includes(field)) out.push(field);
+	}
+	return out;
+}
+
+/**
+ * Create an item in Bitwarden directly, with nothing in the local store.
+ *
+ * The model supplies the name, the type and the non-secret fields; every
+ * secret field of that type is typed by the user, in a window, one at a time,
+ * and goes from that window to `bw create item`: the value is in no argv, no
+ * conversation and no result. A secret the model filled in is refused here as
+ * well as by the tool, so this cannot be used to slip one in. The item is
+ * built through the same mapping the local → Bitwarden copy uses, so its
+ * JSON is the shape `bw` has already been taking.
+ */
+export async function createBitwardenItem(
+	st: BwState,
+	ctx: ExtensionContext | undefined,
+	req: BitwardenCreateRequest,
+	options: BitwardenCreateOptions,
+	signal?: AbortSignal,
+): Promise<BitwardenSaveResult> {
+	const kind = req.type;
+	const given: Record<string, string> = {};
+	for (const [field, value] of Object.entries(req.fields ?? {})) {
+		const text = typeof value === "string" ? value : "";
+		if (text !== "" && isSecretField(kind, field)) {
+			throw new Error(`"${field}" is a secret field: leave it empty so the user types it in a dialog`);
+		}
+		if (text !== "") given[field] = text;
+	}
+	const known = new Set(ITEM_TYPES[kind].fields);
+	for (const field of Object.keys(given)) {
+		if (!known.has(field)) {
+			throw new Error(
+				`"${field}" is not a field of a ${kind}. Its fields: ${ITEM_TYPES[kind].fields.join(", ") || "(none; use notes)"}.`,
+			);
+		}
+	}
+	const session = await ensureUnlocked(st, ctx, signal);
+	// A name that already names an item would end with two of the same: the
+	// user is told so now, rather than after typing the secrets.
+	if (await nameTaken(st, session, req.name, signal)) {
+		throw new Error(
+			`a Bitwarden item named "${req.name}" already exists. Use bw_save on a local entry to update it, or choose another name.`,
+		);
+	}
+	// Which secrets the user will be typed is settled before the first window.
+	const secrets = secretsToAsk(kind, req.secrets);
+	const data: Record<string, string> = { ...given };
+	for (const field of secrets) {
+		const value = await options.askSecret(`${req.name} · ${field}`, signal);
+		// promptSecret answers undefined for a window closed or left empty:
+		// either way the user stopped, and nothing is created.
+		if (!value) throw new Error("Cancelled.");
+		data[field] = value;
+	}
+	const item: VaultItem = {
+		id: "",
+		name: req.name.trim(),
+		type: kind,
+		...(kind === "login" ? { username: req.username ?? given.username ?? "" } : {}),
+		uris: kind === "login" ? (req.uris ?? []) : [],
+		notes: req.notes ?? "",
+		data,
+		fields: [],
+	};
+	const payload = localItemToBitwarden(item);
+	if (options.folderId) payload.folderId = options.folderId;
+	// `bw create item` takes the base64 JSON on stdin: no command line holds it.
+	const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString("base64");
+	let saved: unknown;
+	try {
+		saved = JSON.parse(await runBw(["create", "item"], { session, input: `${encoded}\n`, signal }));
+	} catch {
+		throw new Error("Bitwarden did not create the item; check the vault before retrying");
+	}
+	const rec = saved && typeof saved === "object" ? (saved as Record<string, unknown>) : {};
+	const id = typeof rec.id === "string" ? rec.id : "";
+	if (!id) throw new Error("Bitwarden created the item but returned no id; check the vault before retrying");
+	const name = typeof rec.name === "string" ? rec.name : req.name;
+	// The listing this binding cached no longer describes the vault.
+	st.cache = undefined;
+	await auditEvent("bw.create", `item="${name}" (${id})`, sessionLabel(ctx));
+	return { id, name, mode: "created", relinked: false };
+}
+
+/** Whether an item with exactly this name is in the vault (the listing only; no secret is read). */
+async function nameTaken(st: BwState, session: string, name: string, signal?: AbortSignal): Promise<boolean> {
+	const wanted = name.trim().toLowerCase();
+	if (!wanted) return false;
+	const items = await listItems(st, session, signal);
+	return items.some((item) => item.name.trim().toLowerCase() === wanted);
 }
 
 /** A Bitwarden folder, as `bw list folders` names it. */
