@@ -92,10 +92,13 @@ import {
 	type BwHost,
 	type BwState,
 } from "./bw-core.js";
-// What the rest of the extension (index.ts) takes from the Bitwarden side.
+// What the rest of the extension (index.ts) and the tests take from the Bitwarden side.
 export {
 	auditEvent,
 	createBitwardenItem,
+	killTree,
+	resolveBash,
+	resolveBw,
 	editBitwardenItem,
 	deleteBitwardenItem,
 	findBitwardenFolder,
