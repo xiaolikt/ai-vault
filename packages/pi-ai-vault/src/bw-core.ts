@@ -22,6 +22,7 @@ import type { Draft, Field, ItemType, VaultItem } from "./types.js";
 import { npmShimLaunch, type CliLaunch } from "./cli.js";
 import { getSettingsSafe, settingsCli, type Settings, type SettingsAuth } from "./settings.js";
 import { tr } from "./i18n.js";
+import { scrubText } from "./scrub.js";
 
 /** A timer handle, whoever made it (Node's has unref; a host's may have clear). */
 export interface BwTimer {
@@ -535,7 +536,7 @@ function itemScore(item: LiteItem, query: string): number {
  * Asking the user only needs the name and username; the entry's fields are
  * fetched by id in secretOf(), after the user has agreed.
  */
-async function resolveItem(st: BwState, session: string, ref: string, signal?: AbortSignal): Promise<LiteItem> {
+export async function resolveItem(st: BwState, session: string, ref: string, signal?: AbortSignal): Promise<LiteItem> {
 	if (UUID_RE.test(ref)) {
 		let items = await listItems(st, session, signal);
 		// An item created after the cache was filled is missing from it: look once more.
@@ -1331,4 +1332,73 @@ export async function deleteBitwardenItem(
 	// The list no longer holds it; the next lookup must not resolve to it.
 	st.cache = undefined;
 	return { id: approved.item.id, name: approved.item.name, username: approved.item.username, permanent };
+}
+
+let bashLaunch: CliLaunch | undefined;
+
+/**
+ * The shell `bw_run` runs a command in. Git for Windows keeps `bash.exe` in
+ * `<install>\bin` and does not put that on PATH (`git.exe` is what is found
+ * there), so the installation git.exe came from is searched as well.
+ * Exported for tests.
+ */
+export function resolveBash(): CliLaunch {
+	if (bashLaunch) return bashLaunch;
+	bashLaunch = { program: "bash", pre: [] };
+	if (WIN32) {
+		const onPath = (exe: string): string | undefined => {
+			for (const dir of (process.env.PATH ?? "").split(path.delimiter)) {
+				if (dir && existsSync(path.join(dir, exe))) return path.join(dir, exe);
+			}
+			return undefined;
+		};
+		const roots = [process.env.ProgramFiles, process.env["ProgramFiles(x86)"], process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "Programs")];
+		bashLaunch.program =
+			onPath("bash.exe") ??
+			bashBeside(onPath("git.exe")) ??
+			roots.filter((base): base is string => !!base).map((base) => path.join(base, "Git", "bin", "bash.exe")).find((candidate) => existsSync(candidate)) ??
+			"bash";
+	}
+	return bashLaunch;
+}
+
+/** `<install>\bin\bash.exe`, from whichever directory of a Git for Windows installation one starts. */
+function bashBeside(gitExe: string | undefined): string | undefined {
+	for (let dir = gitExe && path.dirname(gitExe); dir; dir = path.dirname(dir)) {
+		const candidate = path.join(dir, "bin", "bash.exe");
+		if (existsSync(candidate)) return candidate;
+		if (path.dirname(dir) === dir) break;
+	}
+	return undefined;
+}
+
+/**
+ * Run one shell command with a secret in its environment and scrub the value
+ * (and its common encodings) from what the command prints. The value itself
+ * never enters the returned result. Shared by `bw_run` and `vault_run`.
+ */
+export async function runWithSecret(opts: {
+	envName: string;
+	value: string;
+	command: string;
+	cwd: string;
+	timeoutMs: number;
+	signal?: AbortSignal;
+}): Promise<{ code: number; output: string; truncated: boolean }> {
+	rememberScrubValue(opts.envName, opts.value);
+	const bash = resolveBash();
+	const r = await exec(bash.program, [...bash.pre, "-c", opts.command], {
+		env: { [opts.envName]: opts.value },
+		cwd: opts.cwd,
+		timeout: opts.timeoutMs,
+		signal: opts.signal,
+		group: true,
+	});
+	const raw = [r.stdout, r.stderr].filter((s) => s.length > 0).join("\n");
+	const scrubbed = scrubText(raw, scrubValues.values()).text;
+	const output =
+		scrubbed.length > 32_000
+			? `... (truncated to the last 32000 chars)\n${scrubbed.slice(-32_000)}`
+			: scrubbed;
+	return { code: r.code, output, truncated: r.truncated };
 }
