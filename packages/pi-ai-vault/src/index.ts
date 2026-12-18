@@ -25,6 +25,7 @@ import {
 	registerBitwarden,
 	runWithSecret,
 	saveLocalItemToBitwarden,
+	bitwardenHost,
 	createBitwardenItem,
 	planCustomFields,
 	secretsToAsk,
@@ -412,7 +413,7 @@ async function bitwardenFallback(
 	const cancelled = () => fail(tr("cancelled: vault session changed", "已取消：密码库会话已更改"), true);
 	let hit;
 	try {
-		hit = await lookupBitwardenItem(bw, ctx, name, signal, auth);
+		hit = await lookupBitwardenItem(bw, bitwardenHost(ctx), name, signal, auth);
 	} catch (error) {
 		if (!auth.current()) return cancelled();
 		return fail(`${missing} — the Bitwarden lookup failed: ${describe(error)}`);
@@ -970,7 +971,7 @@ async function exportToBitwarden(scope: Scope, ctx: Ctx, bw: BwState, req: Expor
 	let folderId: string | undefined;
 	if (folder) {
 		try {
-			folderId = (await findBitwardenFolder(bw, ctx, folder, signal)).id;
+			folderId = (await findBitwardenFolder(bw, bitwardenHost(ctx), folder, signal)).id;
 		} catch (error) {
 			await auditEvent("bw.save", `error folder="${forDialog(folder, 60)}" ${describe(error)}`, sessionLabel(ctx));
 			return stop(exportError(scope, auth, error));
@@ -995,7 +996,7 @@ async function exportToBitwarden(scope: Scope, ctx: Ctx, bw: BwState, req: Expor
 	for (const entry of chosen) {
 		try {
 			const item = await readFull(entry.name);
-			const saved = await saveLocalItemToBitwarden(bw, ctx, item, signal, { folderId });
+			const saved = await saveLocalItemToBitwarden(bw, bitwardenHost(ctx), item, signal, { folderId });
 			const line: ExportLine = { name: entry.name, mode: saved.mode, id: saved.id };
 			if (saved.mode === "created" || saved.relinked) {
 				const linked = await pointEntryAtBitwardenItem(auth, item, saved.id);
@@ -1156,7 +1157,7 @@ function bwCreateTool(bw: BwState): ToolDefinition<typeof bwCreateParams, Create
 			let folderId: string | undefined;
 			if (folder) {
 				try {
-					folderId = (await findBitwardenFolder(bw, ctx, folder, signal)).id;
+					folderId = (await findBitwardenFolder(bw, bitwardenHost(ctx), folder, signal)).id;
 				} catch (error) {
 					return fail(`Bitwarden: ${describe(error)}`);
 				}
@@ -1164,7 +1165,7 @@ function bwCreateTool(bw: BwState): ToolDefinition<typeof bwCreateParams, Create
 			try {
 				const saved = await createBitwardenItem(
 					bw,
-					ctx,
+					bitwardenHost(ctx),
 					{
 						name: params.name.trim(),
 						type: kind,
@@ -1325,7 +1326,7 @@ async function importBitwarden(
 	if (!auth) return { text: LOCKED, ok: false, count: 0 };
 	let meta: BitwardenMeta[];
 	try {
-		meta = await queryBitwarden(bw, ctx, search, auth.signal ?? signal, auth);
+		meta = await queryBitwarden(bw, bitwardenHost(ctx), search, auth.signal ?? signal, auth);
 	} catch (error) {
 		return { text: `Bitwarden: ${describe(error)}`, ok: false, count: 0 };
 	}
@@ -1346,7 +1347,7 @@ async function importBitwarden(
 	if (!allowed) return { text: "user denied the Bitwarden import", ok: false, count: 0 };
 	let drafts;
 	try {
-		drafts = await pullBitwardenItems(bw, ctx, search, auth.signal ?? signal, auth);
+		drafts = await pullBitwardenItems(bw, bitwardenHost(ctx), search, auth.signal ?? signal, auth);
 	} catch (error) {
 		return { text: `Bitwarden: ${describe(error)}`, ok: false, count: 0 };
 	}
