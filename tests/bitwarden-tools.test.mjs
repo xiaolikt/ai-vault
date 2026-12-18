@@ -369,6 +369,41 @@ test("a lock that runs while a copy is in flight clears the value when it lands"
 	}
 });
 
+test("locking during approval invalidates the pending Bitwarden request", async () => {
+	const { approveItem, lock, newBwState } = await import("../packages/pi-ai-vault/src/bw-core.ts");
+	const st = newBwState();
+	let confirmed = false;
+	const host = {
+		askMasterPassword: async () => "testmaster",
+		setInterval: () => ({ clear() {} }),
+		confirm: async () => {
+			confirmed = true;
+			await lock(st, "test");
+			return true;
+		},
+	};
+	await assert.rejects(approveItem(st, host, "run", "test", "TestService", "password", ""), /session changed/);
+	assert.ok(confirmed);
+	assert.equal(st.key, undefined);
+});
+
+test("locking during secret entry prevents the pending Bitwarden write", async () => {
+	const { createBitwardenItem, lock, newBwState } = await import("../packages/pi-ai-vault/src/bw-core.ts");
+	const st = newBwState();
+	const host = { askMasterPassword: async () => "testmaster", setInterval: () => ({ clear() {} }) };
+	const log = join(dir, "bw.log");
+	rmSync(log, { force: true });
+	const askSecret = async () => {
+		await lock(st, "test");
+		return "mock-password";
+	};
+	await assert.rejects(
+		createBitwardenItem(st, host, { name: "CancelledCreate", type: "login", secrets: ["password"] }, { askSecret }),
+		/session changed/,
+	);
+	assert.doesNotMatch(readFileSync(log, "utf8"), /create item/);
+});
+
 test("SSH privateKey uses the active unlock, normalizes LF and stays out of results", async () => {
 	const b = bind(ompVault, false);
 	const { ctx } = makeCtx();

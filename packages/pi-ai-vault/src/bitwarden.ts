@@ -664,7 +664,9 @@ export function registerBitwarden(pi: ExtensionAPI, st: BwState, ompHost: boolea
 				);
 				if (!approved) throw new Error("User declined the injection.");
 
+				approved.assertCurrent();
 				const { value, itemId, itemName } = await secretOf(approved.session, approved.item, field, signal);
+				approved.assertCurrent();
 				st.injected.set(envName, { value, item: itemName, field, at: Date.now() });
 				rememberScrubValue(envName, value);
 				await auditEvent("inject", `allow env=${envName} item="${itemName}" (${itemId}) field=${field}`, st.sessionLabel);
@@ -731,7 +733,9 @@ export function registerBitwarden(pi: ExtensionAPI, st: BwState, ompHost: boolea
 				signal,
 			);
 			if (!approved) throw new Error("User declined the command.");
+			approved.assertCurrent();
 			const { value, itemName } = await secretOf(approved.session, approved.item, field, signal);
+			approved.assertCurrent();
 			const r = await runWithSecret({ envName, value, command: params.command, cwd, timeoutMs: seconds * 1000, signal });
 			await auditEvent("run", `allow env=${envName} item="${itemName}" field=${field} exit=${r.code}`, st.sessionLabel);
 			const dropped = r.truncated ? "(command output past 8 MiB was dropped)\n" : "";
@@ -774,7 +778,9 @@ export function registerBitwarden(pi: ExtensionAPI, st: BwState, ompHost: boolea
 				signal,
 			);
 			if (!approved) throw new Error("User declined.");
+			approved.assertCurrent();
 			const { value, itemName } = await secretOf(approved.session, approved.item, field, signal);
+			approved.assertCurrent();
 			// The value is now in a place bash can read back (pbpaste/xclip -o),
 			// so tool output carrying it must be scrubbed like an injected var.
 			rememberScrubValue("CLIPBOARD", value);
@@ -823,8 +829,11 @@ export function registerBitwarden(pi: ExtensionAPI, st: BwState, ompHost: boolea
 				signal,
 			);
 			if (!approved) throw new Error("User declined the reveal.");
+			approved.assertCurrent();
 			const { value, itemName } = await secretOf(approved.session, approved.item, field, signal);
+			approved.assertCurrent();
 			await auditEvent("reveal", `allow item="${itemName}" field=${field}`, st.sessionLabel);
+			approved.assertCurrent();
 			return {
 				content: [{ type: "text", text: `${itemName} (${field}):\n<secret>${value}</secret>` }],
 				details: { item: itemName, field },
