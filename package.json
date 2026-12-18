@@ -27,7 +27,7 @@
 		"omp"
 	],
 	"bin": {
-		"ai-vault": "./bin/ai-vault.cjs"
+		"ai-vault": "bin/ai-vault.cjs"
 	},
 	"publishConfig": {
 		"access": "public"

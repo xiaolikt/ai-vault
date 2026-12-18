@@ -52,6 +52,9 @@ if (wrong.length) { console.log(wrong.join(", ")); process.exit(1); }
 [[ -z "$PINS" ]] && ok "the version and its pins agree ($VERSION)" || bad "pins disagree with $VERSION: $PINS"
 
 echo "== pack =="
+# npm normalizes a leading ./ at publish time and warns that the bin was removed.
+(cd "$ROOT" && node -e 'process.exit(require("./package.json").bin?.["ai-vault"] === "bin/ai-vault.cjs" ? 0 : 1)') \
+	&& ok "canonical ai-vault bin path" || bad "expected bin/ai-vault.cjs in package.json"
 mkdir -p "$TMP/tarballs"
 (cd "$ROOT/npm/$PLATFORM" && npm pack --pack-destination "$TMP/tarballs" --silent >/dev/null) || bad "packing the platform package failed"
 (cd "$ROOT" && npm pack --pack-destination "$TMP/tarballs" --silent >/dev/null) || bad "packing the root package failed"
