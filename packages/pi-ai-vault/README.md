@@ -46,6 +46,10 @@ Do not install `pi-bitwarden` or `omp-vault` as well: they register the same `bw
 | `ente_list` | Ente Auth entry metadata | no |
 | `ente_code` | one current TOTP/Steam code, confirmed per call | yes, user-approved on the spot |
 
+`bw_list` reads the Bitwarden CLI's local list on every call. Use `search: "sshKey"` to list SSH keys and their fingerprints, or search by name, username, any URI, or fingerprint. If a recent change is missing, retry with `sync: true` to sync with the server first. This reuses the current unlock while it remains valid.
+
+For SSH, pass the item ID from `bw_list` and `field: "privateKey"` to `bw_run` (one command) or `bw_inject` (Pi session). The extension normalizes line endings, adds a final LF and keeps the existing approval checks. No separate `bw unlock` is needed in the command. Clipboard and reveal tools do not accept this field.
+
 ## Commands
 
 ```

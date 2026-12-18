@@ -84,12 +84,12 @@ type BwItem = {
 	login?: { username?: string; password?: string; totp?: string; uris?: { uri?: string }[] };
 	card?: { cardholderName?: string; brand?: string; number?: string; code?: string };
 	identity?: { title?: string; firstName?: string; lastName?: string; email?: string; phone?: string };
-	sshKey?: { publicKey?: string; keyFingerprint?: string };
+	sshKey?: { privateKey?: string; publicKey?: string; keyFingerprint?: string };
 	fields?: { name?: string; value?: string; type?: number }[];
 };
 
 /** Only metadata is cached; secrets stay in the vault process until needed. */
-type LiteItem = { id: string; name: string; username: string; uri: string; type: string };
+type LiteItem = { id: string; name: string; username: string; uri: string; uris: string[]; fingerprint?: string; type: string };
 
 type InjectedSecret = { value: string; item: string; field: string; at: number };
 
@@ -455,7 +455,13 @@ async function runBw(
 }
 
 async function runBwJson(args: string[], session?: string, signal?: AbortSignal): Promise<any> {
-	return JSON.parse(await runBw(args, { session, signal }));
+	const raw = await runBw(args, { session, signal });
+	try {
+		return JSON.parse(raw);
+	} catch {
+		// JSON.parse errors may quote part of the vault response.
+		throw new Error("Invalid JSON from Bitwarden CLI.");
+	}
 }
 
 let statusCache: { at: number; json: any } | undefined;
@@ -494,6 +500,8 @@ function toLite(raw: BwItem): LiteItem {
 		name: raw.name ?? "",
 		username: who,
 		uri: raw.login?.uris?.[0]?.uri ?? "",
+		fingerprint: raw.sshKey?.keyFingerprint,
+		uris: (raw.login?.uris ?? []).map((u) => u.uri ?? ""),
 		type,
 	};
 }
@@ -502,8 +510,12 @@ export async function listItems(
 	st: BwState,
 	session: string,
 	signal?: AbortSignal,
-	opts: { fresh?: boolean } = {},
+	opts: { fresh?: boolean; sync?: boolean } = {},
 ): Promise<LiteItem[]> {
+	if (opts.sync) {
+		await runBw(["sync"], { session, signal });
+		st.cache = undefined;
+	}
 	if (!opts.fresh && st.cache && Date.now() - st.cache.at < 5 * 60_000) return st.cache.items;
 	const raw = (await runBwJson(["list", "items"], session, signal)) as BwItem[];
 	const items = raw.map(toLite);
@@ -523,7 +535,7 @@ export async function getItemById(session: string, id: string, signal?: AbortSig
 }
 
 function itemScore(item: LiteItem, query: string): number {
-	const haystack = `${item.name} ${item.username} ${item.uri}`.toLowerCase();
+	const haystack = `${item.name} ${item.username} ${item.uris.join(" ")}`.toLowerCase();
 	let score = 0;
 	for (const token of query.split(/\s+/).filter(Boolean)) {
 		if (haystack.includes(token)) score += 10;
@@ -547,12 +559,12 @@ export async function resolveItem(st: BwState, session: string, ref: string, sig
 		throw new Error(`No Bitwarden item with id ${ref}. Use bw_list to browse item ids.`);
 	}
 
-	const items = await listItems(st, session, signal);
+	const items = await listItems(st, session, signal, { fresh: true });
 	const query = ref.trim().toLowerCase();
 	if (!query) throw new Error("Item reference is empty; pass an item name or id.");
 	const exact = items.filter((i) => i.name.toLowerCase() === query);
 	const partial = items.filter((i) =>
-		`${i.name}\n${i.username}\n${i.uri}`.toLowerCase().includes(query),
+		`${i.name}\n${i.username}\n${i.uris.join("\n")}`.toLowerCase().includes(query),
 	);
 	const hits = exact.length > 0 ? exact : partial;
 	const only = hits[0];
@@ -583,6 +595,11 @@ function extractSecret(item: BwItem, field: string): string {
 	if (field === "password") v = item.login?.password;
 	else if (field === "totp") v = item.login?.totp; // TOTP seed, not the rotating code
 	else if (field === "notes") v = item.notes;
+	else if (field === "privateKey") {
+		const key = item.sshKey?.privateKey?.trim();
+		// ssh-add expects LF and a final newline, even when the vault omitted it.
+		if (key) v = key.replace(/\r\n?/g, "\n") + "\n";
+	}
 	else if (field.startsWith("field:")) {
 		const name = field.slice(6);
 		v = item.fields?.find((f) => f.name === name)?.value;
@@ -777,7 +794,7 @@ export function secretsToAsk(type: ItemType, wanted: string[] = []): string[] {
 async function nameTaken(st: BwState, session: string, name: string, signal?: AbortSignal): Promise<boolean> {
 	const wanted = name.trim().toLowerCase();
 	if (!wanted) return false;
-	const items = await listItems(st, session, signal);
+	const items = await listItems(st, session, signal, { fresh: true });
 	return items.some((item) => item.name.trim().toLowerCase() === wanted);
 }
 
@@ -1120,6 +1137,15 @@ function startAutoLock(st: BwState, host: BwHost): void {
 		});
 }
 
+// Finish a due sync before publishing the session, including restored sessions.
+async function syncIfDue(key: string, lastSync: string | undefined, signal?: AbortSignal): Promise<void> {
+	const at = Date.parse(lastSync ?? "");
+	if (Number.isFinite(at) && Date.now() - at <= 15 * 60_000) return;
+	await runBw(["sync"], { session: key, signal }).catch(() => {
+		/* Offline: the CLI can still read its local copy. */
+	});
+}
+
 export async function ensureUnlocked(st: BwState, host: BwHost, signal?: AbortSignal, auth?: SettingsAuth): Promise<string> {
 	touchActivity(st);
 	// Every audit line of this binding names the session or subagent that asked.
@@ -1161,6 +1187,8 @@ export async function ensureUnlocked(st: BwState, host: BwHost, signal?: AbortSi
 			if (saved?.key) {
 				const verify = await bwStatus(saved.key, signal);
 				if (verify?.status === "unlocked" && epoch === st.epoch && !signal?.aborted && (!auth || auth.current())) {
+					await syncIfDue(saved.key, verify.lastSync, signal);
+					if (epoch !== st.epoch || signal?.aborted || (auth && !auth.current())) throw new Error("Cancelled.");
 					st.key = saved.key;
 					st.verifiedAt = Date.now();
 					acquireSessionKey();
@@ -1194,6 +1222,7 @@ export async function ensureUnlocked(st: BwState, host: BwHost, signal?: AbortSi
 		if (!key) throw new Error("Unlock failed: empty session key.");
 		const verify = await bwStatus(key, signal);
 		if (verify?.status !== "unlocked") throw new Error("Unlock failed: session key not accepted.");
+		await syncIfDue(key, verify.lastSync ?? status?.lastSync, signal);
 		// /bw lock, a session switch, or a local-vault lock ran while the password window was open.
 		if (epoch !== st.epoch || signal?.aborted || (auth && !auth.current())) throw new Error("Cancelled.");
 		st.key = key;
@@ -1210,13 +1239,6 @@ export async function ensureUnlocked(st: BwState, host: BwHost, signal?: AbortSi
 			).catch(() => undefined);
 		}
 		await auditEvent("unlock", "ok", st.sessionLabel);
-		// Refresh in the background: a full sync can take seconds on large vaults.
-		const lastSync = Date.parse(status?.lastSync ?? "");
-		if (!Number.isFinite(lastSync) || Date.now() - lastSync > 15 * 60_000) {
-			void runBw(["sync"], { session: key }).catch(() => {
-				/* offline ok — cached vault */
-			});
-		}
 		return key;
 	})();
 	st.inFlight = pending;
@@ -1308,10 +1330,10 @@ export async function queryBitwarden(
 	auth?: SettingsAuth,
 ): Promise<BitwardenMeta[]> {
 	const session = await ensureUnlocked(st, host, signal, auth);
-	let items = await listItems(st, session, signal);
+	let items = await listItems(st, session, signal, { fresh: true });
 	const query = (search ?? "").trim().toLowerCase();
 	if (query) {
-		items = items.filter((item) => `${item.name}\n${item.username}\n${item.uri}`.toLowerCase().includes(query));
+		items = items.filter((item) => `${item.name}\n${item.username}\n${item.uris.join("\n")}`.toLowerCase().includes(query));
 	}
 	return items.map((item) => ({ id: item.id, name: item.name, username: item.username, uri: item.uri }));
 }

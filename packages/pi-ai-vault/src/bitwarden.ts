@@ -472,16 +472,22 @@ const itemField = {
 	),
 };
 const bwListParams = Type.Object({
-	search: Type.Optional(Type.String({ description: "Substring filter on name, username, or URI" })),
+	sync: Type.Optional(Type.Boolean({ description: "Sync with the server before listing. Retry with sync=true if an expected item is missing." })),
+	search: Type.Optional(Type.String({ description: "Substring filter on name, username, any URI, SSH fingerprint, or type (e.g. sshKey)" })),
 	offset: Type.Optional(Type.Number({ description: "Rows to skip (default 0)" })),
 	limit: Type.Optional(Type.Number({ description: "Rows to return (default 60, max 200)" })),
 });
+const executionField = Type.Optional(Type.String({
+	description: "password (default) | privateKey (SSH) | totp | code | notes | field:<customFieldName>",
+}));
 const bwInjectParams = Type.Object({
 	...itemField,
+	field: executionField,
 	env: Type.String({ description: "Env var name for bash commands, e.g. MYAPP_TOKEN" }),
 });
 const bwRunParams = Type.Object({
 	...itemField,
+	field: executionField,
 	env: Type.Optional(Type.String({ description: "Env var name available to the command (default VAULT_SECRET)" })),
 	command: Type.String({ description: "Shell command; use $VAULT_SECRET for the value" }),
 	cwd: Type.Optional(Type.String({ description: "Working directory (default: current session cwd)" })),
@@ -537,9 +543,9 @@ export function registerBitwarden(pi: ExtensionAPI, st: BwState, ompHost: boolea
 		label: "Bitwarden list",
 		description:
 			"List Bitwarden vault items: name, username, URI, id. NEVER returns passwords, TOTP, notes or field values. " +
-			"Search matches item name, username, or URI. Paginated with offset/limit. " +
+			"Search matches item name, username, any URI, SSH fingerprint, or type (sshKey for SSH keys). Paginated with offset/limit. " +
 			`First use in a session prompts for the Bitwarden master password (unlock). Use it to find item names/ids before ${delivery} or vault_import. ` +
-			"This reads Bitwarden live; vault_list is the separate local ai-vault store.",
+			"Reads the CLI copy. Retry missing items with sync=true in the same session; vault_list is the separate local ai-vault store.",
 		promptSnippet: "List Bitwarden items (no secrets)",
 		promptGuidelines: [
 			`Use bw_list to find Bitwarden item names/ids, then ${delivery} to pass a credential to a command.`,
@@ -557,14 +563,14 @@ export function registerBitwarden(pi: ExtensionAPI, st: BwState, ompHost: boolea
 				typeof limitInput === "number" && Number.isFinite(limitInput)
 					? Math.min(200, Math.max(1, Math.trunc(limitInput)))
 					: 60;
-			let items = [...(await listItems(st, session, signal))].sort((a, b) => a.name.localeCompare(b.name));
+			let items = [...(await listItems(st, session, signal, { fresh: true, sync: params.sync }))].sort((a, b) => a.name.localeCompare(b.name));
 			const query = (params.search ?? "").trim().toLowerCase();
 			if (query) {
-				items = items.filter((i) => `${i.name}\n${i.username}\n${i.uri}`.toLowerCase().includes(query));
+				items = items.filter((i) => `${i.type}\n${i.fingerprint ?? ""}\n${i.name}\n${i.username}\n${i.uris.join("\n")}`.toLowerCase().includes(query));
 			}
 			const page = items.slice(offset, offset + limit);
 			const lines = page.map(
-				(i) => `${i.name || "?"} | user: ${i.username || "-"} | uri: ${i.uri || "-"} | id: ${i.id}`,
+				(i) => `${i.name || "?"} | user: ${i.username || "-"} | type: ${i.type}${i.fingerprint ? " | fingerprint: " + i.fingerprint : ""} | uri: ${i.uri || "-"} | id: ${i.id}`,
 			);
 			const range = page.length > 0 ? `${offset + 1}-${offset + page.length} of ` : "0 of ";
 			const more =
@@ -618,7 +624,7 @@ export function registerBitwarden(pi: ExtensionAPI, st: BwState, ompHost: boolea
 				"The VALUE IS NEVER SHOWN to you nor stored in the conversation; reference it as $VAR in later bash commands. " +
 				"Requires user confirmation per injection when bitwarden.confirm is on (the default). Use when a command needs a credential (API token, docker login, git push, ...). " +
 				"Browser filling: agent-browser fill @ref \"$VAR\" types it into a form without the value entering the conversation. " +
-				"Prefer this over bw_reveal. field: 'password' (default) | 'totp' (seed) | 'code' (rotating TOTP code) | 'notes' | 'field:<customFieldName>'.",
+				"Prefer this over bw_reveal. field: 'password' (default) | 'privateKey' (SSH key, LF terminated) | 'totp' (seed) | 'code' (rotating TOTP code) | 'notes' | 'field:<customFieldName>'.",
 			promptSnippet: "Pass a Bitwarden secret to bash via env var (value hidden from model)",
 			promptGuidelines: [
 				"Use bw_inject when a bash command needs a Bitwarden credential; never ask the user to paste secrets into chat.",
@@ -628,8 +634,8 @@ export function registerBitwarden(pi: ExtensionAPI, st: BwState, ompHost: boolea
 			parameters: bwInjectParams,
 			async execute(_id, params, signal, _onUpdate, ctx) {
 				const field = (params.field ?? "password").trim();
-				if (!FIELD_RE.test(field)) {
-					throw new Error(`Invalid field "${field}". Use password | totp | code | notes | field:<name>.`);
+				if (field !== "privateKey" && !FIELD_RE.test(field)) {
+					throw new Error(`Invalid field "${field}". Use password | privateKey | totp | code | notes | field:<name>.`);
 				}
 				const envName = normalizeEnvName(params.env);
 				const cfg = await extensionConfig();
@@ -693,17 +699,17 @@ export function registerBitwarden(pi: ExtensionAPI, st: BwState, ompHost: boolea
 			"Run a shell command with a Bitwarden secret in its environment as $VAULT_SECRET (or a chosen env name). " +
 			"The value never enters the conversation; stdout/stderr are scrubbed. Confirmation follows bitwarden.confirm (default on). " +
 			"Use this on OMP (where bw_inject is unavailable) or when the secret should live for exactly one command. " +
-			"field: 'password' (default) | 'totp' (seed) | 'code' (rotating TOTP) | 'notes' | 'field:<customFieldName>'.",
+			"field: 'password' (default) | 'privateKey' (SSH key, LF terminated) | 'totp' (seed) | 'code' (rotating TOTP) | 'notes' | 'field:<customFieldName>'.",
 		promptSnippet: "Run one command with a Bitwarden secret in its env (value hidden)",
 		promptGuidelines: [
-			"Use bw_run for a command that needs a Bitwarden credential; reference it as $VAULT_SECRET.",
+			"Use bw_run for a command that needs a Bitwarden credential; reference it as $VAULT_SECRET. For SSH use field privateKey and pipe printf %s \"$VAULT_SECRET\" to ssh-add - without another bw unlock.",
 			"Never print or echo the value; prefer piping it into the consumer (e.g. --password-stdin).",
 		],
 		parameters: bwRunParams,
 		async execute(_id, params, signal, _onUpdate, ctx) {
 			const field = (params.field ?? "password").trim();
-			if (!FIELD_RE.test(field)) {
-				throw new Error(`Invalid field "${field}". Use password | totp | code | notes | field:<name>.`);
+			if (field !== "privateKey" && !FIELD_RE.test(field)) {
+				throw new Error(`Invalid field "${field}". Use password | privateKey | totp | code | notes | field:<name>.`);
 			}
 			if (!params.command.trim()) throw new Error("Command is empty.");
 			const envName = normalizeEnvName(params.env ?? "VAULT_SECRET");
@@ -832,7 +838,7 @@ export function registerBitwarden(pi: ExtensionAPI, st: BwState, ompHost: boolea
 		// bw_reveal is the only intentional plain-text reveal (user-approved per
 		// call); scrubbing it would corrupt the value the user asked for.
 		if (event.toolName === "bw_reveal") return undefined;
-		if (scrubValues.size === 0) return undefined;
+		if (scrubValues.size === 0 && event.toolName !== "bash") return undefined;
 		let changed = false;
 		const content = event.content.map((block: any) => {
 			if (block?.type !== "text" || typeof block.text !== "string") return block;

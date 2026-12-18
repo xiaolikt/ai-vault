@@ -151,9 +151,34 @@ internal static class Mock
             return 1;
         }
         if (command == "sync --nointeraction") return 0;
+        if (args.Length >= 3 && args[0] == "get" && args[1] == "item")
+        {
+            string deleted = Path.Combine(dir, "bw-deleted");
+            if (Has(deleted) && Array.IndexOf(Lines(deleted), args[2]) >= 0) { Err("Not found.\n"); return 1; }
+        }
         if (command == "list items --nointeraction")
         {
-            Out("[{\"id\":\"aaaa1111-1111-4111-8111-111111111111\",\"name\":\"TestService\",\"login\":{\"username\":\"alice\",\"password\":\"supersecret-value-123\",\"totp\":null,\"uris\":[{\"uri\":\"https://test.example.com\"}]},\"notes\":\"note-secret-abc\",\"fields\":[{\"name\":\"API_KEY\",\"value\":\"hf_sk-abc987xyz456\",\"type\":1}]},{\"id\":\"bbbb2222-2222-4222-8222-222222222222\",\"name\":\"OtherService\",\"login\":{\"username\":\"bob\",\"password\":\"other-pw-999\",\"uris\":[]},\"fields\":[]},{\"id\":\"cccc3333-3333-4333-8333-333333333333\",\"type\":3,\"name\":\"CorpCard\",\"card\":{\"cardholderName\":\"Li Jun\",\"brand\":\"Visa\",\"number\":\"4111111111111111\",\"expMonth\":\"12\",\"expYear\":\"2029\",\"code\":\"123\"}},{\"id\":\"dddd4444-4444-4444-8444-444444444444\",\"type\":2,\"name\":\"WifiNote\",\"secureNote\":{},\"notes\":\"guest network: hunter2\"}]\n");
+            string fixture = Path.Combine(dir, "list.json");
+            if (Has(fixture)) { Out(File.ReadAllText(fixture)); return 0; }
+            var items = new Dictionary<string, string>();
+            items["aaaa1111-1111-4111-8111-111111111111"] = "{\"id\":\"aaaa1111-1111-4111-8111-111111111111\",\"name\":\"TestService\",\"login\":{\"username\":\"alice\",\"password\":\"supersecret-value-123\",\"totp\":null,\"uris\":[{\"uri\":\"https://test.example.com\"}]},\"notes\":\"note-secret-abc\",\"fields\":[{\"name\":\"API_KEY\",\"value\":\"hf_sk-abc987xyz456\",\"type\":1}]}";
+            items["bbbb2222-2222-4222-8222-222222222222"] = "{\"id\":\"bbbb2222-2222-4222-8222-222222222222\",\"name\":\"OtherService\",\"login\":{\"username\":\"bob\",\"password\":\"other-pw-999\",\"uris\":[]},\"fields\":[]}";
+            items["cccc3333-3333-4333-8333-333333333333"] = "{\"id\":\"cccc3333-3333-4333-8333-333333333333\",\"type\":3,\"name\":\"CorpCard\",\"card\":{\"cardholderName\":\"Li Jun\",\"brand\":\"Visa\",\"number\":\"4111111111111111\",\"expMonth\":\"12\",\"expYear\":\"2029\",\"code\":\"123\"}}";
+            items["dddd4444-4444-4444-8444-444444444444"] = "{\"id\":\"dddd4444-4444-4444-8444-444444444444\",\"type\":2,\"name\":\"WifiNote\",\"secureNote\":{},\"notes\":\"guest network: hunter2\"}";
+            string store = Path.Combine(dir, "bw-items.tsv");
+            if (Has(store)) foreach (string line in Lines(store))
+            {
+                int tab = line.IndexOf('\t');
+                if (tab > 0) items[line.Substring(0, tab)] = Encoding.UTF8.GetString(Convert.FromBase64String(line.Substring(tab + 1)));
+            }
+            string gone = Path.Combine(dir, "bw-deleted");
+            if (Has(gone)) foreach (string id in Lines(gone)) items.Remove(id);
+            Out("[" + string.Join(",", items.Values) + "]\n");
+            return 0;
+        }
+        if (command.StartsWith("delete item ", StringComparison.Ordinal))
+        {
+            Append(Path.Combine(dir, "bw-deleted"), args[2] + "\n");
             return 0;
         }
         if (command == "get item aaaa1111-1111-4111-8111-111111111111 --nointeraction")

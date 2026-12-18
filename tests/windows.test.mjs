@@ -771,7 +771,7 @@ test("Windows: a bw that exists but will not start is reported as such, not as m
 		process.env.PATH = dir;
 		process.env.USERPROFILE = join(dir, "home"); // ~/.nvm is searched under it
 		// resolveBw caches what it found once; reload the module for this one.
-		const mod = await import(`${pathToFileURL(join(ROOT, "packages", "pi-ai-vault", "src", "bitwarden.ts")).href}?fresh=${Date.now()}`);
+		const mod = await import(`${pathToFileURL(join(ROOT, "packages", "pi-ai-vault", "src", "bw-core.ts")).href}?fresh=${Date.now()}`);
 		const error = await mod.resolveBw().then(() => undefined, (e) => e);
 		assert.ok(error, "it must not resolve");
 		assert.match(error.message, /does not start|not found/);

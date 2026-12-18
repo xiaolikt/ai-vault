@@ -17,6 +17,19 @@ const bwAudit = () => {
 	return existsSync(file) ? readFileSync(file, "utf8") : "";
 };
 
+test("bash parser errors redact OpenSSH blocks even before injection", async () => {
+	const b = bind(ompVault, false);
+	const header = "-----BEGIN " + "OPENSSH PRIVATE KEY-----";
+	const key = header + "\nmock-key-body\n-----END OPENSSH PRIVATE KEY-----";
+	const [result] = await b.fire("tool_result", {
+		toolName: "bash",
+		content: [{ type: "text", text: "parse error " + JSON.stringify({ privateKey: key }) }],
+		details: { partial: header + "\nmock-key-body" },
+	});
+	assert.match(textOf(result), /BW_SCRUBBED:SSH/);
+	assert.ok(!JSON.stringify(result).includes("mock-key-body"));
+});
+
 test("one binding's lock does not destroy another binding's Bitwarden key", async () => {
 	// First test in the file: no earlier binding has left a key behind.
 	const first = bind(ompVault, true);
@@ -353,5 +366,57 @@ test("a lock that runs while a copy is in flight clears the value when it lands"
 		rmSync(started, { force: true });
 		delete process.env.WAYLAND_DISPLAY;
 		process.env.DISPLAY = ":99";
+	}
+});
+
+test("SSH privateKey uses the active unlock, normalizes LF and stays out of results", async () => {
+	const b = bind(ompVault, false);
+	const { ctx } = makeCtx();
+	const store = join(dir, "bw-items.tsv");
+	const item = { id: "ssh-test", name: "SSHTest", type: 5, sshKey: { privateKey: "mock-first\r\nmock-last" } };
+	try {
+		writeFileSync(store, item.id + "\t" + Buffer.from(JSON.stringify(item)).toString("base64") + "\n");
+		await b.tool("bw_list", { search: "SSHTest" }, ctx);
+		const before = passwordPrompts(dir);
+		const params = { item: item.name, field: "privateKey" };
+		const out = await b.tool("bw_run", {
+			...params,
+			command: 'printf %s "$VAULT_SECRET" | wc -c; printf %s "$VAULT_SECRET"',
+		}, ctx);
+		assert.match(textOf(out), /\b21\b/);
+		assert.match(textOf(out), /BW_SCRUBBED/);
+		const injected = await b.tool("bw_inject", { ...params, env: "TEST_SSH_KEY" }, ctx);
+		assert.ok(!JSON.stringify([out, injected]).includes("mock-first"));
+		assert.equal(passwordPrompts(dir), before);
+		await assert.rejects(b.tool("bw_clipboard", params, ctx), /Invalid field/);
+	} finally {
+		rmSync(store, { force: true });
+	}
+});
+
+test("bw_list sees SSH keys added by an external sync even after a partial hit", async () => {
+	const b = bind(ompVault, true);
+	const { ctx } = makeCtx();
+	const file = join(dir, "list.json");
+	const list = async (search) => textOf(await b.tool("bw_list", { search }, ctx));
+	const login = { name: "example.com", login: { uris: [{ uri: "primary" }, { uri: "secondary" }] } };
+	try {
+		writeFileSync(file, JSON.stringify([login]));
+		assert.match(await list("example"), /1 of 1/);
+		writeFileSync(file, JSON.stringify([login, { name: "example", type: 5, sshKey: { privateKey: SECRET, keyFingerprint: "SHA256:exampleKey" } }]));
+		const result = await list("example");
+		assert.match(result, /2 of 2/);
+		assert.match(result, /type: sshKey/);
+		assert.ok(!result.includes(SECRET));
+		assert.match(await list("sshkey"), /fingerprint: SHA256:exampleKey/);
+		assert.match(await list("SHA256:exampleKey"), /1 of 1/);
+		const prompts = passwordPrompts(dir);
+		rmSync(join(dir, "bw.log"), { force: true });
+		await b.tool("bw_list", { search: "example", sync: true }, ctx);
+		assert.equal(passwordPrompts(dir), prompts);
+		assert.match(readFileSync(join(dir, "bw.log"), "utf8"), /sync --nointeraction\r?\nlist items --nointeraction/);
+		assert.match(await list("secondary"), /example.com/);
+	} finally {
+		rmSync(file, { force: true });
 	}
 });

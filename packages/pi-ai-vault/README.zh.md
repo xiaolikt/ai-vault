@@ -44,6 +44,10 @@ omp plugin install npm:pi-ai-vault  # omp，同一个包
 | `ente_list` | Ente Auth 条目元数据 | 否 |
 | `ente_code` | 当前 TOTP/Steam 验证码（默认每次确认） | 是，除非 `ente.confirm` 关闭 |
 
+`bw_list` 每次都会重新读取 Bitwarden CLI 的本地列表。用 `search: "sshKey"` 可以列出 SSH 密钥及其指纹，也可以按名称、用户名、任一 URI 或指纹搜索。若缺少刚更新的条目，带上 `sync: true` 重试即可先同步服务器。在当前解锁会话仍有效时，无需再次输入主密码。
+
+使用 SSH 密钥时，把 `bw_list` 返回的条目 ID 和 `field: "privateKey"` 传给 `bw_run`（单次命令）或 `bw_inject`（Pi 会话）。扩展会统一换行符并补齐末尾换行，保留原有的操作确认。无需在命令中再次执行 `bw unlock`。此字段不支持复制到剪贴板或明文显示。
+
 ## 命令
 
 ```

@@ -17,8 +17,10 @@ const spacedPattern = (needle: string, flags: string): RegExp =>
  * bytes, so a line-broken encoding must still be found.
  */
 export function scrubText(input: string, values: Iterable<ScrubValue>): { text: string; changed: boolean } {
-	let text = input;
-	let changed = false;
+	// A shell parser may echo a whole Bitwarden item before a key was injected.
+	// Match raw, JSON-escaped and truncated OpenSSH blocks alike.
+	let text = input.replace(/-----BEGIN OPENSSH PRIVATE KEY-----[\s\S]*?(?:-----END OPENSSH PRIVATE KEY-----|$)/g, "[BW_SCRUBBED:SSH]");
+	let changed = text !== input;
 	// A whitespace-free copy makes the "is this encoding present?" check cheap;
 	// the regex below is only built when there is something to replace.
 	const compact = input.replace(/\s+/g, "");
