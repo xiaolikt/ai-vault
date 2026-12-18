@@ -53,7 +53,7 @@ import type { ExtensionAPI, ExtensionContext, ToolDefinition, ToolResultEventRes
 import { createBashTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { bitwardenItems, filterItems, isSecretField, ITEM_TYPES, localItemToBitwarden } from "./import-map.js";
-import type { Draft, ItemType, VaultItem } from "./types.js";
+import type { Draft, Field, ItemType, VaultItem } from "./types.js";
 import { onSessionLeave, sessionLabel, withTier } from "./host.js";
 import { confirmWindow, hasDisplay, promptSecret } from "./prompt.js";
 import { npmShimLaunch, type CliLaunch } from "./cli.js";
@@ -1147,16 +1147,59 @@ export interface BitwardenCreateRequest {
 	username?: string;
 	uris?: string[];
 	notes?: string;
+	/** Custom fields the model supplies, NAME → value. Stored as plain text: a value the model has is no secret. */
+	customFields?: Record<string, string>;
+	/**
+	 * Custom fields the user is to type, each in a window, stored hidden
+	 * (Bitwarden type 1): an API key, a recovery code. Their names only.
+	 */
+	customSecrets?: string[];
 }
 
 export interface BitwardenCreateOptions {
 	folderId?: string;
 	/**
-	 * Collects one secret field from the user, in a window. It resolves to the
-	 * typed value, to "" when the window was left empty, and to undefined when
-	 * it was closed.
+	 * Collects one secret from the user, in a window: the typed value, or
+	 * undefined when the window was closed or left empty.
 	 */
 	askSecret: (label: string, signal?: AbortSignal) => Promise<string | undefined>;
+}
+
+/** A custom field name that is not blank, and clamped to the length Bitwarden keeps. */
+export function normalizeCustomFieldName(raw: string): string {
+	const name = raw.replace(/[\r\n]+/g, " ").trim().slice(0, 200);
+	if (!name) throw new Error("a custom field needs a name");
+	return name;
+}
+
+/**
+ * The custom fields to write, text ones from the model and hidden ones the
+ * user will type, with no name used twice. A name given both ways is an
+ * error, so a value can never end up in the wrong kind of field.
+ */
+export function planCustomFields(
+	// An undefined value (a field named with no value) is an empty text field.
+	customFields: Record<string, string | undefined> = {},
+	customSecrets: string[] = [],
+): { fields: Field[]; hidden: string[] } {
+	const fields: Field[] = [];
+	const seen = new Set<string>();
+	for (const [raw, value] of Object.entries(customFields)) {
+		const name = normalizeCustomFieldName(raw);
+		const key = name.toLowerCase();
+		if (seen.has(key)) throw new Error(`custom field "${name}" is given more than once`);
+		seen.add(key);
+		fields.push({ name, value: value ?? "", type: 0 });
+	}
+	const hidden: string[] = [];
+	for (const raw of customSecrets) {
+		const name = normalizeCustomFieldName(raw);
+		const key = name.toLowerCase();
+		if (seen.has(key)) throw new Error(`custom field "${name}" is given both as text and as a secret; leave its value out so the user types it`);
+		seen.add(key);
+		hidden.push(name);
+	}
+	return { fields, hidden };
 }
 
 /**
@@ -1230,6 +1273,10 @@ export async function createBitwardenItem(
 			);
 		}
 	}
+	// Which secrets and custom fields there will be is settled before the
+	// first window, so nothing is refused after the user has typed anything.
+	const secrets = secretsToAsk(kind, req.secrets);
+	const planned = planCustomFields(req.customFields, req.customSecrets);
 	const session = await ensureUnlocked(st, ctx, signal);
 	// A name that already names an item would end with two of the same: the
 	// user is told so now, rather than after typing the secrets.
@@ -1238,8 +1285,6 @@ export async function createBitwardenItem(
 			`a Bitwarden item named "${req.name}" already exists. Use bw_save on a local entry to update it, or choose another name.`,
 		);
 	}
-	// Which secrets the user will be typed is settled before the first window.
-	const secrets = secretsToAsk(kind, req.secrets);
 	const data: Record<string, string> = { ...given };
 	for (const field of secrets) {
 		const value = await options.askSecret(`${req.name} · ${field}`, signal);
@@ -1258,6 +1303,15 @@ export async function createBitwardenItem(
 		data,
 		fields: [],
 	};
+	// Custom fields: the model's text ones as given, then one window per
+	// hidden one, typed in the order they were named.
+	item.fields = [...planned.fields];
+	for (const name of planned.hidden) {
+		const value = await options.askSecret(`${req.name} · ${name}`, signal);
+		// As for the type's own secrets: a window closed or left empty stops the create.
+		if (!value) throw new Error("Cancelled.");
+		item.fields.push({ name, value, type: 1 });
+	}
 	const payload = localItemToBitwarden(item);
 	if (options.folderId) payload.folderId = options.folderId;
 	// `bw create item` takes the base64 JSON on stdin: no command line holds it.

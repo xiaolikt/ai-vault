@@ -660,6 +660,96 @@ test("bw_create: a note opens no secret window; a card asks for its code, and fo
 	rmSync(join(dir, "passwords"), { force: true });
 });
 
+test("bw_create writes custom fields: text from the model, hidden ones typed by the user", async () => {
+	const b = bind(aiVault, true);
+	const ctx = makeCtx().ctx;
+	const createdBefore = bitwardenCreates().length;
+	const before = prompts("--question");
+	// The model's text fields, plus two the user types in a window, in the order named.
+	// (The password window comes first: it is the login's own secret.)
+	answers.master(dir, "testmaster");
+	answers.questions(dir, "y");
+	writeFileSync(join(dir, "entry-passwords"), "typed-secret\nsk-live-abc123\nR3C0VERY\n");
+	const result = await b.tool(
+		"bw_create",
+		{
+			name: "WithFields",
+			customFields: { Region: "eu-west-1", Plan: "Team", "Note only": undefined },
+			customSecrets: ["API_KEY", "Recovery code"],
+		},
+		ctx,
+	);
+	assert.equal(result.isError, undefined, textOf(result));
+	assert.equal(prompts("--question"), before + 1, "one window for the whole item");
+	const item = bitwardenCreates().slice(createdBefore).find((entry) => entry.name === "WithFields");
+	assert.ok(item, "the item was created");
+	// The window listed the text fields by value and the hidden ones as dots.
+	const window = dialogTrace(dir).split("\n").filter((line) => line.startsWith("--question")).at(-1);
+	assert.match(window, /Region eu-west-1/);
+	assert.match(window, /Plan Team/);
+	assert.match(window, /API_KEY ••••/);
+	assert.match(window, /Recovery code ••••/);
+	// Stored as Bitwarden keeps them: 0 text, 1 hidden; the empty-named-value field is an empty text field.
+	const byName = Object.fromEntries(item.fields.map((field) => [field.name, field]));
+	assert.deepEqual(byName.Region, { name: "Region", value: "eu-west-1", type: 0 });
+	assert.deepEqual(byName.Plan, { name: "Plan", value: "Team", type: 0 });
+	assert.deepEqual(byName["Note only"], { name: "Note only", value: "", type: 0 });
+	assert.deepEqual(byName.API_KEY, { name: "API_KEY", value: "sk-live-abc123", type: 1 });
+	assert.deepEqual(byName["Recovery code"], { name: "Recovery code", value: "R3C0VERY", type: 1 });
+	// Three secret windows, in order: the password, then the hidden fields as named.
+	const asked = dialogTrace(dir)
+		.split("\n")
+		.filter((line) => line.startsWith("--password") && line.includes("WithFields · "))
+		.map((line) => (line.match(/WithFields · (.+?) --width/) ?? [])[1]);
+	assert.deepEqual(asked, ["password", "API_KEY", "Recovery code"]);
+	// No secret is in a window text, a bw argument line, or the result.
+	assert.doesNotMatch(dialogTrace(dir), /sk-live-abc123|R3C0VERY|typed-secret/);
+	assert.doesNotMatch(bitwardenLog(), /sk-live-abc123|R3C0VERY/);
+	assert.doesNotMatch(JSON.stringify(result), /sk-live-abc123|R3C0VERY/);
+	// What was written reads back as it was written: the import's view of the item.
+	const { bitwardenItems } = await import("../packages/pi-ai-vault/src/import-map.ts");
+	const [draft] = bitwardenItems([item]);
+	assert.deepEqual(
+		draft.fields.map((field) => [field.name, field.type]),
+		[["Region", 0], ["Plan", 0], ["Note only", 0], ["API_KEY", 1], ["Recovery code", 1]],
+	);
+	rmSync(join(dir, "passwords"), { force: true });
+});
+
+test("bw_create: a custom field given both ways, or without a name, is refused before any window", async () => {
+	const b = bind(aiVault, true);
+	const ctx = makeCtx().ctx;
+	const before = prompts("--question");
+	const createdBefore = bitwardenCreates().length;
+	const both = await b.tool(
+		"bw_create",
+		{ name: "Both", customFields: { API_KEY: "model-supplied" }, customSecrets: ["API_KEY"] },
+		ctx,
+	);
+	assert.equal(both.isError, true);
+	assert.match(textOf(both), /given both as text and as a secret/);
+	assert.equal(prompts("--question"), before, "a refused request opens no window");
+	assert.equal(bitwardenCreates().length, createdBefore, "nothing reached bw");
+	// The case of a name does not make it a different field.
+	const caseClash = await b.tool("bw_create", { name: "Case", customFields: { api_key: "x" }, customSecrets: ["API_KEY"] }, ctx);
+	assert.equal(caseClash.isError, true);
+	assert.match(textOf(caseClash), /given both as text and as a secret/);
+	// Twice as text, an empty name, and an empty secret name are refusals too.
+	for (const params of [
+		{ customFields: { Region: "a", REGION: "b" } },
+		{ customFields: { "   ": "x" } },
+		{ customSecrets: [""] },
+	]) {
+		const refused = await b.tool("bw_create", { name: "Bad", ...params }, ctx);
+		assert.equal(refused.isError, true, JSON.stringify(params));
+	}
+	assert.equal(prompts("--question"), before, "none of them opened a window");
+	assert.equal(bitwardenCreates().length, createdBefore);
+	// A model-supplied value never reached a window or bw.
+	assert.doesNotMatch(dialogTrace(dir), /model-supplied/);
+	rmSync(join(dir, "passwords"), { force: true });
+});
+
 test("vault_export copies a batch with one window, links what it creates, and skips what has not changed", async () => {
 	const b = bind(aiVault, true);
 	const ctx = makeCtx().ctx;

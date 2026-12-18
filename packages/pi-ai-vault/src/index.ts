@@ -26,6 +26,7 @@ import {
 	runWithSecret,
 	saveLocalItemToBitwarden,
 	createBitwardenItem,
+	planCustomFields,
 	secretsToAsk,
 	type BitwardenMeta,
 	type BitwardenSaveResult,
@@ -809,6 +810,24 @@ const bwCreateParams = Type.Object({
 				"The type's own secret (a login's password, a card's code, an SSH key's privateKey) is always asked for; a type with none of its own (note, identity) asks for nothing unless a field is named here.",
 		}),
 	),
+	customFields: Type.Optional(
+		Type.Record(
+			Type.String(),
+			Type.Optional(Type.String()),
+			{
+				description:
+					"Custom fields of the item, NAME → value, stored as plain text (e.g. { \"Region\": \"eu-west-1\", \"Plan\": \"Team\" }). " +
+					"A value you can give is not a secret: for one that is, leave the value out and name the field in `customSecrets` so the user types it.",
+			},
+		),
+	),
+	customSecrets: Type.Optional(
+		Type.Array(Type.String(), {
+			description:
+				"Custom fields the user types in a window, stored hidden (Bitwarden's hidden type): NAME only, e.g. ['API_KEY', 'Recovery code']. " +
+				"Never put their values in the call.",
+		}),
+	),
 	folder: folderParam,
 });
 
@@ -1048,7 +1067,13 @@ function bwSaveTool(scope: Scope, bw: BwState): ToolDefinition<typeof bwSavePara
 type CreateDetails = Partial<BitwardenSaveResult> & { ok?: boolean; denied?: boolean };
 
 /** Why a bw_create request cannot be carried out, or undefined when it can. */
-function createRefusal(kind: ItemType, fields: Record<string, string | undefined>, secrets: string[] = []): string | undefined {
+function createRefusal(
+	kind: ItemType,
+	fields: Record<string, string | undefined>,
+	secrets: string[] = [],
+	customFields: Record<string, string | undefined> = {},
+	customSecrets: string[] = [],
+): string | undefined {
 	const known = new Set(ITEM_TYPES[kind].fields);
 	for (const [field, value] of Object.entries(fields)) {
 		if (value && isSecretField(kind, field)) {
@@ -1060,6 +1085,7 @@ function createRefusal(kind: ItemType, fields: Record<string, string | undefined
 	}
 	try {
 		secretsToAsk(kind, secrets);
+		planCustomFields(customFields, customSecrets);
 	} catch (error) {
 		return describe(error);
 	}
@@ -1074,6 +1100,7 @@ function bwCreateTool(bw: BwState): ToolDefinition<typeof bwCreateParams, Create
 			"Create a new item directly in Bitwarden (bw create item), with nothing in the local ai-vault store. " +
 			"You supply the name, the type and its non-secret fields; every secret field of that type (password, card number and code, private key, PIN, SSN…) is typed by the user in a desktop window, one at a time. " +
 			"A secret you filled in is refused instead of stored. The type's own secret is always asked for; name any other in `secrets` (a login's 'totp', a card's 'number') to have it typed too. " +
+			"Custom fields: plain-text ones in `customFields`; ones the user should type (an API key, a recovery code) are named in `customSecrets` and stored hidden. " +
 			"Asks for confirmation on every call and never returns secret values. " +
 			"A name that is already in the vault is refused: that is an update, so use bw_save on a local entry instead.",
 		promptSnippet: "Create a Bitwarden item after the user confirms; the user types each secret in a window.",
@@ -1094,15 +1121,20 @@ function bwCreateTool(bw: BwState): ToolDefinition<typeof bwCreateParams, Create
 			// refused here: before any window, so the user is never asked to
 			// approve a request that cannot be carried out.
 			const secrets = params.secrets ?? [];
-			const refusal = createRefusal(kind, fields as Record<string, string | undefined>, secrets);
+			const customFields: Record<string, string | undefined> = params.customFields ?? {};
+			const customSecrets = params.customSecrets ?? [];
+			const refusal = createRefusal(kind, fields as Record<string, string | undefined>, secrets, customFields, customSecrets);
 			if (refusal) return fail(refusal);
 			if (!params.name.trim()) return fail("the item needs a name");
-			// Which secrets the user is asked for is settled here, before the first window.
+			// Which secrets and custom fields there will be is settled here, before the first window.
 			const toAsk = secretsToAsk(kind, secrets);
-			// Shown before anything is typed: what will be saved, with secrets as dots.
+			const planned = planCustomFields(customFields, customSecrets);
+			// Shown before anything is typed: what will be saved, every secret as dots.
 			const shown = [
 				...Object.entries(fields).filter(([, value]) => value).map(([field, value]) => `${field} ${isSecretField(kind, field) ? "••••" : forDialog(value as string, 120)}`),
 				...toAsk.map((field) => `${field} ••••`),
+				...planned.fields.map((field) => `${field.name} ${forDialog(field.value, 120)}`),
+				...planned.hidden.map((name) => `${name} ••••`),
 			];
 			if (params.username) shown.unshift(`Username: ${forDialog(params.username, 60)}`);
 			if (params.uri) shown.push(`URI: ${forDialog(params.uri, 120)}`);
@@ -1138,6 +1170,8 @@ function bwCreateTool(bw: BwState): ToolDefinition<typeof bwCreateParams, Create
 						type: kind,
 						fields: fields as Record<string, string>,
 						secrets,
+						customFields: customFields as Record<string, string>,
+						customSecrets,
 						username: params.username,
 						uris: params.uri ? [params.uri] : [],
 						notes: params.notes,

@@ -328,7 +328,11 @@ by the user in a window, as `ai-vault add` asks for it, and any further secret
 `secrets` — a window left empty cannot be told from one closed, so a secret
 the item may well lack is not asked for uninvited. A secret the model filled
 in, a field the type does not have, or a name that is already in the vault is
-refused before any window opens. The item goes to `bw create item` as JSON on
+refused before any window opens. Custom fields go two ways: ones the model can
+supply (`customFields`, name → value) are stored as plain text; ones that are
+secrets — an API key, a recovery code — are named in `customSecrets`, typed by
+the user and stored hidden, and a name given both ways is refused. The item
+goes to `bw create item` as JSON on
 stdin: it is in no argv, no conversation and no result, and only the id comes
 back. A name that exists is an update, so that is `bw_save`'s job.
 
