@@ -269,6 +269,7 @@ cannot sign an "allow".
 | `bw_save` | copy one local entry into Bitwarden; updates the original when it has a Bitwarden source id (asks first) | write | no |
 | `bw_list` | live Bitwarden metadata | read | no |
 | `bw_create` | create a Bitwarden item directly, nothing in the local store; the model gives the non-secret fields, the user types each secret in a window (asks first) | write | no |
+| `bw_edit` | change one Bitwarden item in place: only what you name changes, the rest — and what only Bitwarden keeps — stays; a window lists every change before anything is typed | write | no |
 | `bw_delete` | delete one Bitwarden item: to its trash by default (restorable for 30 days), for good with `permanent: true`; asks every time | write | no |
 | `bw_run` | run one command with `$VAULT_SECRET` in its env; output scrubbed | exec | no |
 | `bw_inject` | inject into the bash env (**pi only**) | exec | no |
@@ -335,6 +336,16 @@ the user and stored hidden, and a name given both ways is refused. The item
 goes to `bw create item` as JSON on
 stdin: it is in no argv, no conversation and no result, and only the id comes
 back. A name that exists is an update, so that is `bw_save`'s job.
+
+`bw_edit` changes one Bitwarden item in place, with nothing in the local store. You name what
+changes — fields, the name, notes, URIs, custom fields — and everything you leave out stays as
+it is, including what only Bitwarden keeps: collections, favourites, attachments, password
+history, and a URI's match rule. A field named with `""` is cleared. A secret to change is
+named in `secrets` and typed by the user in a window, after a window that lists every change
+as `field: before → after`, each secret as dots on both sides. A custom field the item lacks is
+added; `removeCustomFields` takes one away; `folder` moves the item to a folder that exists.
+A request that changes nothing is refused without a window, and so is one that names a secret
+the item's type does not have. The item's type cannot change: that is a different item.
 
 `bw_delete` removes one Bitwarden item (`bw delete item`). Its window names
 the item that was really matched, by name and username, and it opens on every

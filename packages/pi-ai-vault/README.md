@@ -40,6 +40,7 @@ Do not install `pi-bitwarden` or `omp-vault` as well: they register the same `bw
 | `vault_export` | copy local entries back to Bitwarden in one confirmed batch | no |
 | `bw_list` / `bw_run` / `bw_clipboard` / `bw_reveal` | live Bitwarden through the `bw` CLI | no (`bw_reveal` excepted) |
 | `bw_create` | create a Bitwarden item directly (asks first; the user types each secret in a window) | no |
+| `bw_edit` | change one Bitwarden item in place: only what you name, after a window lists every change | no |
 | `bw_delete` | delete one Bitwarden item; its trash by default, for good with `permanent: true` (asks every time) | no |
 | `bw_inject` | inject into the bash env (**pi only**; omp does not register it) | no |
 | `ente_list` | Ente Auth entry metadata | no |

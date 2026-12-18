@@ -22,6 +22,7 @@ import type { Draft, Field, ItemType, VaultItem } from "./types.js";
 import { npmShimLaunch, type CliLaunch } from "./cli.js";
 import { getSettingsSafe, settingsCli, type Settings, type SettingsAuth } from "./settings.js";
 import { tr } from "./i18n.js";
+import { forDialog } from "./prompt.js";
 import { scrubText } from "./scrub.js";
 
 /** A timer handle, whoever made it (Node's has unref; a host's may have clear). */
@@ -778,6 +779,280 @@ async function nameTaken(st: BwState, session: string, name: string, signal?: Ab
 	if (!wanted) return false;
 	const items = await listItems(st, session, signal);
 	return items.some((item) => item.name.trim().toLowerCase() === wanted);
+}
+
+/** What `bw_edit` changes on one item. Every member is optional: what is left out stays as it is. */
+export interface BitwardenEditRequest {
+	/** The item: its name, its id, or whatever else resolves to exactly one item. */
+	item: string;
+	/** A new name for the item. */
+	name?: string;
+	/** The type's own non-secret fields to set, by Bitwarden's names. `""` clears the field. */
+	fields?: Record<string, string>;
+	/** Secret fields to set, each typed by the user in a window: a new password, a new TOTP seed. */
+	secrets?: string[];
+	/** Login only: the username. `""` clears it. */
+	username?: string;
+	/** Login only: the URIs, replacing every one the item has. */
+	uris?: string[];
+	/** The notes. `""` clears them. */
+	notes?: string;
+	/** Custom fields to set by name: a field the item lacks is added, one it has is overwritten (as plain text). */
+	customFields?: Record<string, string>;
+	/** Custom fields to set, each typed by the user and stored hidden. */
+	customSecrets?: string[];
+	/** Names of custom fields to remove. */
+	removeCustomFields?: string[];
+	/** The Bitwarden folder to move the item to, by its exact name. */
+	folder?: string;
+}
+
+/**
+ * One line of what `bw_edit` will do, for the window that asks: what a
+ * field holds now and what it will hold. A secret is never either: it is
+ * dots before and dots after, so the window can say it changes without
+ * saying what it is.
+ */
+export interface BitwardenEditChange {
+	field: string;
+	before: string;
+	after: string;
+	/** A secret, shown as dots on both sides. */
+	secret?: boolean;
+}
+
+export interface BitwardenEditOptions extends BitwardenCreateOptions {
+	/** Set when the caller resolved `req.folder`: the item is moved there. */
+	folderId?: string;
+	/** The folder's name as the request gave it, for the window. */
+	folderName?: string;
+}
+
+export interface BitwardenEditResult {
+	id: string;
+	name: string;
+	/** How many fields the edit set, added or removed; 0 when there was nothing to do. */
+	changes: number;
+}
+
+const shownValue = (value: unknown, secret: boolean): string =>
+	secret ? "••••" : value === null || value === undefined || value === "" ? "(empty)" : forDialog(value as string, 80);
+
+/**
+ * The edit as a list of changes: what differs between the item as
+ * Bitwarden holds it and the item this request would make of it. Built
+ * before anything is typed, so the window can show the whole of it and a
+ * request that changes nothing can be refused without a window.
+ */
+export function planItemEdit(
+	before: Record<string, unknown>,
+	kind: ItemType,
+	req: Omit<BitwardenEditRequest, "item">,
+	planned: ReturnType<typeof planCustomFields>,
+): { changes: BitwardenEditChange[]; patch: Record<string, unknown> } {
+	const key = ITEM_TYPES[kind].key;
+	const block = objectBlock(before[key]);
+	const next: Record<string, unknown> = { ...block };
+	const changes: BitwardenEditChange[] = [];
+	const secretFields = new Set(ITEM_TYPES[kind].fields.filter((field) => isSecretField(kind, field)));
+	const differs = (a: unknown, b: unknown) => !sameJson(a ?? "", b ?? "");
+
+	for (const [field, value] of Object.entries(req.fields ?? {})) {
+		if (secretFields.has(field)) continue; // the user types those: handled below
+		if (differs(next[field], value)) {
+			changes.push({ field, before: shownValue(next[field], false), after: shownValue(value, false) });
+			next[field] = value;
+		}
+	}
+	// A secret the request names is a change whether or not it differs: the
+	// user types it now, and it is not read to find out whether it would be
+	// the same. The placeholder stands for it until it has been typed.
+	for (const field of req.secrets ?? []) {
+		if (!secretFields.has(field)) continue; // not this type's secret: editBitwardenItem refuses it, naming the type
+		changes.push({ field, before: "••••", after: "••••", secret: true });
+		next[field] = EDIT_SECRET_PLACEHOLDER;
+	}
+	const patch: Record<string, unknown> = {};
+	if (req.name !== undefined && req.name.trim() !== "" && req.name.trim() !== (before.name as string | undefined)) {
+		changes.push({ field: "name", before: shownValue(before.name, false), after: shownValue(req.name, false) });
+		patch.name = req.name.trim();
+	}
+	if (kind === "login" && req.username !== undefined && differs(block.username, req.username)) {
+		changes.push({ field: "username", before: shownValue(block.username, false), after: shownValue(req.username, false) });
+		next.username = req.username;
+	}
+	if (kind === "login" && req.uris !== undefined) {
+		const oldUris = Array.isArray(block.uris) ? block.uris.map((u) => objectBlock(u).uri ?? "") : [];
+		if (!sameJson(oldUris, req.uris)) {
+			changes.push({ field: "uris", before: shownValue(oldUris.join(", ") || "(empty)", false), after: shownValue(req.uris.join(", ") || "(empty)", false) });
+			// A URI that was already on the item keeps the match rule it had.
+			next.uris = req.uris.map((uri) => (Array.isArray(block.uris) ? block.uris.find((old) => objectBlock(old).uri === uri) : undefined) ?? { uri, match: null });
+		}
+	}
+	if (req.notes !== undefined && differs(before.notes, req.notes)) {
+		changes.push({ field: "notes", before: shownValue(before.notes, false), after: shownValue(req.notes, false) });
+		patch.notes = req.notes;
+	}
+
+	// Custom fields: by name, case-sensitively as Bitwarden keeps them.
+	const oldCustom = Array.isArray(before.fields) ? (before.fields as Record<string, unknown>[]).map(objectBlock) : [];
+	const custom = oldCustom.map((field) => ({ ...field }));
+	const removed = new Set((req.removeCustomFields ?? []).map((name) => name.trim()).filter(Boolean));
+	const after = custom.filter((field) => {
+		if (removed.has(String(field.name ?? ""))) {
+			changes.push({ field: String(field.name), before: shownValue(field.value, field.type === 1), after: "(removed)" });
+			return false;
+		}
+		return true;
+	});
+	const setCustom = (name: string, value: unknown, type: number, secret: boolean) => {
+		const at = after.findIndex((field) => String(field.name ?? "") === name);
+		const existing = at >= 0 ? after[at] : undefined;
+		if (existing) {
+			if (secret || differs(existing.value, value)) {
+				changes.push({ field: name, before: shownValue(existing.value, secret || existing.type === 1), after: secret ? "••••" : shownValue(value, false), secret });
+				after[at] = { ...existing, value, type };
+			}
+		} else {
+			changes.push({ field: name, before: "(none)", after: secret ? "••••" : shownValue(value, false), secret });
+			after.push({ name, value, type });
+		}
+	};
+	for (const field of planned.fields) setCustom(field.name, field.value, 0, false);
+	for (const name of planned.hidden) setCustom(name, EDIT_SECRET_PLACEHOLDER, 1, true);
+	if (changes.some((c) => c.field !== "name" && c.field !== "notes")) patch.fields = after;
+
+	return { changes, patch: { ...patch, [key]: next } };
+}
+
+/** Stands for a secret in the patch until the user has typed it. */
+const EDIT_SECRET_PLACEHOLDER = "\u0000ai-vault:secret\u0000";
+
+/**
+ * Change one item in Bitwarden in place, with nothing in the local store.
+ *
+ * `bw edit item` takes the whole item, so the item is fetched, the fields
+ * the request names are set on it, and everything else — what only
+ * Bitwarden keeps: folder, collections, favourite, password history,
+ * attachments, URI match rules — is sent back as it was. A field the
+ * request does not name is not touched; one named with `""` is cleared.
+ * Secrets are typed by the user in a window, after a window that lists
+ * every change with each secret as dots. A request that changes nothing
+ * is refused without a window. The item's type cannot change: that is a
+ * different item, and Bitwarden would lose the type's block.
+ */
+export async function editBitwardenItem(
+	st: BwState,
+	host: BwHost,
+	req: BitwardenEditRequest,
+	options: BitwardenEditOptions,
+	signal?: AbortSignal,
+): Promise<BitwardenEditResult> {
+	const secrets = req.secrets ?? [];
+	const customFields = req.customFields ?? {};
+	const customSecrets = req.customSecrets ?? [];
+	// Refused before any window: a named secret the type does not have, a
+	// custom field given both ways, or one to remove and to set.
+	const wanted = secretsToAskForEdit(req);
+	const planned = planCustomFields(customFields, customSecrets);
+	const removing = new Set((req.removeCustomFields ?? []).map((name) => normalizeCustomFieldName(name)));
+	for (const name of [...planned.fields.map((f) => f.name), ...planned.hidden]) {
+		if (removing.has(name)) throw new Error(`custom field "${name}" is both removed and set; do one or the other`);
+	}
+	const session = await ensureUnlocked(st, host, signal);
+	const item = await resolveItem(st, session, req.item, signal);
+	if (!item.id) throw new Error(`Bitwarden item "${item.name}" has no id, so it cannot be edited.`);
+	const before = (await runBwJson(["get", "item", item.id], session, signal)) as Record<string, unknown>;
+	const code = typeof before.type === "number" ? before.type : 1;
+	const entry = (Object.entries(ITEM_TYPES) as [ItemType, (typeof ITEM_TYPES)[ItemType]][]).find(([, spec]) => spec.code === code);
+	if (!entry) throw new Error(`Bitwarden item "${item.name}" has type ${code}, which is not one this can edit.`);
+	const kind: ItemType = entry[0];
+	// A secret the type does not have is refused by name, before the plan:
+	// the plan would skip it, and the edit would look like an empty one.
+	for (const field of wanted) {
+		// A secret of this type is a field it has that is secret. isSecretField
+		// goes by name alone (privateKey is a secret whoever holds it), so a
+		// login would otherwise accept a privateKey it has nowhere to put.
+		if (!ITEM_TYPES[kind].fields.includes(field) || !isSecretField(kind, field)) {
+			const own = ITEM_TYPES[kind].fields.filter((f) => isSecretField(kind, f));
+			throw new Error(`"${field}" is not a secret field of a ${kind}.${own.length ? ` Its secret fields: ${own.join(", ")}.` : ""}`);
+		}
+	}
+	const { changes, patch } = planItemEdit(before, kind, req, planned);
+	if (changes.length === 0) throw new Error(`nothing to change on "${item.name}": every field already holds the value given.`);
+
+	const lines = changes.slice(0, 20).map((c) => `${c.field}:  ${c.before}  →  ${c.after}`);
+	const more = changes.length > 20 ? `\n… and ${changes.length - 20} more` : "";
+	const folder = options.folderName ?? "";
+	const approved = await approveEdit(
+		host,
+		`Item:  ${item.name}${item.username ? ` (user: ${item.username})` : ""}\n\n${lines.join("\n")}${more}` +
+			(folder ? `\nFolder: ${forDialog(folder, 80)}` : "") +
+			"\n\nFields not listed stay as they are.",
+		signal,
+	);
+	if (!approved) {
+		await auditEvent("bw.edit", `deny item="${item.name}"`, host.sessionLabel);
+		throw new Error("User declined the edit.");
+	}
+
+	// The secrets the user types now take the placeholder's place.
+	const typed = new Map<string, string>();
+	for (const field of wanted) {
+		const value = await options.askSecret(`${item.name} · ${field}`, signal);
+		if (!value) throw new Error("Cancelled.");
+		typed.set(field, value);
+	}
+	for (const name of planned.hidden) {
+		const value = await options.askSecret(`${item.name} · ${name}`, signal);
+		if (!value) throw new Error("Cancelled.");
+		typed.set(name, value);
+	}
+	// Every placeholder is the whole value of the field it sits under, and
+	// that field has a typed secret by now: the type's own under its name,
+	// a custom one under the name it was given.
+	const typeKey = ITEM_TYPES[kind].key;
+	const block = objectBlock(patch[typeKey]);
+	const nextBlock: Record<string, unknown> = {};
+	for (const [field, value] of Object.entries(block)) {
+		const secret = value === EDIT_SECRET_PLACEHOLDER ? typed.get(field) : undefined;
+		if (value === EDIT_SECRET_PLACEHOLDER && secret === undefined) throw new Error("a secret was not typed; Bitwarden was left unchanged");
+		nextBlock[field] = secret ?? value;
+	}
+	const nextFields = Array.isArray(patch.fields)
+		? (patch.fields as Record<string, unknown>[]).map((field) => {
+				const secret = field.value === EDIT_SECRET_PLACEHOLDER ? typed.get(String(field.name)) : undefined;
+				if (field.value === EDIT_SECRET_PLACEHOLDER && secret === undefined) throw new Error("a secret was not typed; Bitwarden was left unchanged");
+				return field.value === EDIT_SECRET_PLACEHOLDER ? { ...field, value: secret } : field;
+			})
+		: undefined;
+	// mergedItem keeps what only Bitwarden holds on the type's block (URI
+	// match rules, a password's revision date is set anew below).
+	const payload = mergedItem(before, { ...patch, [typeKey]: nextBlock }, typeKey);
+	if (options.folderId) payload.folderId = options.folderId;
+	if (patch.name !== undefined) payload.name = patch.name;
+	if (patch.notes !== undefined) payload.notes = patch.notes;
+	if (nextFields) payload.fields = nextFields;
+	if (JSON.stringify(payload).includes(EDIT_SECRET_PLACEHOLDER)) throw new Error("a secret was not typed; Bitwarden was left unchanged");
+	const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString("base64");
+	await runBw(["edit", "item", item.id], { session, input: `${encoded}\n`, signal });
+	st.cache = undefined;
+	await auditEvent("bw.edit", `item="${(payload.name as string) ?? item.name}" (${item.id}) changes=${changes.length}`, host.sessionLabel);
+	return { id: item.id, name: typeof payload.name === "string" ? payload.name : item.name, changes: changes.length };
+}
+
+/** The secret fields the edit will set, checked against the item's type once it is known. */
+function secretsToAskForEdit(req: BitwardenEditRequest): string[] {
+	const out: string[] = [];
+	for (const raw of req.secrets ?? []) {
+		const field = raw.trim();
+		if (field && !out.includes(field)) out.push(field);
+	}
+	return out;
+}
+
+async function approveEdit(host: BwHost, body: string, signal?: AbortSignal): Promise<boolean> {
+	return host.confirm(tr("Bitwarden · edit item", "Bitwarden · 编辑条目"), `${body}\n\nSave these changes?`, signal);
 }
 
 /** A Bitwarden folder, as `bw list folders` names it. */

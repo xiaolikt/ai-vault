@@ -96,6 +96,7 @@ import {
 export {
 	auditEvent,
 	createBitwardenItem,
+	editBitwardenItem,
 	deleteBitwardenItem,
 	findBitwardenFolder,
 	lookupBitwardenItem,
@@ -110,6 +111,7 @@ export {
 	secretsToAsk,
 	type BitwardenCreateRequest,
 	type BitwardenDeleteResult,
+	type BitwardenEditResult,
 	type BitwardenFolder,
 	type BitwardenHit,
 	type BitwardenMeta,

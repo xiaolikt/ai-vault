@@ -29,9 +29,11 @@ import {
 	createBitwardenItem,
 	planCustomFields,
 	secretsToAsk,
+	type BitwardenEditResult,
 	type BitwardenMeta,
 	type BitwardenSaveResult,
 	type BwState,
+	editBitwardenItem,
 } from "./bitwarden.js";
 import { CliError, EXIT } from "./cli.js";
 import { ITEM_TYPES, isSecretField, parseItemType } from "./import-map.js";
@@ -1206,6 +1208,116 @@ function bwCreateTool(bw: BwState): ToolDefinition<typeof bwCreateParams, Create
 	return withTier(tool, "write");
 }
 
+const bwEditParams = Type.Object({
+	item: Type.String({ description: "The Bitwarden item to change: name or id (see bw_list); must match exactly one item" }),
+	name: Type.Optional(Type.String({ description: "A new name for the item" })),
+	username: Type.Optional(Type.String({ description: "Login: the new username. \"\" clears it" })),
+	uri: Type.Optional(Type.Array(Type.String(), { description: "Login: the item's URIs, replacing every one it has" })),
+	notes: Type.Optional(Type.String({ description: "The new notes. \"\" clears them. Never put a secret here" })),
+	fields: Type.Optional(
+		Type.Record(
+			Type.String(),
+			Type.String(),
+			{
+				description:
+					"The type's own NON-SECRET fields to set, by Bitwarden's names. A field not named stays as it is; one named \"\" is cleared. " +
+					"A secret field (password, totp, code, number, privateKey, pin, ssn…) must be named in `secrets` instead, never given a value here.",
+			},
+		),
+	),
+	secrets: Type.Optional(
+		Type.Array(Type.String(), {
+			description: "Secret fields to set, by Bitwarden's name (password, totp, code, number, privateKey, pin, ssn…): the user types each one in a window.",
+		}),
+	),
+	customFields: Type.Optional(
+		Type.Record(Type.String(), Type.String(), {
+			description: "Custom fields to set, NAME → value, stored as plain text. A field the item lacks is added; one it has is overwritten.",
+		}),
+	),
+	customSecrets: Type.Optional(
+		Type.Array(Type.String(), { description: "Custom fields the user types in a window, stored hidden: NAME only" }),
+	),
+	removeCustomFields: Type.Optional(Type.Array(Type.String(), { description: "Names of custom fields to remove" })),
+	folder: folderParam,
+});
+
+/** What bw_edit reports: the item it changed, or a failure (ok/denied, as every tool's). */
+type EditDetails = Partial<BitwardenEditResult> & { ok?: boolean; denied?: boolean };
+
+function bwEditTool(bw: BwState): ToolDefinition<typeof bwEditParams, EditDetails> {
+	const tool: ToolDefinition<typeof bwEditParams, EditDetails> = {
+		name: "bw_edit",
+		label: "Bitwarden: change an item",
+		description:
+			"Change one Bitwarden item in place (bw edit item), with nothing in the local ai-vault store. " +
+			"You name what changes: fields, the name, notes, URIs, custom fields; everything you leave out stays as it is, including what only Bitwarden keeps (folder aside, collections, favourites, attachments, password history). " +
+			"A secret to change is named in `secrets` and typed by the user in a window. A window lists every change before anything is typed. " +
+			"Never returns secret values. For a new item use bw_create; to delete, bw_delete.",
+		promptSnippet: "Change a Bitwarden item after the user confirms the listed changes; the user types any new secret in a window.",
+		promptGuidelines: [
+			"Name only what should change. An empty string clears a field; leaving it out keeps it.",
+			"Never ask the user for a secret in the chat: name the field in `secrets` and let the window collect it.",
+		],
+		parameters: bwEditParams,
+		async execute(_id, params, signal, _onUpdate, ctx) {
+			// Refused before any window: a secret given a value, or a custom field both removed and set.
+			for (const [field, value] of Object.entries(params.fields ?? {})) {
+				if (value && isSecretField("login", field)) {
+					// Only a login's own secrets can be told before the item's type is known; the core checks the rest.
+					if (["password", "totp"].includes(field)) return fail(`"${field}" is a secret field: name it in \`secrets\` so the user types it in a dialog`);
+				}
+			}
+			try {
+				// The folder is resolved before the window so the window can name it.
+				let folderId: string | undefined;
+				let folderName: string | undefined;
+				if (params.folder?.trim()) {
+					try {
+						folderId = (await findBitwardenFolder(bw, bitwardenHost(ctx), params.folder, signal)).id;
+						folderName = params.folder.trim();
+					} catch (error) {
+						return fail(`Bitwarden: ${describe(error)}`);
+					}
+				}
+				const saved = await editBitwardenItem(
+					bw,
+					bitwardenHost(ctx),
+					{
+						item: params.item,
+						name: params.name,
+						fields: params.fields,
+						secrets: params.secrets,
+						username: params.username,
+						uris: params.uri,
+						notes: params.notes,
+						customFields: params.customFields,
+						customSecrets: params.customSecrets,
+						removeCustomFields: params.removeCustomFields,
+					},
+					{
+						folderId,
+						folderName,
+						askSecret: (label, askSignal) =>
+							promptSecret(dialogs(ctx), tr("Bitwarden · new value", "Bitwarden · 新值"), label, askSignal ?? signal),
+					},
+					signal,
+				);
+				return {
+					content: [{ type: "text" as const, text: `Changed ${saved.changes} ${saved.changes === 1 ? "field" : "fields"} on the Bitwarden item "${saved.name}" (${saved.id}).` }],
+					details: saved,
+				};
+			} catch (error) {
+				const message = describe(error);
+				await auditEvent("bw.edit", `error item="${forDialog(params.item, 80)}" ${message}`, sessionLabel(ctx));
+				if (/declined the edit/i.test(message)) return fail(`user declined the edit — do not retry`, true);
+				return fail(`Bitwarden: ${message}`);
+			}
+		},
+	};
+	return withTier(tool, "write");
+}
+
 function vaultExportTool(scope: Scope, bw: BwState): ToolDefinition<typeof vaultExportParams, ExportDetails> {
 	const tool: ToolDefinition<typeof vaultExportParams, ExportDetails> = {
 		name: "vault_export",
@@ -1917,6 +2029,7 @@ export default function aiVault(pi: ExtensionAPI): void {
 	pi.registerTool(vaultExportTool(scope, bw));
 	pi.registerTool(bwSaveTool(scope, bw));
 	pi.registerTool(bwCreateTool(bw));
+	pi.registerTool(bwEditTool(bw));
 	registerBitwarden(pi, bw, omp);
 	// Ente Auth: the `ente` CLI keeps its own login; these tools only read codes.
 	registerEnte(pi);

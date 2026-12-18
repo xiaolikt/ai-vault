@@ -750,6 +750,168 @@ test("bw_create: a custom field given both ways, or without a name, is refused b
 	rmSync(join(dir, "passwords"), { force: true });
 });
 
+/** An item made by bw_create with Bitwarden-only extras, as `bw get item` would hand it back: the mock's store plus a folder, a favourite, password history. */
+async function editableItem(b, ctx, name) {
+	writeFileSync(join(dir, "entry-passwords"), "first-pw\n");
+	answers.master(dir, "testmaster");
+	answers.questions(dir, "y");
+	const created = await b.tool("bw_create", { name, username: "alice", uri: "https://one.example", customFields: { Region: "us" } }, ctx);
+	assert.equal(created.isError, undefined, textOf(created));
+	const id = created.details.id;
+	// Give it what only Bitwarden keeps, the way a real item has it, so the edit can be seen to keep it.
+	const file = join(dir, "bw-items.tsv");
+	const line = readFileSync(file, "utf8").split("\n").find((l) => l.startsWith(`${id}\t`));
+	const item = JSON.parse(Buffer.from(line.slice(line.indexOf("\t") + 1), "base64").toString("utf8"));
+	Object.assign(item, { folderId: "folder-1", favorite: true, reprompt: 0 });
+	item.login.passwordHistory = [{ password: "old", lastUsedDate: "2020-01-01T00:00:00Z" }];
+	item.login.uris = [{ uri: "https://one.example", match: 1 }];
+	writeFileSync(file, readFileSync(file, "utf8").replace(line, `${id}\t${Buffer.from(JSON.stringify(item)).toString("base64")}`));
+	return id;
+}
+/** The item as the mock now holds it. */
+const storedItem = (id) => {
+	const file = join(dir, "bw-items.tsv");
+	const line = readFileSync(file, "utf8").split("\n").find((l) => l.startsWith(`${id}\t`));
+	return line ? JSON.parse(Buffer.from(line.slice(line.indexOf("\t") + 1), "base64").toString("utf8")) : undefined;
+};
+const bwEdits = () =>
+	bitwardenWrites()
+		.filter((write) => write.args.startsWith("edit item "))
+		.map((write) => ({ args: write.args, item: write.item }));
+
+test("bw_edit changes what is named and leaves the rest, with what only Bitwarden keeps", async () => {
+	const b = bind(aiVault, true);
+	const ctx = makeCtx().ctx;
+	const id = await editableItem(b, ctx, "Editable");
+	const editsBefore = bwEdits().length;
+	const before = prompts("--question");
+	answers.master(dir, "testmaster");
+	answers.questions(dir, "y");
+	const result = await b.tool(
+		"bw_edit",
+		{ item: "Editable", notes: "now with notes", username: "bob", uri: ["https://one.example", "https://two.example"], customFields: { Region: "eu", Plan: "team" } },
+		ctx,
+	);
+	assert.equal(result.isError, undefined, textOf(result));
+	assert.equal(result.details.id, id);
+	assert.equal(result.details.changes, 5, textOf(result));
+	assert.match(textOf(result), /Changed 5 fields on the Bitwarden item "Editable"/);
+	assert.equal(prompts("--question"), before + 1, "one window lists the whole edit");
+	const sent = bwEdits().at(-1).item;
+	// What was named: set.
+	assert.equal(sent.notes, "now with notes");
+	assert.equal(sent.login.username, "bob");
+	assert.deepEqual(sent.login.uris, [
+		{ uri: "https://one.example", match: 1 }, // kept its match rule
+		{ uri: "https://two.example", match: null },
+	]);
+	assert.deepEqual(sent.fields, [
+		{ name: "Region", value: "eu", type: 0 },
+		{ name: "Plan", value: "team", type: 0 },
+	]);
+	// What was not named: as it was.
+	assert.equal(sent.login.password, "first-pw");
+	assert.equal(sent.name, "Editable");
+	assert.equal(sent.type, 1);
+	// What only Bitwarden keeps: kept.
+	assert.equal(sent.folderId, "folder-1");
+	assert.equal(sent.favorite, true);
+	assert.equal(sent.reprompt, 0);
+	assert.deepEqual(sent.login.passwordHistory, [{ password: "old", lastUsedDate: "2020-01-01T00:00:00Z" }]);
+	// The window showed before → after, and no secret.
+	const window = dialogTrace(dir).split("\n").filter((line) => line.startsWith("--question")).at(-1);
+	assert.match(window, /username:  alice  →  bob/);
+	assert.match(window, /Region:  us  →  eu/);
+	assert.match(window, /Plan:  \(none\)  →  team/);
+	assert.doesNotMatch(window, /first-pw/);
+	assert.equal(storedItem(id).login.username, "bob");
+	assert.equal(bwEdits().length, editsBefore + 1);
+	rmSync(join(dir, "passwords"), { force: true });
+});
+
+test("bw_edit: an empty string clears, a new secret is typed, a name is renamed, a custom field is removed", async () => {
+	const b = bind(aiVault, true);
+	const ctx = makeCtx().ctx;
+	const id = await editableItem(b, ctx, "Clearable");
+	answers.questions(dir, "y");
+	writeFileSync(join(dir, "entry-passwords"), "second-pw\nJBSWY3DPEHPK3PXP\nR3C0VERY\n");
+	const result = await b.tool(
+		"bw_edit",
+		{ item: "Clearable", name: "Renamed", username: "", secrets: ["password", "totp"], customFields: { Region: "" }, removeCustomFields: ["Region"] },
+		ctx,
+	);
+	// Removing and clearing the same field is refused, before any window.
+	assert.equal(result.isError, true);
+	assert.match(textOf(result), /both removed and set/);
+	answers.master(dir, "testmaster");
+	answers.questions(dir, "y");
+	writeFileSync(join(dir, "entry-passwords"), "second-pw\nJBSWY3DPEHPK3PXP\nR3C0VERY\n");
+	const ok = await b.tool(
+		"bw_edit",
+		{ item: "Clearable", name: "Renamed", username: "", secrets: ["password", "totp"], customFields: { Region: "" }, customSecrets: ["Recovery code"] },
+		ctx,
+	);
+	assert.equal(ok.isError, undefined, textOf(ok));
+	const sent = bwEdits().at(-1).item;
+	assert.equal(sent.name, "Renamed");
+	assert.equal(sent.login.username, "");
+	assert.equal(sent.login.password, "second-pw");
+	assert.equal(sent.login.totp, "JBSWY3DPEHPK3PXP");
+	assert.deepEqual(sent.fields, [
+		{ name: "Region", value: "", type: 0 },
+		{ name: "Recovery code", value: "R3C0VERY", type: 1 },
+	]);
+	// The password's revision date moved: it changed.
+	assert.notEqual(sent.login.passwordRevisionDate, "2020-01-01T00:00:00Z");
+	// Three secret windows, in the order named, after the one that listed the edit.
+	// (The label still names the item as it is: the rename is part of the same edit.)
+	// (Only the edit's own windows count: the item's creation asked for a password too.)
+	const typed = dialogTrace(dir)
+		.split("\n")
+		.filter((line) => line.startsWith("--password") && line.includes("new value") && line.includes("Clearable · "))
+		.map((line) => (line.match(/Clearable · (.+?) --width/) ?? [])[1]);
+	assert.deepEqual(typed, ["password", "totp", "Recovery code"]);
+	// No typed secret is anywhere it should not be.
+	assert.doesNotMatch(dialogTrace(dir), /second-pw|JBSWY3DPEHPK3PXP|R3C0VERY/);
+	assert.doesNotMatch(bitwardenLog(), /second-pw|JBSWY3DPEHPK3PXP|R3C0VERY/);
+	assert.doesNotMatch(JSON.stringify(ok), /second-pw|JBSWY3DPEHPK3PXP|R3C0VERY/);
+	rmSync(join(dir, "passwords"), { force: true });
+});
+
+test("bw_edit: nothing to change, a denied window, or a secret given a value — nothing reaches bw", async () => {
+	const b = bind(aiVault, true);
+	const ctx = makeCtx().ctx;
+	const id = await editableItem(b, ctx, "Steady");
+	const editsBefore = bwEdits().length;
+	// The same values: refused without a window.
+	const before = prompts("--question");
+	const noOp = await b.tool("bw_edit", { item: "Steady", username: "alice", notes: "" }, ctx);
+	assert.equal(noOp.isError, true);
+	assert.match(textOf(noOp), /nothing to change/);
+	assert.equal(prompts("--question"), before, "a no-op edit opens no window");
+	// A secret given a value: refused before any window.
+	const slipped = await b.tool("bw_edit", { item: "Steady", fields: { password: "model-supplied" } }, ctx);
+	assert.equal(slipped.isError, true);
+	assert.match(textOf(slipped), /"password" is a secret field/);
+	assert.equal(prompts("--question"), before);
+	// Denied at the window: the edit stops, and no secret window follows.
+	answers.master(dir, "testmaster");
+	answers.questions(dir, "n");
+	const denied = await b.tool("bw_edit", { item: "Steady", username: "carol", secrets: ["password"] }, ctx);
+	assert.equal(denied.isError, true);
+	assert.equal(denied.details.denied, true);
+	assert.match(textOf(denied), /do not retry/);
+	assert.equal(prompts("--question"), before + 1, "exactly the one window");
+	assert.equal(dialogTrace(dir).includes("new value — Steady · "), false, "the edit asked for no secret");
+	assert.equal(bwEdits().length, editsBefore, "none of the three reached bw");
+	assert.equal(storedItem(id).login.username, "alice");
+	// A secret the type does not have is refused by name.
+	const bogus = await b.tool("bw_edit", { item: "Steady", secrets: ["privateKey"] }, ctx);
+	assert.equal(bogus.isError, true);
+	assert.match(textOf(bogus), /"privateKey" is not a secret field of a login/);
+	rmSync(join(dir, "passwords"), { force: true });
+});
+
 test("vault_export copies a batch with one window, links what it creates, and skips what has not changed", async () => {
 	const b = bind(aiVault, true);
 	const ctx = makeCtx().ctx;
