@@ -51,6 +51,14 @@ if (wrong.length) { console.log(wrong.join(", ")); process.exit(1); }
 ' 2>&1)"
 [[ -z "$PINS" ]] && ok "the version and its pins agree ($VERSION)" || bad "pins disagree with $VERSION: $PINS"
 
+# "npm i -g @xiaolikt/ai-vault      # just the CLI". The dispatcher is a shim and
+# the binary and needs nothing else: npm installs a host's missing peers, so a
+# peer here lands beside every hostless install (the CLI alone, OpenCode's plugin
+# cache). The ones it carried were the extension's, left behind when pi-ai-vault
+# became its own package: the whole of pi, 42 MB, that the shim never loads.
+PEERS="$(cd "$ROOT" && node -e 'const p = Object.keys(require("./package.json").peerDependencies ?? {}); if (p.length) console.log(p.join(", "));')"
+[[ -z "$PEERS" ]] && ok "the dispatcher declares no peers (it is just the CLI)" || bad "the dispatcher declares peers: $PEERS"
+
 echo "== pack =="
 # npm normalizes a leading ./ at publish time and warns that the bin was removed.
 (cd "$ROOT" && node -e 'process.exit(require("./package.json").bin?.["ai-vault"] === "bin/ai-vault.cjs" ? 0 : 1)') \
