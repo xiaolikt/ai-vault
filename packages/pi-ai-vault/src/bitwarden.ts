@@ -875,9 +875,9 @@ export function registerBitwarden(pi: ExtensionAPI, st: BwState, ompHost: boolea
 			const parts = (args ?? "status").trim().split(/\s+/);
 			const sub = (parts[0] || "status").toLowerCase();
 			if (sub === "lock") {
-				await lockBitwardenCore(st, "user", bitwardenHost(ctx));
+				await lockBitwardenCore(st, "user", bitwardenHost(ctx), { explicit: true });
 				safeStatus(ctx, undefined);
-				ctx.ui.notify("Bitwarden: locked (session key + injected env dropped)", "info");
+				ctx.ui.notify("Bitwarden: locked (session key, its sealed copy + injected env dropped)", "info");
 				return;
 			}
 			if (sub === "clear") {

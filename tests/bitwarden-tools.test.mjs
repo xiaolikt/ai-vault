@@ -215,6 +215,8 @@ test("the Bitwarden audit names the session, or the subagent, behind each comman
 });
 
 test("omp: /new and /fork lock Bitwarden; session_start and /resume do not", async () => {
+	// No store in this file, so no key is ever sealed: a binding that locks has
+	// to ask again. What a sealed key survives is bitwarden-session.test.mjs.
 	const b = bind(ompVault, true);
 	const ctx = makeCtx();
 	await b.tool("bw_list", {}, ctx.ctx);

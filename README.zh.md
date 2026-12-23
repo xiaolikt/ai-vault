@@ -365,8 +365,10 @@ Provider 密钥是机器级的，所以只有 `time` 和 `never`：没有按进�
 - pi 上还可以 `bw_inject` 注入 bash 环境，后续多条命令都能用。
 - `bw_clipboard` 复制的值也会登记到擦洗列表：之后用 `pbpaste` / `xclip -o` / `wl-paste` 读回剪贴板，结果同样会被擦洗。
 - 确认窗口里显示的是**实际命中的条目**（名称+用户名），不是模型给的引用。
-- `/bw lock` 只丢弃当前绑定的会话密钥；同一进程里还有别的绑定持有时不会执行全局 `bw lock`，最后一个绑定释放时才真正作废 CLI 会话。
-- Bitwarden 会话密钥只在 agent 进程内存里，不落盘、不进 bash 环境。
+- `/bw lock` 丢弃当前绑定的会话密钥和落盘的密封副本，下一次调用会重新要主密码；同一进程里还有别的绑定持有时不会执行全局 `bw lock`，最后一个绑定释放时才真正作废 CLI 会话。
+- 会话结束（`/new`、`/fork`、子代理跑完、退出）或空闲超过 `extension.autoLockMinutes`，只锁它自己那个绑定。密封的密钥属于整台机器，会留给下一个会话：`time` 到期自己失效，只有 `/bw lock` 会提前拿走它。
+- Bitwarden 会话密钥只在 agent 进程内存里，不进 bash 环境；只有 `bitwarden.unlock` 是 `never`/`time` 时才密封落盘（见*安全*）。
+- 弹主密码窗口之前，审计（`~/.bw/pi-extension/audit.log`）会先写明为什么没复用密封的密钥：`unlock … sealed-key-miss` 后面跟 `get-failed exit=5`（没有保存：`/bw lock` 之后，或 `time` 到期）、`get-failed exit=1`（保存了但打不开）、`saved-key-locked`（Bitwarden 不认）或 `verify-failed`（`bw status` 自己失败）。
 
 ## Ente（Auth 验证码）
 

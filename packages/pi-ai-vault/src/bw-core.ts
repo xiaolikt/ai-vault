@@ -19,7 +19,7 @@ import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { bitwardenItems, filterItems, isSecretField, ITEM_TYPES, localItemToBitwarden } from "./import-map.js";
 import type { Draft, Field, ItemType, VaultItem } from "./types.js";
-import { npmShimLaunch, type CliLaunch } from "./cli.js";
+import { CliError, npmShimLaunch, type CliLaunch } from "./cli.js";
 import { getSettingsSafe, settingsCli, type Settings, type SettingsAuth } from "./settings.js";
 import { tr } from "./i18n.js";
 import { forDialog } from "./prompt.js";
@@ -1205,12 +1205,19 @@ export async function ensureUnlocked(st: BwState, host: BwHost, signal?: AbortSi
 	const pending = (async () => {
 		// A live sealed key can be read without opening the local vault. The
 		// CLI checks expiry and removes the file when persistence is disabled.
+		// Whenever it is not used, the audit says why before the window opens:
+		// nothing saved, saved but rejected by `bw status`, or the CLI failing
+		// to hand it back. A category and an exit code, never an error text: a
+		// message may quote a CLI's output, and `bw-session get` outputs the key.
+		let stage = "get";
+		let missed = "no-saved-key";
 		try {
 			const saved = await settingsCli().json<{ key: string }>(
 				["bw-session", "get", ...(auth?.token ? ["--token", auth.token] : [])],
 				{ signal, password: auth?.password, current: auth?.current },
 			);
 			if (saved?.key) {
+				stage = "verify";
 				const verify = await bwStatus(saved.key, signal);
 				if (verify?.status === "unlocked" && epoch === st.epoch && !signal?.aborted && (!auth || auth.current())) {
 					await syncIfDue(saved.key, verify.lastSync, signal);
@@ -1221,14 +1228,17 @@ export async function ensureUnlocked(st: BwState, host: BwHost, signal?: AbortSi
 					startAutoLock(st, host);
 					return saved.key;
 				}
+				missed = typeof verify?.status === "string" ? `saved-key-${verify.status}` : "saved-key-unverified";
 			}
 		} catch (error) {
 			// "No saved key" and "your local-vault session is gone" are the same
 			// CLI error here; only the first may fall through to the password.
 			if (auth && !auth.current()) throw error;
 			/* absent or expired: fall through to the password */
+			missed = stage === "get" ? `get-failed exit=${error instanceof CliError ? error.code : "?"}` : "verify-failed";
 		}
 		if (epoch !== st.epoch || signal?.aborted || (auth && !auth.current())) throw new Error("Cancelled.");
+		await auditEvent("unlock", `sealed-key-miss ${missed}`, st.sessionLabel);
 
 		const status = await bwStatus(undefined, signal); // no session env
 		if (status?.status === "unauthenticated") throw new Error(BW_LOGIN_HINT);
@@ -1282,12 +1292,22 @@ export async function ensureUnlocked(st: BwState, host: BwHost, signal?: AbortSi
 	return pending;
 }
 
+/** What a lock takes with it, beyond this binding's own copy of the session key. */
+export interface LockOptions {
+	/**
+	 * The user asked for this lock (`/bw lock`): a key kept for
+	 * `bitwarden.unlock = never | time` goes with it, or the next call would
+	 * silently unlock again. A session that ends or sits idle is not that lock:
+	 * it drops its own copy only. The sealed key is machine-wide, and the other
+	 * sessions on the machine still use it; `time` expires it on its own.
+	 */
+	explicit?: boolean;
+}
+
 /** Drop this binding's session key and injected variables, and the clipboard. */
-export async function lock(st: BwState, reason: string, host?: BwHost): Promise<void> {
+export async function lock(st: BwState, reason: string, host?: BwHost, opts: LockOptions = {}): Promise<void> {
 	const hadSession = !!st.key;
-	// A key kept for `bitwarden.unlock = never | time` must go with an explicit
-	// lock, or the next call would silently unlock again.
-	void settingsCli().run(["bw-session", "clear"]).catch(() => undefined);
+	if (opts.explicit) void settingsCli().run(["bw-session", "clear"]).catch(() => undefined);
 	st.epoch++;
 	st.key = undefined;
 	st.verifiedAt = 0;

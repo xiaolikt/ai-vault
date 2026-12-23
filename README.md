@@ -551,11 +551,21 @@ in a window; after that each call only needs "allow" in the confirm window.
   clipboard back with `pbpaste` / `xclip -o` / `wl-paste` is scrubbed as well.
 - The confirm window shows the **entry actually matched** (name + username), not
   the reference the model gave.
-- `/bw lock` only drops the current binding's session key; a global `bw lock`
-  runs only when the last binding in the process releases its key.
+- `/bw lock` drops the current binding's session key and the sealed copy, so
+  the next call asks for the master password again; a global `bw lock` runs
+  only when the last binding in the process releases its key.
+- A session that ends (`/new`, `/fork`, a subagent finishing, quitting) or sits
+  idle past `extension.autoLockMinutes` locks its own binding only. The sealed
+  key belongs to the machine, so it stays for the next session: `time` expires
+  it on its own, and only `/bw lock` takes it early.
 - The Bitwarden session key lives in the agent process's memory only, unless
   `bitwarden.unlock` is `never`/`time`, in which case it is sealed at rest
   (see *Security*).
+- Before a master-password window opens, the audit (`~/.bw/pi-extension/audit.log`)
+  says why the sealed key was not reused: `unlock … sealed-key-miss` followed by
+  `get-failed exit=5` (none is saved: after `/bw lock`, or a `time` expiry),
+  `get-failed exit=1` (saved, but it does not open), `saved-key-locked`
+  (Bitwarden rejected it) or `verify-failed` (`bw status` itself failed).
 
 ## Ente (Auth codes)
 
