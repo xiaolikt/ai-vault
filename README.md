@@ -268,8 +268,8 @@ cannot sign an "allow".
 | `vault_export` | copy local entries into Bitwarden, a batch behind one window; updates the originals, creates and links the rest | write | no |
 | `bw_save` | copy one local entry into Bitwarden; updates the original when it has a Bitwarden source id (asks first) | write | no |
 | `bw_list` | live Bitwarden metadata | read | no |
-| `bw_create` | create a Bitwarden item directly, nothing in the local store; the model gives the non-secret fields, the user types each secret in a window (asks first) | write | no |
-| `bw_edit` | change one Bitwarden item in place: only what you name changes, the rest — and what only Bitwarden keeps — stays; a window lists every change before anything is typed | write | no |
+| `bw_create` | create a Bitwarden item directly; the user types each secret in a window (asks first by default) | write | no |
+| `bw_edit` | change one Bitwarden item in place; by default a window lists the changes first | write | no |
 | `bw_delete` | delete one Bitwarden item: to its trash by default (restorable for 30 days), for good with `permanent: true`; asks every time | write | no |
 | `bw_run` | run one command with `$VAULT_SECRET` in its env; output scrubbed | exec | no |
 | `bw_inject` | inject into the bash env (**pi only**) | exec | no |
@@ -381,15 +381,13 @@ vault_get "github"
   ├─ in ai-vault     → metadata (name, type, username, URIs, non-secret fields)
   └─ not in ai-vault → search Bitwarden
        ├─ no hit  → "not local, not in Bitwarden"
-       └─ hit      → show metadata (name/user), then ask: import into ai-vault?
+       └─ hit      → metadata only by default; only bitwarden.import=ask offers an import
 ```
 
 To use a secret, call `vault_run` (local entries) or `bw_run` / `bw_inject` /
 `bw_clipboard` (Bitwarden): the value goes into the command's environment or
-the clipboard and is scrubbed from the output, never shown to the model. That
-keeps the two apart: **only the passwords you approve for import ever enter
-ai-vault**, and ai-vault is the set "the agent may use freely". Everything else
-stays in Bitwarden and asks every time.
+the clipboard. Output scrubbing does not restrict what the command itself can do.
+Only exempt items needed by trusted commands from confirmation.
 
 ### Unlock policies
 
@@ -460,7 +458,10 @@ call is the approval.
 |---|---|---|
 | `bitwarden.unlock` / `ente.unlock` | `time` (default) | kept on disk, sealed under the store's wrap key, and expired after `bitwarden.hours` / `ente.hours` |
 | | `never` | kept on disk, sealed under the store's wrap key (`~/.ai-vault/bitwarden.session.json` / `ente.session.json`, 0600), with no expiry |
-| `bitwarden.import` | `ask` (default) / `always` / `never` | a Bitwarden hit on a local miss: ask to import, import silently, or return metadata only (never import) |
+| `bitwarden.import` | `never` (default) / `ask` / `always` | a Bitwarden hit on a local miss: metadata only, ask to import, or import silently |
+| `bitwarden.allowIds` | comma-separated item UUIDs, `none` to clear | exempt resolved IDs from direct-use confirmation when `bitwarden.confirm=true` |
+| `vault.confirmCreate` / `vault.confirmEdit` | both `true` by default | separate local create/update approvals; type replacement still asks |
+| `bitwarden.confirmCreate` / `bitwarden.confirmEdit` | both `true` by default | separate `bw_create` / `bw_edit` approvals, not secret input windows |
 | `bitwarden.confirm` | `true` (default) / `false` | the `Allow` window before each direct `bw_run`, `bw_inject`, or `bw_clipboard` use. Turning it off costs the master password; `bw_reveal` always asks because it puts the plaintext in the model context |
 | `ente.confirm` | `true` (default) / `false` | the `Allow` window before each `ente_code`. Turning it off costs the master password |
 
@@ -468,6 +469,23 @@ call is the approval.
 does **not** disable the direct Bitwarden tools' per-use `Allow` window. Use
 `bitwarden.confirm = false` for that. If the local vault is locked and its
 policy cannot be read, Bitwarden fails closed and still asks.
+
+### Operation approvals
+
+Existing stores keep their saved import choice. Set `ai-vault settings bitwarden.import never`
+to stop import offers without copying secrets. This does not skip Bitwarden lookup or unlock.
+
+With `bitwarden.confirm=true`, `ai-vault settings bitwarden.allowIds 'UUID1,UUID2'`
+replaces the entire exemption list. Only resolved full item IDs match, not names.
+Use `none` to clear it. With `bitwarden.confirm=false` **all** direct uses are exempt.
+Adding exemptions, disabling write confirmations or extending an unlock duration
+requires the master password. Plugin deletion, explicit imports/exports and enabled
+plaintext reveal still ask. Ente codes follow `ente.confirm` independently.
+
+Update both the CLI and plugin. Check `ai-vault audit` for local decisions and
+`approval` lines in `~/.bw/pi-extension/audit.log` for plugin decisions. `decision=ask`
+means a prompt was requested, not granted. `rule=settings-unavailable` means
+metadata only for fallback lookup and confirmation for direct use or writes.
 
 ### The extension's own knobs
 

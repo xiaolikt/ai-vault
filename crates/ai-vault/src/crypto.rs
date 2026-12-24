@@ -150,7 +150,7 @@ pub fn seal(
     config: &crate::config::Config,
 ) -> Result<StoreFile, String> {
     let v = if config.session_epoch.is_some() { 2 } else { 1 };
-    let plaintext = serde_json::to_vec(&Payload { items: items.to_vec(), config: *config })
+    let plaintext = serde_json::to_vec(&Payload { items: items.to_vec(), config: config.clone() })
         .map_err(|e| format!("cannot serialize vault: {e}"))?;
     let iv = random_bytes::<12>();
     let cipher = ChaCha20Poly1305::new_from_slice(key).map_err(|e| format!("bad key: {e}"))?;

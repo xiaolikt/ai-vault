@@ -197,8 +197,8 @@ ai-vault get <条目> --token <T> --answer-stdin --approval <hex> <<< 'y'
 | `bw_save` | 把本地单条条目复制到 Bitwarden；有来源 ID 时更新原条目（先确认） | write | 否 |
 | `vault_export` | 把本地条目批量复制到 Bitwarden，整批一个确认窗；有来源的更新，其余新建并关联 | write | 否 |
 | `bw_list` | 查在线 Bitwarden 元数据 | read | 否 |
-| `bw_create` | 直接在 Bitwarden 新建条目，不经过本地库；模型给非密钥字段，用户在窗口里逐个输入密钥（先确认） | write | 否 |
-| `bw_edit` | 原地修改一个 Bitwarden 条目：只改你点名的，其余保持原样（包括只有 Bitwarden 才有的信息）；输入任何密钥前，先弹窗列出全部改动 | write | 否 |
+| `bw_create` | 直接在 Bitwarden 新建条目，不经过本地库；模型给非密钥字段，用户在窗口里逐个输入密钥（默认先确认） | write | 否 |
+| `bw_edit` | 原地修改一个 Bitwarden 条目：只改你点名的，其余保持原样；默认先弹窗列出改动 | write | 否 |
 | `bw_delete` | 删除一个 Bitwarden 条目：默认进回收站（30 天内可恢复），`permanent: true` 则彻底删除；每次都确认 | write | 否 |
 | `bw_run` | 用 `$VAULT_SECRET` 跑一条命令，输出擦洗 | exec | 否 |
 | `bw_inject` | 注入 bash 环境（**仅 pi**） | exec | 否 |
@@ -256,10 +256,10 @@ vault_get "github"
   └─ ai-vault 有 → 元数据（名称、类型、用户名、URI、非秘密字段）
   └─ ai-vault 没有 → Bitwarden 搜索
        ├─ 没命中 → 报「本地没有、Bitwarden 也没有」
-       └─ 命中 → 给看元数据（名称/用户名），再问：要导入 ai-vault 吗？
+       └─ 命中 → 默认只返回元数据；仅 bitwarden.import=ask 时询问是否导入
 ```
 
-要使用密钥：本地条目用 `vault_run`，Bitwarden 条目用 `bw_run` / `bw_inject` / `bw_clipboard`——值只进命令的环境变量或剪贴板，输出会被擦洗，模型永远看不到。这样两者就隔离了：**只有你同意导入的密码才进 ai-vault**，ai-vault 里的就是「agent 可以自由使用」的那批；其余仍留在 Bitwarden 里，每次都要你点。
+本地条目用 `vault_run`，Bitwarden 条目用 `bw_run` / `bw_inject` / `bw_clipboard`。输出脱敏不限制命令本身能做什么。只给可信命令所需的条目免确认权限。
 
 ### 解锁模式
 
@@ -301,7 +301,10 @@ ai-vault mode set never            # 降低保护：要主密码
 |---|---|---|
 | `bitwarden.unlock` / `ente.unlock` | `time`（默认） | 落盘，用库的 wrap key 封存，`bitwarden.hours` / `ente.hours` 后失效 |
 | | `never` | 落盘，用库的 wrap key 封存（`~/.ai-vault/bitwarden.session.json` / `ente.session.json`，0600），不过期 |
-| `bitwarden.import` | `ask`（默认）/ `always` / `never` | 本地没命中、Bitwarden 命中时：问是否导入、直接导入、只返回元数据（不导入） |
+| `bitwarden.import` | `never`（默认）/ `ask` / `always` | 本地没命中、Bitwarden 命中时：只返回元数据、问是否导入、直接导入 |
+| `bitwarden.allowIds` | 逗号分隔的条目 UUID，`none` 清空 | `bitwarden.confirm=true` 时，只有真实 ID 命中的条目免直接使用确认 |
+| `vault.confirmCreate` / `vault.confirmEdit` | 默认均为 `true` | 本地新增、更新分别确认；替换条目类型仍需确认 |
+| `bitwarden.confirmCreate` / `bitwarden.confirmEdit` | 默认均为 `true` | 分别控制 `bw_create` 和 `bw_edit` 的确认，不影响密钥输入框 |
 | `bitwarden.confirm` | `true`（默认）/ `false` | 每次直接用 `bw_run`、`bw_inject`、`bw_clipboard` 前的 `Allow` 窗口。关闭要主密码；`bw_reveal` 因为会把明文送进模型上下文，仍然每次确认 |
 | `ente.confirm` | `true`（默认）/ `false` | 每次 `ente_code` 前的 `Allow` 窗口。关闭要主密码 |
 
@@ -311,6 +314,20 @@ Bitwarden 工具每次使用前的 `Allow`。要关的是
 会保守地继续弹确认。
 
 Provider 密钥是机器级的，所以只有 `time` 和 `never`：没有按进程/对话生效的 `session`，也没有每次调用都要密码的 `every`。降到 `never` 要主密码。
+
+### 按操作授权与排查弹窗
+
+`unlock=never` 控制解锁，不等于允许写入。已有库保留已保存的 `ask`；要关闭导入询问又不复制密码，用 `ai-vault settings bitwarden.import never`。这不禁止搜索 Bitwarden，也不替代首次解锁。
+
+```bash
+ai-vault settings bitwarden.confirm true
+ai-vault settings bitwarden.allowIds '条目UUID1,条目UUID2'
+ai-vault settings bitwarden.allowIds none
+```
+
+列表每次整体替换，只匹配解析后的完整 ID，不匹配名称。`bitwarden.confirm=false` 仍允许所有条目免确认，不能用列表缩小范围。新增免确认 ID、关闭写入确认或延长有效期均需主密码。插件删除、手动导入导出和明文展示仍需确认，明文展示默认禁用。验证码独立受 `ente.confirm` 控制。
+
+本地决策见 `ai-vault audit`，插件决策见 `~/.bw/pi-extension/audit.log` 的 `approval` 记录。`decision=ask` 表示请求确认，不表示用户已同意。`rule=settings-unavailable` 表示没有读到策略，此时仅返回匹配元数据，直接使用和写入则要求确认。新开关需要同步更新 CLI 与插件。
 
 ### 插件自己的开关
 
@@ -359,7 +376,7 @@ Provider 密钥是机器级的，所以只有 `time` 和 `never`：没有按进�
 
 ## Bitwarden
 
-需要 `bw`（先 `bw login`）。第一次用到时弹窗要主密码，之后每次调用只在确认窗口里点允许。
+需要 `bw`（先 `bw login`）。没有有效的会话时要主密码，之后按操作和条目策略决定是否确认。
 
 - 要跑一条命令、又不想让密码进对话：`bw_run`。值在子进程环境里，命令结束就没了；stdout/stderr 里出现原值、base64/base64url/URL/hex 形式（包括 `base64` 的 76 列换行和 `xxd` 的空格 hex）都会被替换成 `[BW_SCRUBBED:VAR]`。输出最多保留 8 MiB，超出部分丢弃并标注。
 - pi 上还可以 `bw_inject` 注入 bash 环境，后续多条命令都能用。

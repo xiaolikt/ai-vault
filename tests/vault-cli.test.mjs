@@ -249,10 +249,10 @@ test("a local miss falls back to Bitwarden: metadata only, no import", async () 
 	const ctx = makeCtx().ctx;
 	answers.master(dir, PW);
 	await b.cmd("unlock", ctx);
-	// The Bitwarden mock unlocks with "testmaster"; one window offers the import (no).
 	answers.master(dir, "testmaster");
-	answers.questions(dir, "n");
+	const before = prompts("--question");
 	const result = await b.tool("vault_get", { name: "TestService" }, ctx);
+	assert.equal(prompts("--question"), before, "the default does not offer an import");
 	assert.equal(result.details.via, "bitwarden-meta");
 	assert.match(textOf(result), /alice/);
 	assert.match(textOf(result), /TestService/);
@@ -268,6 +268,7 @@ test("a local miss falls back to Bitwarden: metadata only, no import", async () 
 });
 
 test("a local miss can be imported from Bitwarden", async () => {
+	assert.equal(setSetting("bitwarden.import", "ask").status, 0);
 	const b = bind(aiVault, true);
 	const ctx = makeCtx().ctx;
 	answers.master(dir, PW);
@@ -1010,6 +1011,7 @@ test("/vault export runs the same copy from the command line", async () => {
 	rmSync(join(dir, "passwords"), { force: true });
 });
 test("a denied Bitwarden import writes nothing", async () => {
+	assert.equal(setSetting("bitwarden.import", "ask").status, 0);
 	const b = bind(aiVault, true);
 	const ctx = makeCtx().ctx;
 	answers.master(dir, PW);
@@ -1237,6 +1239,7 @@ test("vault_add refuses a secret the model tried to supply itself", async () => 
 });
 
 test("vault_get falls back to Bitwarden for a non-login hit and imports it with its fields", async () => {
+	assert.equal(setSetting("bitwarden.import", "ask").status, 0);
 	const b = bind(aiVault, true);
 	const ctx = makeCtx().ctx;
 	answers.master(dir, PW);

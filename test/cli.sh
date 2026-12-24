@@ -376,10 +376,14 @@ check "the store still opens with the same password" 0 bash -c "printf 'correct 
 echo "== lock / audit =="
 check "lock drops the token" 0 "$BIN" lock --token "$TOKEN" --json
 check "a dropped token no longer works" 5 "$BIN" list --token "$TOKEN"
-"$BIN" audit 50 --json >"$TMP/audit"
-python3 - "$TMP/audit" <<'PY' && ok "the audit log records events without values" || bad "audit output is wrong"
+"$BIN" audit 50 --json >"$TMP/recent"
+"$BIN" audit 1000 --json >"$TMP/audit"
+python3 - "$TMP/audit" "$TMP/recent" "$AI_VAULT_DIR/audit.log" <<'PY' && ok "the audit log records events without values" || bad "audit output is wrong"
 import json,sys
 entries = json.load(open(sys.argv[1]))["entries"]
+assert entries == [json.loads(line) for line in open(sys.argv[3]) if line.strip()]
+assert json.load(open(sys.argv[2]))["entries"] == entries[-50:]
+assert any(e["event"] == "approval" and e.get("reason") == "read ask vault.confirm" for e in entries)
 events = {e["event"] for e in entries}
 for want in ("init", "unlock", "unlock_failed", "add", "grant", "read_deny", "read_allow", "remove", "import", "lock", "rekey", "sealed"):
     assert want in events, (want, events)

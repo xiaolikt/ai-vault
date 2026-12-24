@@ -10,9 +10,15 @@ import { VaultCli } from "./cli.js";
 export type UnlockModeName = "never" | "time";
 export type ImportPolicy = "ask" | "always" | "never";
 
+interface WriteSettings {
+	confirmCreate?: boolean;
+	confirmEdit?: boolean;
+}
+
 export interface Settings {
-	vault: { unlock: "never" | "time" | "every"; hours: number; confirm: boolean; auto: boolean };
-	bitwarden: {
+	vault: WriteSettings & { unlock: "never" | "time" | "every"; hours: number; confirm: boolean; auto: boolean };
+	bitwarden: WriteSettings & {
+		allowIds?: string[];
 		unlock: UnlockModeName;
 		hours: number;
 		import: ImportPolicy;
@@ -35,10 +41,44 @@ export interface Settings {
 
 export const DEFAULT_SETTINGS: Settings = {
 	vault: { unlock: "time", hours: 4, confirm: false, auto: false },
-	bitwarden: { unlock: "time", hours: 8, import: "ask", confirm: true, persisted: false, expiresAt: null },
+	bitwarden: { unlock: "time", hours: 8, import: "never", confirm: true, persisted: false, expiresAt: null },
 	ente: { unlock: "time", hours: 8, confirm: true, persisted: false, expiresAt: null },
 	extension: { autoLockMinutes: 0, keepOnResume: true, clipboardClearSeconds: 30, allowReveal: false, maxInjectedEnv: 12 },
 };
+
+export type ApprovalAction = "run" | "inject" | "clipboard" | "reveal" | "delete" | "create" | "edit" | "fallback" | "ente.code" | "import" | "export";
+type Decision = { effect: "ask" | "allow" | "metadata"; rule: string };
+
+export async function approvalDecision(action: ApprovalAction, signal?: AbortSignal, itemId?: string, auth?: SettingsAuth): Promise<Decision> {
+	if (action === "reveal" || action === "delete" || action === "import" || action === "export") {
+		return { effect: "ask", rule: "mandatory" };
+	}
+	const settings = await getSettingsSafe(signal, auth);
+	if (settings === DEFAULT_SETTINGS) {
+		return { effect: action === "fallback" ? "metadata" : "ask", rule: "settings-unavailable" };
+	}
+	const bw = settings.bitwarden;
+	switch (action) {
+		case "fallback":
+			if (bw.import === "always") return { effect: "allow", rule: "bitwarden.import=always" };
+			if (bw.import === "ask") return { effect: "ask", rule: "bitwarden.import=ask" };
+			return { effect: "metadata", rule: "bitwarden.import=never" };
+		case "ente.code":
+			return { effect: settings.ente.confirm === false ? "allow" : "ask", rule: "ente.confirm" };
+		case "create":
+			return { effect: bw.confirmCreate === false ? "allow" : "ask", rule: "bitwarden.confirmCreate" };
+		case "edit":
+			return { effect: bw.confirmEdit === false ? "allow" : "ask", rule: "bitwarden.confirmEdit" };
+		case "run":
+		case "inject":
+		case "clipboard":
+			if (bw.confirm === false) return { effect: "allow", rule: "bitwarden.confirm" };
+			if (itemId && Array.isArray(bw.allowIds) && bw.allowIds.includes(itemId.toLowerCase())) {
+				return { effect: "allow", rule: "bitwarden.allowIds" };
+			}
+			return { effect: "ask", rule: "bitwarden.confirm" };
+	}
+}
 
 /**
  * One CLI client for the whole extension. It carries the one `HostSecret`

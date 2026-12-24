@@ -3,7 +3,7 @@
 //! without asking.
 //!
 //! Stored inside the encrypted store. A missing or broken file means the
-//! defaults: ask after a few hours, offer imports.
+//! defaults: ask after a few hours, return metadata without importing.
 
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -213,7 +213,7 @@ fn default_bw_mode() -> UnlockMode {
 }
 
 fn default_import() -> ImportPolicy {
-    ImportPolicy::Ask
+    ImportPolicy::Never
 }
 
 fn default_bw_confirm() -> bool {
@@ -293,8 +293,50 @@ impl Default for ExtensionPolicy {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Approvals {
+    pub vault_create: bool,
+    pub vault_edit: bool,
+    pub bw_create: bool,
+    pub bw_edit: bool,
+    pub bw_allow_ids: Vec<String>,
+}
+
+impl Default for Approvals {
+    fn default() -> Self {
+        Self { vault_create: true, vault_edit: true, bw_create: true, bw_edit: true, bw_allow_ids: Vec::new() }
+    }
+}
+
+impl Approvals {
+    pub fn parse_ids(raw: &str) -> Option<Vec<String>> {
+        if raw == "none" {
+            return Some(Vec::new());
+        }
+        let mut ids = Vec::new();
+        for part in raw.split(',') {
+            let id = part.trim().to_ascii_lowercase();
+            if id.len() != 36
+                || !id.bytes().enumerate().all(|(i, c)| match i {
+                    8 | 13 | 18 | 23 => c == b'-',
+                    _ => c.is_ascii_hexdigit(),
+                })
+            {
+                return None;
+            }
+            ids.push(id);
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        Some(ids)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Config {
+    #[serde(default)]
+    pub approvals: Approvals,
     #[serde(default)]
     pub unlock: UnlockPolicy,
     #[serde(default)]
@@ -329,6 +371,11 @@ pub fn take_legacy(paths: &Paths) -> Option<Config> {
         config.unlock.mode = UnlockMode::Time;
     }
     config.unlock.confirm = true;
+    config.approvals = Approvals::default();
+    config.bitwarden.import = ImportPolicy::Never;
+    config.bitwarden.store.unlock = UnlockMode::Time;
+    config.ente.store.unlock = UnlockMode::Time;
+    config.extension = ExtensionPolicy::default();
     config.bitwarden.confirm = true;
     config.ente.confirm = true;
     Some(config)
@@ -395,7 +442,7 @@ mod tests {
         assert_eq!(config.bitwarden.store.unlock, UnlockMode::Time);
         assert_eq!(config.ente.store.unlock, UnlockMode::Time);
         assert!(config.ente.confirm);
-        assert_eq!(config.bitwarden.import, ImportPolicy::Ask);
+        assert_eq!(config.bitwarden.import, ImportPolicy::Never);
         assert!(config.bitwarden.confirm);
     }
 
@@ -420,7 +467,8 @@ mod tests {
         let parsed: Config = serde_json::from_str(r#"{"unlock":{"mode":"time","hours":4}}"#).unwrap();
         assert_eq!(parsed.unlock.mode, UnlockMode::Time);
         assert!(!parsed.unlock.confirm, "a config from before the switch reads as off: the unlock is the approval");
-        assert_eq!(parsed.bitwarden.import, ImportPolicy::Ask);
+        assert_eq!(parsed.bitwarden.import, ImportPolicy::Never);
+        assert_eq!(parsed.approvals, Approvals::default());
         assert!(parsed.bitwarden.confirm);
         assert_eq!(parsed.bitwarden.store.hours, 8);
     }

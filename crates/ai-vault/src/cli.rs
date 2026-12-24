@@ -910,13 +910,13 @@ fn touch(paths: &Paths, session: &Session) -> Result<Session, Fault> {
 /// (that would block every other agent for minutes).
 fn mutate<F>(paths: &Paths, session: &Session, f: F) -> Result<(), Fault>
 where
-    F: FnOnce(&mut Vec<Item>, &str) -> Result<(), Fault>,
+    F: FnOnce(&mut Vec<Item>, &str, &config::Config) -> Result<(), Fault>,
 {
     let _guard = StoreLock::acquire(paths)?;
     let store = open_store(paths)?;
     let mut payload = revalidate_session(paths, session, &store)?;
     let now = store::now_iso();
-    f(&mut payload.items, &now)?;
+    f(&mut payload.items, &now, &payload.config)?;
     let key = session.key().ok_or_else(|| Fault::Auth("session token has no usable key — unlock again".into()))?;
     write_config(paths, &store, &key, &payload.items, &payload.config)?;
     Ok(())
@@ -1134,7 +1134,7 @@ fn unlock(paths: &Paths, out: &Out, password_stdin: bool, requester: &str, idle_
             }
             payload.config = legacy;
             write_config(paths, &store, &key, &payload.items, &payload.config)?;
-            if legacy.unlock.mode == UnlockMode::Every {
+            if payload.config.unlock.mode == UnlockMode::Every {
                 session::delete_all_of(paths, &store);
                 session::delete_auto(paths);
             }
@@ -1196,6 +1196,11 @@ fn setting_key(raw: &str) -> Option<&'static str> {
         "vault.unlock" | "vault.mode" | "unlock" | "mode" => Some("vault.unlock"),
         "vault.hours" | "hours" => Some("vault.hours"),
         "vault.confirm" | "confirm" => Some("vault.confirm"),
+        "vault.confirmcreate" => Some("vault.confirmCreate"),
+        "vault.confirmedit" => Some("vault.confirmEdit"),
+        "bitwarden.confirmcreate" | "bw.confirmcreate" => Some("bitwarden.confirmCreate"),
+        "bitwarden.confirmedit" | "bw.confirmedit" => Some("bitwarden.confirmEdit"),
+        "bitwarden.allowids" | "bw.allowids" => Some("bitwarden.allowIds"),
         "bitwarden.unlock" | "bitwarden.mode" | "bw.unlock" | "bw.mode" => Some("bitwarden.unlock"),
         "bitwarden.hours" | "bw.hours" => Some("bitwarden.hours"),
         "bitwarden.import" | "bw.import" | "import" => Some("bitwarden.import"),
@@ -1232,6 +1237,8 @@ fn settings_value(config: &config::Config, paths: &Paths) -> serde_json::Value {
             "unlock": config.unlock.mode.as_str(),
             "hours": config.unlock.hours,
             "confirm": config.unlock.confirm,
+            "confirmCreate": config.approvals.vault_create,
+            "confirmEdit": config.approvals.vault_edit,
             "auto": paths.auto_session().exists(),
         },
         "bitwarden": {
@@ -1239,6 +1246,9 @@ fn settings_value(config: &config::Config, paths: &Paths) -> serde_json::Value {
             "hours": config.bitwarden.store.hours,
             "import": config.bitwarden.import.as_str(),
             "confirm": config.bitwarden.confirm,
+            "confirmCreate": config.approvals.bw_create,
+            "confirmEdit": config.approvals.bw_edit,
+            "allowIds": config.approvals.bw_allow_ids,
             "persisted": bw_saved.is_some(),
             "expiresAt": bw_saved.as_ref().and_then(|s| s.expires_at),
         },
@@ -1263,6 +1273,8 @@ fn settings_human(config: &config::Config, paths: &Paths) -> String {
     let yes_no = |yes: bool| tr(if yes { "yes" } else { "no" }, if yes { "有" } else { "无" });
     [
         format!("vault.unlock: {}   (every | time | never)", config.unlock.mode.as_str()),
+        format!("vault.confirmCreate: {}", config.approvals.vault_create),
+        format!("vault.confirmEdit: {}", config.approvals.vault_edit),
         format!("vault.hours: {}{}", config.unlock.hours, tr("   (time mode)", "   (time 模式)")),
         format!(
             "vault.confirm: {}{}",
@@ -1277,6 +1289,9 @@ fn settings_human(config: &config::Config, paths: &Paths) -> String {
         format!("bitwarden.unlock: {}   (never | time)", config.bitwarden.store.unlock.as_str()),
         format!("bitwarden.hours: {}", config.bitwarden.store.hours),
         format!("bitwarden.import: {}   (ask | always | never)", config.bitwarden.import.as_str()),
+        format!("bitwarden.allowIds: {}", config.approvals.bw_allow_ids.join(",")),
+        format!("bitwarden.confirmCreate: {}", config.approvals.bw_create),
+        format!("bitwarden.confirmEdit: {}", config.approvals.bw_edit),
         format!(
             "bitwarden.confirm: {}{}",
             config.bitwarden.confirm,
@@ -1343,7 +1358,7 @@ fn settings(
     let session = load_session(paths, token)?;
     let store = open_store(paths)?;
     let previous = payload_with(&session, &store)?.config;
-    let mut config = previous;
+    let mut config = previous.clone();
 
     let Some(raw_key) = key.filter(|k| !k.trim().is_empty()) else {
         let value = settings_value(&config, paths);
@@ -1352,7 +1367,7 @@ fn settings(
     };
     let key = setting_key(raw_key).ok_or_else(|| {
         Fault::Usage(format!(
-            "unknown setting \"{raw_key}\" — vault.unlock, vault.hours, vault.confirm, bitwarden.unlock, bitwarden.hours, bitwarden.import, bitwarden.confirm, ente.unlock, ente.hours, ente.confirm, extension.autoLockMinutes, extension.keepOnResume, extension.clipboardClearSeconds, extension.allowReveal, extension.maxInjectedEnv"
+            "unknown setting \"{raw_key}\" — vault.unlock, vault.hours, vault.confirm, vault.confirmCreate, vault.confirmEdit, bitwarden.unlock, bitwarden.hours, bitwarden.import, bitwarden.confirm, bitwarden.allowIds, bitwarden.confirmCreate, bitwarden.confirmEdit, ente.unlock, ente.hours, ente.confirm, extension.autoLockMinutes, extension.keepOnResume, extension.clipboardClearSeconds, extension.allowReveal, extension.maxInjectedEnv"
         ))
     })?;
 
@@ -1361,6 +1376,11 @@ fn settings(
             "vault.unlock" => config.unlock.mode.as_str().to_string(),
             "vault.hours" => config.unlock.hours.to_string(),
             "vault.confirm" => config.unlock.confirm.to_string(),
+            "vault.confirmCreate" => config.approvals.vault_create.to_string(),
+            "vault.confirmEdit" => config.approvals.vault_edit.to_string(),
+            "bitwarden.confirmCreate" => config.approvals.bw_create.to_string(),
+            "bitwarden.confirmEdit" => config.approvals.bw_edit.to_string(),
+            "bitwarden.allowIds" => config.approvals.bw_allow_ids.join(","),
             "bitwarden.unlock" => config.bitwarden.store.unlock.as_str().to_string(),
             "bitwarden.hours" => config.bitwarden.store.hours.to_string(),
             "bitwarden.import" => config.bitwarden.import.as_str().to_string(),
@@ -1383,11 +1403,51 @@ fn settings(
         "vault.unlock" => {
             config = set_unlock_policy(paths, &session, &store, raw_value, hours, password_stdin)?;
         }
-        "vault.hours" => {
-            let hours: i64 =
-                raw_value.parse().map_err(|_| Fault::Usage(format!("\"{raw_value}\" is not a number of hours")))?;
-            config.unlock.hours = hours.clamp(1, 24 * 90);
+        "vault.hours" | "bitwarden.hours" | "ente.hours" => {
+            let hours = raw_value
+                .parse::<i64>()
+                .map_err(|_| Fault::Usage(format!("\"{raw_value}\" is not a number of hours")))?
+                .clamp(1, 24 * 90);
+            let (current, provider) = match key {
+                "bitwarden.hours" => (&mut config.bitwarden.store.hours, Some(Kind::Bitwarden)),
+                "ente.hours" => (&mut config.ente.store.hours, Some(Kind::Ente)),
+                _ => (&mut config.unlock.hours, None),
+            };
+            if hours > *current {
+                verify_master(paths, &store, password_stdin, tr("extending the unlock duration", "延长解锁时间"))?;
+            }
+            *current = hours;
+            config_write(paths, &session, &previous, &config, provider)?;
+        }
+        "vault.confirmCreate" | "vault.confirmEdit" | "bitwarden.confirmCreate" | "bitwarden.confirmEdit" => {
+            let on =
+                parse_bool(raw_value).ok_or_else(|| Fault::Usage(format!("\"{raw_value}\" is not true or false")))?;
+            if !on {
+                verify_master(paths, &store, password_stdin, &format!("{} {key}", tr("disabling", "关闭")))?;
+            }
+            match key {
+                "vault.confirmCreate" => config.approvals.vault_create = on,
+                "vault.confirmEdit" => config.approvals.vault_edit = on,
+                "bitwarden.confirmCreate" => config.approvals.bw_create = on,
+                _ => config.approvals.bw_edit = on,
+            }
             config_write(paths, &session, &previous, &config, None)?;
+            audit::append(&paths.audit(), "cli", "settings", None, Some(&format!("{key}={on}")));
+        }
+        "bitwarden.allowIds" => {
+            let ids = config::Approvals::parse_ids(raw_value)
+                .ok_or_else(|| Fault::Usage("bitwarden.allowIds expects comma-separated item UUIDs or none".into()))?;
+            if ids.iter().any(|id| !config.approvals.bw_allow_ids.contains(id)) {
+                verify_master(
+                    paths,
+                    &store,
+                    password_stdin,
+                    tr("allowing Bitwarden items without confirmation", "允许免确认使用 Bitwarden 条目"),
+                )?;
+            }
+            config.approvals.bw_allow_ids = ids;
+            config_write(paths, &session, &previous, &config, None)?;
+            audit::append(&paths.audit(), "cli", "settings", None, Some("bitwarden.allowIds"));
         }
         "vault.confirm" => {
             // Turning the per-read window off is a security decision, priced
@@ -1422,12 +1482,6 @@ fn settings(
             }
             config_write(paths, &session, &previous, &config, Some(Kind::Bitwarden))?;
         }
-        "bitwarden.hours" => {
-            let hours: i64 =
-                raw_value.parse().map_err(|_| Fault::Usage(format!("\"{raw_value}\" is not a number of hours")))?;
-            config.bitwarden.store.hours = hours.clamp(1, 24 * 90);
-            config_write(paths, &session, &previous, &config, Some(Kind::Bitwarden))?;
-        }
         "ente.unlock" => {
             let mode = UnlockMode::parse_provider(raw_value)
                 .ok_or_else(|| Fault::Usage(format!("unknown mode \"{raw_value}\" — never or time (provider credentials are machine-wide, not per-session)")))?;
@@ -1436,12 +1490,6 @@ fn settings(
             if let Some(hours) = hours {
                 config.ente.store.hours = hours.clamp(1, 24 * 90);
             }
-            config_write(paths, &session, &previous, &config, Some(Kind::Ente))?;
-        }
-        "ente.hours" => {
-            let hours: i64 =
-                raw_value.parse().map_err(|_| Fault::Usage(format!("\"{raw_value}\" is not a number of hours")))?;
-            config.ente.store.hours = hours.clamp(1, 24 * 90);
             config_write(paths, &session, &previous, &config, Some(Kind::Ente))?;
         }
         "bitwarden.confirm" => {
@@ -1584,6 +1632,13 @@ fn settings(
             }
             config.bitwarden.import = import;
             config_write(paths, &session, &previous, &config, None)?;
+            audit::append(
+                &paths.audit(),
+                "cli",
+                "settings",
+                None,
+                Some(&format!("bitwarden.import={}", import.as_str())),
+            );
         }
     }
 
@@ -1990,6 +2045,7 @@ fn get(
             }
             answer
         } else {
+            audit::append(&paths.audit(), &session.requester, "approval", None, Some("read ask vault.confirm"));
             match dialog::confirm(tr("ai-vault · read local password", "ai-vault · 读取本地密码"), &message) {
                 Answer::Value(ok) => ok,
                 Answer::Cancelled => false,
@@ -2036,6 +2092,8 @@ fn get(
         audit::append(&paths.audit(), &session.requester, "grant", Some(&item.name), Some("interactive"));
     }
     let policy_reason = match via {
+        "no-password" => Some("vault.unlock=never"),
+        "existing-grant" => Some("existing-grant"),
         "every" => Some("every"),
         "unlocked-no-confirm" => Some("confirm-off"),
         _ => None,
@@ -2094,8 +2152,8 @@ fn add(paths: &Paths, out: &Out, token: Option<String>, req: AddRequest) -> Outc
         })?,
     };
     let store = open_store(paths)?;
-    let items = items_with(&session, &store)?;
-    let existing = store::find(&items, &name).cloned();
+    let payload = payload_with(&session, &store)?;
+    let existing = store::find(&payload.items, &name).cloned();
     // Updating an entry of another type replaces its data block: say so in the window.
     let type_changes = existing.as_ref().is_some_and(|item| item.r#type != kind);
 
@@ -2134,7 +2192,21 @@ fn add(paths: &Paths, out: &Out, token: Option<String>, req: AddRequest) -> Outc
     }
     let notes = req.notes.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
 
-    if !req.yes {
+    let (rule, ask) = if existing.is_some() {
+        ("vault.confirmEdit", payload.config.approvals.vault_edit)
+    } else {
+        ("vault.confirmCreate", payload.config.approvals.vault_create)
+    };
+    let decision = if req.yes {
+        "explicit"
+    } else if ask || type_changes {
+        "ask"
+    } else {
+        "allow"
+    };
+    let reason = if type_changes { "type-change" } else { rule };
+    audit::append(&paths.audit(), &session.requester, "approval", None, Some(&format!("add {decision} {reason}")));
+    if !req.yes && (ask || type_changes) {
         let mut meta = Vec::new();
         let shown = dialog::for_dialog(&name, 80);
         let action = match &existing {
@@ -2238,6 +2310,8 @@ fn add(paths: &Paths, out: &Out, token: Option<String>, req: AddRequest) -> Outc
             &session,
             Draft { name: name.clone(), r#type: kind, notes, data: None, ..Default::default() },
             &name,
+            existing.as_ref(),
+            &payload.config.approvals,
         );
     }
 
@@ -2256,13 +2330,26 @@ fn add(paths: &Paths, out: &Out, token: Option<String>, req: AddRequest) -> Outc
         notes,
         ..Default::default()
     };
-    finish_add(paths, out, &session, draft, &name)
+    finish_add(paths, out, &session, draft, &name, existing.as_ref(), &payload.config.approvals)
 }
 
-fn finish_add(paths: &Paths, out: &Out, session: &Session, draft: Draft, name: &str) -> Outcome {
+fn finish_add(
+    paths: &Paths,
+    out: &Out,
+    session: &Session,
+    draft: Draft,
+    name: &str,
+    existing: Option<&Item>,
+    approvals: &config::Approvals,
+) -> Outcome {
     let mut inserted = false;
     let kind = draft.r#type;
-    mutate(paths, session, |items, now| {
+    mutate(paths, session, |items, now, config| {
+        // A create approval must not turn into an overwrite while a password window is open.
+        let identity = |item: &Item| (item.id.clone(), item.r#type);
+        if store::find(items, name).map(identity) != existing.map(identity) || &config.approvals != approvals {
+            return Err(Fault::Denied("entry or approval policy changed; retry the save".into()));
+        }
         inserted = store::apply(items, draft, now);
         Ok(())
     })?;
@@ -2337,7 +2424,7 @@ fn save(paths: &Paths, out: &Out, token: Option<String>, file: Option<PathBuf>, 
     }
     let names: Vec<String> = drafts.iter().map(|d| d.name.clone()).collect();
     let mut count = 0;
-    mutate(paths, &session, |items, now| {
+    mutate(paths, &session, |items, now, _| {
         for draft in drafts {
             store::apply(items, draft, now);
             count += 1;
@@ -2358,6 +2445,7 @@ fn remove(paths: &Paths, out: &Out, token: Option<String>, name: &str, yes: bool
         return Err(Fault::Error(format!("no such entry: \"{name}\"")));
     }
     if !yes {
+        audit::append(&paths.audit(), &session.requester, "approval", None, Some("delete ask mandatory"));
         match dialog::confirm(
             tr("ai-vault · delete entry", "ai-vault · 删除条目"),
             &tr_owned(
@@ -2371,7 +2459,7 @@ fn remove(paths: &Paths, out: &Out, token: Option<String>, name: &str, yes: bool
         }
     }
     let mut removed = false;
-    mutate(paths, &session, |items, _now| {
+    mutate(paths, &session, |items, _now, _| {
         removed = store::remove(items, name);
         Ok(())
     })?;
@@ -2485,6 +2573,7 @@ fn import_file(paths: &Paths, out: &Out, token: Option<String>, file: &PathBuf, 
         return Err(Fault::Error("no login items with a password in that export".into()));
     }
     if !yes {
+        audit::append(&paths.audit(), &session.requester, "approval", None, Some("import ask mandatory"));
         let shown = drafts
             .iter()
             .take(15)
@@ -2519,7 +2608,7 @@ fn import_file(paths: &Paths, out: &Out, token: Option<String>, file: &PathBuf, 
     }
     let names: Vec<String> = drafts.iter().map(|d| d.name.clone()).collect();
     let mut count = 0;
-    mutate(paths, &session, |items, now| {
+    mutate(paths, &session, |items, now, _| {
         for draft in drafts {
             store::apply(items, draft, now);
             count += 1;
@@ -2595,7 +2684,8 @@ mod tests {
         token.save(&paths, &signer).unwrap();
         let loaded = load_session(&paths, Some(&token.token)).unwrap();
         let previous = config::Config::default();
-        let updated = config::Config { unlock: config::UnlockPolicy { hours: 1, ..previous.unlock }, ..previous };
+        let updated =
+            config::Config { unlock: config::UnlockPolicy { hours: 1, ..previous.unlock }, ..previous.clone() };
         config_write(&paths, &loaded, &previous, &updated, None).unwrap();
         {
             let _guard = StoreLock::acquire(&paths).unwrap();
@@ -2609,7 +2699,7 @@ mod tests {
         assert!(matches!(config_write(&paths, &loaded, &updated, &previous, None), Err(Fault::Auth(_))));
         assert!(matches!(set_unlock_policy(&paths, &loaded, &store, "every", None, false), Err(Fault::Auth(_))));
         assert!(matches!(
-            mutate(&paths, &loaded, |_, _| panic!("locked session reached the mutation")),
+            mutate(&paths, &loaded, |_, _, _| panic!("locked session reached the mutation")),
             Err(Fault::Auth(_))
         ));
         assert_eq!(crypto::open_with_key(&open_store(&paths).unwrap(), &key).unwrap().config, updated);

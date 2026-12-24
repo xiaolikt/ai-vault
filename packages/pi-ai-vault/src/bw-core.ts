@@ -20,7 +20,7 @@ import path from "node:path";
 import { bitwardenItems, filterItems, isSecretField, ITEM_TYPES, localItemToBitwarden } from "./import-map.js";
 import type { Draft, Field, ItemType, VaultItem } from "./types.js";
 import { CliError, npmShimLaunch, type CliLaunch } from "./cli.js";
-import { getSettingsSafe, settingsCli, type Settings, type SettingsAuth } from "./settings.js";
+import { approvalDecision, getSettingsSafe, settingsCli, type ApprovalAction, type Settings, type SettingsAuth } from "./settings.js";
 import { tr } from "./i18n.js";
 import { forDialog } from "./prompt.js";
 import { scrubText } from "./scrub.js";
@@ -1090,6 +1090,7 @@ function secretsToAskForEdit(req: BitwardenEditRequest): string[] {
 }
 
 async function approveEdit(host: BwHost, body: string, signal?: AbortSignal): Promise<boolean> {
+	if (await approvalFor("edit", host.sessionLabel, signal) === "allow") return true;
 	return host.confirm(tr("Bitwarden · edit item", "Bitwarden · 编辑条目"), `${body}\n\nSave these changes?`, signal);
 }
 
@@ -1119,21 +1120,18 @@ export function normalizeEnvName(raw: string): string {
 	return name;
 }
 
-async function confirmAction(
-	host: BwHost,
-	title: string,
-	message: string,
+export async function approvalFor(
+	action: ApprovalAction,
+	session: string | undefined,
 	signal?: AbortSignal,
-	force = false,
-): Promise<boolean> {
-	if (!force) {
-		const settings = await getSettingsSafe(signal);
-		if (signal?.aborted) throw new Error("Cancelled.");
-		if (!settings.bitwarden.confirm) return true;
-	}
-	const ok = await host.confirm(title, message, signal);
+	itemId?: string,
+	auth?: SettingsAuth,
+) {
+	const { effect, rule } = await approvalDecision(action, signal, itemId, auth);
 	if (signal?.aborted) throw new Error("Cancelled.");
-	return ok;
+	await auditEvent("approval", `action=${action} decision=${effect} rule=${rule}`, session);
+	if (signal?.aborted) throw new Error("Cancelled.");
+	return effect;
 }
 
 function startAutoLock(st: BwState, host: BwHost): void {
@@ -1345,7 +1343,7 @@ export async function lock(st: BwState, reason: string, host?: BwHost, opts: Loc
 export async function approveItem(
 	st: BwState,
 	host: BwHost,
-	event: string,
+	event: "run" | "inject" | "clipboard" | "reveal" | "delete",
 	title: string,
 	itemRef: string,
 	field: string,
@@ -1360,7 +1358,10 @@ export async function approveItem(
 	const user = item.username ? ` (user: ${item.username})` : "";
 	// reveal and delete open their window whatever bitwarden.confirm says:
 	// one puts plaintext in the model's context, the other cannot be undone.
-	const ok = await confirmAction(host, title, `Item:   ${name}${user}\nField:  ${field}\n${detail}\n\nAllow?`, signal, event === "reveal" || event === "delete");
+	const effect = await approvalFor(event, st.sessionLabel, signal, item.id);
+	assertCurrent();
+	const ok = effect === "allow" || await host.confirm(title, `Item:   ${name}${user}\nField:  ${field}\n${detail}\n\nAllow?`, signal);
+	if (signal?.aborted) throw new Error("Cancelled.");
 	if (!ok) {
 		await auditEvent(event, `deny item="${name}" field=${field}`, st.sessionLabel);
 		return undefined;

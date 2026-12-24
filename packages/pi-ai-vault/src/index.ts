@@ -41,7 +41,8 @@ import type { Draft, ItemType, ItemSummary, VaultItem } from "./types.js";
 import { registerEnte } from "./ente.js";
 import { isOmpHost, onSessionLeave, sessionLabel, subagentId, withTier } from "./host.js";
 import { confirmWindow, forDialog, promptSecret, promptText, untilAborted, type PromptHost } from "./prompt.js";
-import { getSettingsSafe, settingsCli, type Settings, type SettingsAuth } from "./settings.js";
+import { settingsCli, type Settings, type SettingsAuth } from "./settings.js";
+import { approvalFor } from "./bw-core.js";
 
 type Ctx = ExtensionToolContext | ExtensionCommandContext;
 
@@ -452,14 +453,13 @@ async function bitwardenFallback(
 		return responded("imported-from-bitwarden", "Imported into ai-vault. Secrets are withheld; use vault_run to use it.");
 	};
 
-	const settings = await getSettingsSafe(signal, auth);
-	const policy = settings.bitwarden.import;
+	const policy = await approvalFor("fallback", sessionLabel(ctx), signal, undefined, auth);
 	if (!auth.current()) return cancelled();
-	if (policy === "always") {
+	if (policy === "allow") {
 		// bitwarden.import = always: the user opted into pulling hits in silently.
 		return importIt();
 	}
-	if (policy === "never") return responded("bitwarden-meta", useHint);
+	if (policy === "metadata") return responded("bitwarden-meta", useHint);
 
 	const confirmed = await confirmWindow(
 		dialogs(ctx),
@@ -947,6 +947,7 @@ async function exportToBitwarden(scope: Scope, ctx: Ctx, bw: BwState, req: Expor
 		.join("\n");
 	const more = chosen.length > 15 ? tr(`\n… and ${chosen.length - 15} more`, `\n… 还有 ${chosen.length - 15} 条`) : "";
 	const folder = req.folder?.trim();
+	await approvalFor("export", sessionLabel(ctx), signal);
 	const allowed = await confirmWindow(
 		dialogs(ctx),
 		tr("ai-vault · save to Bitwarden", "ai-vault · 保存到 Bitwarden"),
@@ -1104,9 +1105,9 @@ function bwCreateTool(bw: BwState): ToolDefinition<typeof bwCreateParams, Create
 			"You supply the name, the type and its non-secret fields; every secret field of that type (password, card number and code, private key, PIN, SSN…) is typed by the user in a desktop window, one at a time. " +
 			"A secret you filled in is refused instead of stored. The type's own secret is always asked for; name any other in `secrets` (a login's 'totp', a card's 'number') to have it typed too. " +
 			"Custom fields: plain-text ones in `customFields`; ones the user should type (an API key, a recovery code) are named in `customSecrets` and stored hidden. " +
-			"Asks for confirmation on every call and never returns secret values. " +
+			"Confirmation follows bitwarden.confirmCreate (default on). Never returns secret values. " +
 			"A name that is already in the vault is refused: that is an update, so use bw_save on a local entry instead.",
-		promptSnippet: "Create a Bitwarden item after the user confirms; the user types each secret in a window.",
+		promptSnippet: "Create a Bitwarden item; the user types each secret in a window.",
 		promptGuidelines: [
 			"Never ask the user for a secret in the chat: name the field and let the window collect it.",
 			"bw_create makes a new item. To change one that exists, import it (vault_get falls back to Bitwarden) and use bw_save.",
@@ -1143,7 +1144,7 @@ function bwCreateTool(bw: BwState): ToolDefinition<typeof bwCreateParams, Create
 			if (params.uri) shown.push(`URI: ${forDialog(params.uri, 120)}`);
 			if (params.notes) shown.push(`Notes: ${forDialog(params.notes, 120)}`);
 			const folder = params.folder?.trim();
-			const allowed = await confirmWindow(
+			const allowed = await approvalFor("create", sessionLabel(ctx), signal) === "allow" || await confirmWindow(
 				dialogs(ctx),
 				tr("Bitwarden · create item", "Bitwarden · 新建条目"),
 				tr(
@@ -1252,9 +1253,9 @@ function bwEditTool(bw: BwState): ToolDefinition<typeof bwEditParams, EditDetail
 		description:
 			"Change one Bitwarden item in place (bw edit item), with nothing in the local ai-vault store. " +
 			"You name what changes: fields, the name, notes, URIs, custom fields; everything you leave out stays as it is, including what only Bitwarden keeps (folder aside, collections, favourites, attachments, password history). " +
-			"A secret to change is named in `secrets` and typed by the user in a window. A window lists every change before anything is typed. " +
+			"A secret to change is named in `secrets` and typed by the user in a window. By default bitwarden.confirmEdit shows the changes first. " +
 			"Never returns secret values. For a new item use bw_create; to delete, bw_delete.",
-		promptSnippet: "Change a Bitwarden item after the user confirms the listed changes; the user types any new secret in a window.",
+		promptSnippet: "Change a Bitwarden item; the user types any new secret in a window.",
 		promptGuidelines: [
 			"Name only what should change. An empty string clears a field; leaving it out keeps it.",
 			"Never ask the user for a secret in the chat: name the field in `secrets` and let the window collect it.",
@@ -1450,6 +1451,7 @@ async function importBitwarden(
 		.map((item) => `• ${item.name}${item.username ? `  user:${item.username}` : ""}${item.uri ? `  ${item.uri}` : ""}`)
 		.join("\n");
 	const more = meta.length > 15 ? tr(`\n… and ${meta.length - 15} more`, `\n… 还有 ${meta.length - 15} 条`) : "";
+	await approvalFor("import", sessionLabel(ctx), signal);
 	const allowed = await confirmWindow(
 		dialogs(ctx),
 		tr("ai-vault · import from Bitwarden", "ai-vault · 从 Bitwarden 导入"),
@@ -1591,12 +1593,18 @@ function settingsText(s: Settings): string {
 		: tr("no", "无");
 	return [
 		`vault.unlock: ${s.vault.unlock}    (never | time | every)`,
+		`vault.confirm: ${s.vault.confirm}`,
+		`vault.confirmCreate: ${s.vault.confirmCreate ?? true}`,
+		`vault.confirmEdit: ${s.vault.confirmEdit ?? true}`,
 		tr(`vault.hours: ${s.vault.hours}    (time mode)`, `vault.hours: ${s.vault.hours}    (time 模式用)`),
 		tr(`vault machine-wide session: ${s.vault.auto ? "yes (no password)" : "no"}`, `vault 机器级会话: ${s.vault.auto ? "有（免密）" : "无"}`),
 		`bitwarden.unlock: ${s.bitwarden.unlock}    (never | time)`,
 		`bitwarden.hours: ${s.bitwarden.hours}`,
 		`bitwarden.import: ${s.bitwarden.import}    (ask | always | never)`,
 		`bitwarden.confirm: ${s.bitwarden.confirm}    (Allow before each direct secret use)`,
+		`bitwarden.allowIds: ${s.bitwarden.allowIds?.join(",") || "none"}`,
+		`bitwarden.confirmCreate: ${s.bitwarden.confirmCreate ?? true}`,
+		`bitwarden.confirmEdit: ${s.bitwarden.confirmEdit ?? true}`,
 		tr(`bitwarden persisted session: ${persisted}`, `bitwarden 已落盘的会话: ${persisted}`),
 		`ente.unlock: ${s.ente.unlock}    (never | time)`,
 		`ente.hours: ${s.ente.hours}`,
@@ -1760,10 +1768,8 @@ function commandHandler(scope: Scope, bw: BwState) {
 						note(ctx, `${one.key}: ${one.value}`);
 						return;
 					}
-					// `vault.unlock` opens its own password window (or answers
-					// needs-ui); the other keys do not prompt at all.
 					const run = await cli.withPassword(["settings", key, value, ...tokenArgs(auth)], () =>
-						promptSecret(dialogs(ctx), tr("ai-vault · master password", "ai-vault · 主密码"), tr("changing the unlock policy needs verification", "改变解锁模式需要验证"), auth.signal, undefined, { reveal: true }),
+						promptSecret(dialogs(ctx), tr("ai-vault · master password", "ai-vault · 主密码"), tr(`verify setting: ${forDialog(key)}`, `验证设置：${forDialog(key)}`), auth.signal, undefined, { reveal: true }),
 					callOpts(auth));
 					const updated = JSON.parse(run.stdout) as Settings;
 					if (auth.current() && ["vault.unlock", "vault.mode", "unlock", "mode", "vault.hours", "hours", "vault.confirm", "confirm"].includes(key.trim().toLowerCase())) {

@@ -26,7 +26,8 @@ import { Type } from "typebox";
 import { auditEvent } from "./bitwarden.js";
 import { confirmWindow, forDialog } from "./prompt.js";
 import { withTier } from "./host.js";
-import { getSettingsSafe, settingsCli } from "./settings.js";
+import { settingsCli } from "./settings.js";
+import { approvalFor } from "./bw-core.js";
 
 export interface EnteCodeMeta {
 	id: string;
@@ -259,9 +260,7 @@ export function registerEnte(pi: ExtensionAPI): void {
 					const names = items.slice(0, 15).map((i) => `${i.name}${i.issuer ? ` (${i.issuer})` : ""}`);
 					return fail(`no single Ente entry matches "${params.name}". candidates: ${names.join(", ") || "(none)"}`);
 				}
-				const settings = await getSettingsSafe(signal);
-				if (signal?.aborted) return fail("cancelled", true);
-				if (settings.ente.confirm) {
+				if (await approvalFor("ente.code", sessionLabelOf(ctx), signal) !== "allow") {
 					const ok = await confirmWindow(
 						ctx as unknown as Parameters<typeof confirmWindow>[0],
 						tr("pi-ai-vault · Ente Auth code", "pi-ai-vault · Ente Auth 验证码"),
