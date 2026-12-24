@@ -77,6 +77,8 @@ By default (`time`) a read opens no window either: the master password that unlo
 
 `vault_get` returns metadata only (never the secret). On a local miss it searches Bitwarden and shows you the metadata; following `bitwarden.import`, the hit is imported into ai-vault (so it never touches Bitwarden again). Use `vault_run` to use a local secret without showing it, and `bw_run` / `bw_inject` / `bw_clipboard` for Bitwarden. So **only the passwords you approve for import ever enter ai-vault**.
 
+In omp, `tab.fillSecret(selector, { name, field?, reason? })` in the browser eval prelude fills a page field straight from a local ai-vault entry: the extension registers the `ai-vault` secret source, the browser host resolves the entry (approval window names the tab, URL and selector) and types it into the page. The value never enters the eval cell, a tool result, or the transcript. A denial fails the fill. (Upstream pi has no browser prelude, so nothing is registered there.)
+
 Bitwarden's own master-password prompts follow their own switch (`bitwarden.unlock`), and Ente's keychain is bypassed by `ente.unlock` — see `/vault settings`.
 
 ## Ente

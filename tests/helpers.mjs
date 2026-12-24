@@ -205,9 +205,11 @@ export function bind(ompVault, omp = true) {
 	const tools = new Map();
 	const commands = new Map();
 	const handlers = new Map();
+	const secretSources = new Map();
 	const api = {
 		registerTool: (tool) => tools.set(tool.name, tool),
 		registerCommand: (name, def) => commands.set(name, def),
+		registerSecretSource: (source, resolver) => secretSources.set(source, resolver),
 		on: (event, handler) => {
 			if (!handlers.has(event)) handlers.set(event, []);
 			handlers.get(event).push(handler);
@@ -224,6 +226,12 @@ export function bind(ompVault, omp = true) {
 			Promise.all((handlers.get(event) ?? []).map((handler) => handler(payload, ctx))),
 		tool: (name, params, ctx = makeCtx().ctx) => tools.get(name).execute("call", params, undefined, undefined, ctx),
 		cmd: (args, ctx = makeCtx().ctx) => commands.get("vault").handler(args, ctx),
+		secretSources,
+		resolveSecret: (source, request, ctx = makeCtx().ctx, signal) => {
+			const resolver = secretSources.get(source);
+			if (!resolver) throw new Error(`no secret source "${source}"`);
+			return resolver(request, ctx, signal);
+		},
 	};
 }
 

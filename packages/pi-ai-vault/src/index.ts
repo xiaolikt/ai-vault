@@ -567,6 +567,144 @@ function localSecretOf(item: VaultItem, field: string): string | undefined {
 	return text(data[field]);
 }
 
+interface LocalSecretRead {
+	name: string;
+	field: string;
+	reason?: string;
+	/** Confirmation window the host shows when the CLI asks the host to confirm the read. */
+	confirm: { title: string; message: string };
+}
+
+type LocalSecretResult =
+	| { ok: true; auth: SettingsAuth; itemName: string; value: string }
+	| { ok: false; failure: Failure };
+
+/**
+ * Read one field of a local entry, with the host confirmation window and approval relay
+ * `vault_run` uses. The value stays in memory: callers use it in a command's env or hand it
+ * to a host sink (the browser's `tab.fillSecret`) and never put it in a result.
+ */
+async function readLocalSecret(
+	scope: Scope,
+	ctx: Ctx,
+	signal: AbortSignal | undefined,
+	read: LocalSecretRead,
+): Promise<LocalSecretResult> {
+	const auth = await ensureUnlocked(scope, ctx, signal);
+	if (!auth) return { ok: false, failure: fail(LOCKED) };
+	const cancelled = () => fail(tr("cancelled: vault session changed", "已取消：密码库会话已更改"), true);
+	try {
+		const base = ["get", read.name, ...(read.reason ? ["--reason", read.reason] : []), ...tokenArgs(auth), "--json"];
+		const runRead = async (extra: string[] = [], stdin?: string): Promise<string> => {
+			// AI_VAULT_NO_UI: the confirmation is the host's window, with this
+			// caller's wording; the CLI's own window says the value enters the conversation.
+			const run = await cli.run([...base, ...extra], {
+				...callOpts(auth, signal),
+				...(stdin !== undefined ? { stdin } : {}),
+				env: { AI_VAULT_NO_UI: "1" },
+			});
+			if (!auth.current()) throw new CliError(EXIT.denied, undefined, "cancelled: vault session changed", "");
+			return run.stdout;
+		};
+		let stdout: string;
+		try {
+			stdout = await runRead();
+		} catch (error) {
+			if (!(error instanceof CliError) || error.needsUi !== "confirm") throw error;
+			const allowed = await confirmWindow(dialogs(ctx), read.confirm.title, read.confirm.message, auth.signal);
+			if (!auth.current()) return { ok: false, failure: cancelled() };
+			// Relaying is our privilege as the host: sign the answer under the
+			// host secret so the CLI can tell us from the model's own bash.
+			const token = auth.token ?? "";
+			const approval = cli.host.approve(token, read.name, allowed);
+			if (!approval) {
+				return {
+					ok: false,
+					failure: fail("cannot relay an approval: no host secret for this session — run /vault unlock again"),
+				};
+			}
+			stdout = await runRead(["--answer-stdin", "--approval", approval], allowed ? "y\n" : "n\n");
+			setStatus(ctx, scope, "·granted");
+		}
+		let item: VaultItem;
+		try {
+			item = JSON.parse(stdout) as VaultItem;
+		} catch {
+			return { ok: false, failure: fail("ai-vault returned an unreadable entry") };
+		}
+		const itemName = item.name ?? read.name;
+		const value = localSecretOf(item, read.field);
+		if (!value) return { ok: false, failure: fail(`Field "${read.field}" is empty or missing on item "${itemName}".`) };
+		return { ok: true, auth, itemName, value };
+	} catch (error) {
+		if (error instanceof CliError && error.denied) setStatus(ctx, scope, "·denied");
+		return { ok: false, failure: failure(scope, auth, error) };
+	}
+}
+
+/** A `tab.fillSecret` request relayed by omp's browser prelude. */
+interface BrowserSecretRequest {
+	name: string;
+	field?: string;
+	reason?: string;
+	tab?: string;
+	url?: string;
+	selector?: string;
+}
+
+/** Resolve one local entry for omp's `tab.fillSecret`: the value goes back to the browser host only. */
+async function browserSecret(
+	scope: Scope,
+	ctx: Ctx,
+	request: BrowserSecretRequest,
+	signal?: AbortSignal,
+): Promise<string | undefined> {
+	const name = request.name?.trim();
+	if (!name) throw new Error("no entry name");
+	const field = (request.field ?? "password").trim();
+	if (!LOCAL_FIELD_RE.test(field)) {
+		throw new Error(`Invalid field "${field}". Use password | notes | field:<name> | a data field name.`);
+	}
+	const sub = subagentId(ctx);
+	const target = [
+		request.tab ? tr(`Tab: ${forDialog(request.tab, 64)}`, `标签页: ${forDialog(request.tab, 64)}`) : undefined,
+		request.url ? tr(`URL: ${forDialog(request.url, 300)}`, `网址: ${forDialog(request.url, 300)}`) : undefined,
+		request.selector ? tr(`Field: ${forDialog(request.selector, 200)}`, `字段: ${forDialog(request.selector, 200)}`) : undefined,
+	]
+		.filter(Boolean)
+		.join("\n");
+	const read = await readLocalSecret(scope, ctx, signal, {
+		name,
+		field,
+		reason: request.reason,
+		confirm: {
+			title: tr("ai-vault · fill in browser", "ai-vault · 填入浏览器"),
+			message:
+				tr(
+					`Entry: ${forDialog(name)}\nRequester: ${sub ? `subagent ${forDialog(sub, 32)}` : "main session"}\nReason: ${forDialog(request.reason ?? "(none given)", 120)}\n${target ? `${target}\n` : ""}\n`,
+					`条目: ${forDialog(name)}\n请求方: ${sub ? `子代理 ${forDialog(sub, 32)}` : "主会话"}\n原因: ${forDialog(request.reason ?? "(未说明)", 120)}\n${target ? `${target}\n` : ""}\n`,
+				) +
+				tr(
+					"Allowing lets the same requester read it again for 5 minutes. The value is typed into the page, not shown in the conversation.",
+					"允许后 5 分钟内同一请求方可再次读取。值只会输入页面，不会进入对话。",
+				),
+		},
+	});
+	if (!read.ok) throw new Error(read.failure.content.map((part) => part.text).join("\n"));
+	let origin = "";
+	try {
+		origin = request.url ? new URL(request.url).origin : "";
+	} catch {
+		/* an opaque URL: log no origin */
+	}
+	await auditEvent(
+		"fill",
+		`allow item="${read.itemName}" field=${field} tab=${request.tab ?? ""} origin=${origin} selector=${request.selector ?? ""}`,
+		sessionLabel(ctx),
+	);
+	return read.value;
+}
+
 function vaultRunTool(scope: Scope): ToolDefinition<typeof vaultRunParams, VaultRunDetails> {
 	const tool: ToolDefinition<typeof vaultRunParams, VaultRunDetails> = {
 		name: "vault_run",
@@ -595,64 +733,29 @@ function vaultRunTool(scope: Scope): ToolDefinition<typeof vaultRunParams, Vault
 					? Math.min(600, Math.max(1, Math.trunc(timeoutInput)))
 					: 120;
 			const cwd = params.cwd?.trim() || ctx.cwd || process.cwd();
-			const auth = await ensureUnlocked(scope, ctx, signal);
-			if (!auth) return fail(LOCKED);
-			const cancelled = () => fail(tr("cancelled: vault session changed", "已取消：密码库会话已更改"), true);
-			try {
-				const base = ["get", params.name, ...(params.reason ? ["--reason", params.reason] : []), ...tokenArgs(auth), "--json"];
-				const read = async (extra: string[] = [], stdin?: string): Promise<string> => {
-					// AI_VAULT_NO_UI: the confirmation is the host's window, with this
-					// tool's wording (the value enters a command, not the conversation);
-					// the CLI's own window says it enters the conversation.
-					const run = await cli.run([...base, ...extra], {
-						...callOpts(auth, signal),
-						...(stdin !== undefined ? { stdin } : {}),
-						env: { AI_VAULT_NO_UI: "1" },
-					});
-					if (!auth.current()) throw new CliError(EXIT.denied, undefined, "cancelled: vault session changed", "");
-					return run.stdout;
-				};
-				let stdout: string;
-				try {
-					stdout = await read();
-				} catch (error) {
-					if (!(error instanceof CliError) || error.needsUi !== "confirm") throw error;
-					const sub = subagentId(ctx);
-					const allowed = await confirmWindow(
-						dialogs(ctx),
-						tr("ai-vault · run with local secret", "ai-vault · 用本地密钥运行命令"),
+			const sub = subagentId(ctx);
+			const read = await readLocalSecret(scope, ctx, signal, {
+				name: params.name,
+				field,
+				reason: params.reason,
+				confirm: {
+					title: tr("ai-vault · run with local secret", "ai-vault · 用本地密钥运行命令"),
+					message:
 						tr(
 							`Entry: ${forDialog(params.name)}\nRequester: ${sub ? `subagent ${forDialog(sub, 32)}` : "main session"}\nReason: ${forDialog(params.reason ?? "(none given)", 120)}\nEnv: $${envName}\nCommand:\n${forDialog(params.command, 400)}\n\n`,
 							`条目: ${forDialog(params.name)}\n请求方: ${sub ? `子代理 ${forDialog(sub, 32)}` : "主会话"}\n原因: ${forDialog(params.reason ?? "(未说明)", 120)}\n环境变量: $${envName}\n命令:\n${forDialog(params.command, 400)}\n\n`,
 						) +
-							tr(
-								"Allowing lets the same requester read it again for 5 minutes. The value goes into the command's environment, not the conversation; the command's output is scrubbed.",
-								"允许后 5 分钟内同一请求方可再次读取。值只进入命令的环境变量，不会进入对话；命令输出会被擦洗。",
-							),
-						auth.signal,
-					);
-					if (!auth.current()) return cancelled();
-					// Relaying is our privilege as the host: sign the answer under the
-					// host secret so the CLI can tell us from the model's own bash.
-					const token = auth.token ?? "";
-					const approval = cli.host.approve(token, params.name, allowed);
-					if (!approval) {
-						return fail("cannot relay an approval: no host secret for this session — run /vault unlock again");
-					}
-					stdout = await read(["--answer-stdin", "--approval", approval], allowed ? "y\n" : "n\n");
-					setStatus(ctx, scope, "·granted");
-				}
-				let item: VaultItem;
-				try {
-					item = JSON.parse(stdout) as VaultItem;
-				} catch {
-					return fail("ai-vault returned an unreadable entry");
-				}
-				const itemName = item.name ?? params.name;
-				const value = localSecretOf(item, field);
-				if (!value) return fail(`Field "${field}" is empty or missing on item "${itemName}".`);
-				const r = await runWithSecret({ envName, value, command: params.command, cwd, timeoutMs: seconds * 1000, signal });
+						tr(
+							"Allowing lets the same requester read it again for 5 minutes. The value goes into the command's environment, not the conversation; the command's output is scrubbed.",
+							"允许后 5 分钟内同一请求方可再次读取。值只进入命令的环境变量，不会进入对话；命令输出会被擦洗。",
+						),
+				},
+			});
+			if (!read.ok) return read.failure;
+			try {
+				const r = await runWithSecret({ envName, value: read.value, command: params.command, cwd, timeoutMs: seconds * 1000, signal });
 				const dropped = r.truncated ? "(command output past 8 MiB was dropped)\n" : "";
+				const itemName = read.itemName;
 				return {
 					content: [
 						{
@@ -665,8 +768,7 @@ function vaultRunTool(scope: Scope): ToolDefinition<typeof vaultRunParams, Vault
 					details: { item: itemName, field, env: envName, exit: r.code, truncated: r.truncated },
 				};
 			} catch (error) {
-				if (error instanceof CliError && error.denied) setStatus(ctx, scope, "·denied");
-				return failure(scope, auth, error);
+				return failure(scope, read.auth, error);
 			}
 		},
 	};
@@ -2030,6 +2132,19 @@ export default function aiVault(pi: ExtensionAPI): void {
 	pi.registerTool(vaultListTool(scope));
 	pi.registerTool(vaultGetTool(scope, bw));
 	pi.registerTool(vaultRunTool(scope));
+	// omp's browser prelude `tab.fillSecret` resolves a local entry through this source; the
+	// value goes straight to the browser host and never enters the tool result or transcript.
+	const registerSecretSource = (
+		pi as unknown as {
+			registerSecretSource?: (
+				source: string,
+				resolver: (request: BrowserSecretRequest, ctx: Ctx, signal?: AbortSignal) => Promise<string | undefined>,
+			) => void;
+		}
+	).registerSecretSource;
+	if (typeof registerSecretSource === "function") {
+		registerSecretSource.call(pi, "ai-vault", (request, ctx, signal) => browserSecret(scope, ctx, request, signal));
+	}
 	pi.registerTool(vaultAddTool(scope));
 	pi.registerTool(vaultImportTool(scope, bw));
 	pi.registerTool(vaultExportTool(scope, bw));

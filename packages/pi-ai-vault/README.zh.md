@@ -80,6 +80,8 @@ omp plugin install npm:pi-ai-vault  # omp，同一个包
 
 要用密钥：本地条目用 `vault_run`，Bitwarden 条目用 `bw_run` / `bw_inject` / `bw_clipboard`；值都不会进入对话。
 
+在 omp 的浏览器 eval prelude 里，`tab.fillSecret(selector, { name, field?, reason? })` 可以直接用本地 ai-vault 条目填页面字段：扩展注册 `ai-vault` 密钥源，浏览器宿主解析条目（确认窗会显示标签页、URL 和选择器）并在宿主侧填入页面。值不经过 eval 单元格、工具结果或对话记录；拒绝则填入失败。（上游 pi 没有浏览器 prelude，因此不会注册。）
+
 `bitwarden.import = always` 不会关掉 `bw_run` / `bw_inject` / `bw_clipboard`
 每次使用前的 `Allow`。要关这个窗口，用 `/vault settings bitwarden.confirm false`
 （需要主密码）；`bw_reveal` 仍然每次确认。本地库锁着、读不到策略时也会继续弹窗。
