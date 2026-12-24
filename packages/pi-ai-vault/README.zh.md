@@ -32,6 +32,7 @@ omp plugin install npm:pi-ai-vault  # omp，同一个包
 | `vault_list` | 本地库条目元数据 | 否 |
 | `vault_get` | 读一条的元数据：**先本地库，再 Bitwarden**；Bitwarden 命中按 `bitwarden.import` 处理（问 / 导入） | 否 |
 | `vault_run` | 用本地条目的密钥（`$VAULT_SECRET`）跑一条命令，输出擦洗 | 否 |
+| `vault_fill` | 把本地或 Bitwarden 登录密码填入 OpenCode Browse MCP 标签页，不提交 | 否 |
 | `vault_add` | 存一条，Bitwarden 的全部类型（登录、笔记、银行卡、身份、SSH 密钥、银行账户、驾照、护照）；秘密字段在弹窗里输 | 否 |
 | `vault_import` | 把 Bitwarden 登录项抄进本地库（先确认） | 否 |
 | `bw_save` | 把本地单条条目复制回 Bitwarden（先确认） | 否 |
@@ -79,6 +80,8 @@ omp plugin install npm:pi-ai-vault  # omp，同一个包
 | `never` | 只返回元数据，永不写入本地库 |
 
 要用密钥：本地条目用 `vault_run`，Bitwarden 条目用 `bw_run` / `bw_inject` / `bw_clipboard`；值都不会进入对话。
+
+**OpenCode Browse MCP**：先用 `snapshot()` 获取密码框引用，再调用 `vault_fill`，例如 `{"name":"Example","tab":123,"ref":"e12","origin":"https://login.example.com"}`。使用在线 Bitwarden 时加 `"source":"bitwarden"`，`name` 填条目 ID。插件直接用标准输入调用 `~/.local/bin/browse`（其他安装位置请把 `AI_VAULT_BROWSE_BIN` 设为可信 CLI 的绝对路径），需要和 MCP 共用可信中继。无需额外技能、剪贴板或 `vault_run`。只填顶层页面可见的密码框，要求 HTTPS（本机回环地址除外），实际来源必须匹配保存的网址；无网址时每次另行确认。密码会经过中继到达目标网页，不要在不可信页面或录制过程中使用。
 
 在 omp 的浏览器 eval prelude 里，`tab.fillSecret(selector, { name, field?, reason? })` 可以直接用本地 ai-vault 条目填页面字段：扩展注册 `ai-vault` 密钥源，浏览器宿主解析条目（确认窗会显示标签页、URL 和选择器）并在宿主侧填入页面。值不经过 eval 单元格、工具结果或对话记录；拒绝则填入失败。（上游 pi 没有浏览器 prelude，因此不会注册。）
 

@@ -12,6 +12,7 @@ test("omp: one extension registers the local vault, Bitwarden and Ente, without 
 		"vault_list",
 		"vault_get",
 		"vault_run",
+		"vault_fill",
 		"vault_add",
 		"vault_import",
 		"vault_export",
@@ -38,6 +39,7 @@ test("pi: bash and bw_inject are registered, and the lifecycle comes from sessio
 	assert.equal(names.includes("bash"), true);
 	assert.equal(names.includes("bw_inject"), true);
 	assert.equal(names.includes("bw_run"), true);
+	assert.equal(names.includes("vault_fill"), true);
 	assert.equal(b.has("session_start"), true);
 	assert.equal(b.has("session_switch"), false);
 });
@@ -60,6 +62,7 @@ test("tools declare the approval tier omp prompts by: reads read, writes write",
 	// vault_get is metadata-only now; secrets are used through vault_run.
 	assert.equal(b.tools.get("vault_get").approval, "read");
 	assert.equal(b.tools.get("vault_run").approval, "exec");
+	assert.equal(b.tools.get("vault_fill").approval, "exec");
 	// A secret handed to the model keeps the strictest tier.
 	assert.equal(b.tools.get("bw_reveal").approval, undefined);
 });

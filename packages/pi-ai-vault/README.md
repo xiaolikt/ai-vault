@@ -34,6 +34,7 @@ Do not install `pi-bitwarden` or `omp-vault` as well: they register the same `bw
 | `vault_list` | local store metadata | no |
 | `vault_get` | read one entry's metadata: local store first, then Bitwarden; a Bitwarden hit follows `bitwarden.import` (ask / import) | no |
 | `vault_run` | run one command with a local entry's secret in `$VAULT_SECRET`; output scrubbed | no |
+| `vault_fill` | Fill a local or Bitwarden password in OpenCode Browse MCP without submitting | no |
 | `vault_add` | store one, any Bitwarden type (login, note, card, identity, sshkey, bankaccount, driverslicense, passport); secret fields are typed in a dialog | no |
 | `vault_import` | copy Bitwarden logins into the local store (asks first) | no |
 | `bw_save` | copy one local entry back to Bitwarden (asks first) | no |
@@ -76,6 +77,8 @@ By default (`time`) a read opens no window either: the master password that unlo
 | `time` (default, 4 h) | once, then every pi/omp process on the machine uses that unlock for N hours |
 
 `vault_get` returns metadata only (never the secret). On a local miss it searches Bitwarden and shows you the metadata; following `bitwarden.import`, the hit is imported into ai-vault (so it never touches Bitwarden again). Use `vault_run` to use a local secret without showing it, and `bw_run` / `bw_inject` / `bw_clipboard` for Bitwarden. So **only the passwords you approve for import ever enter ai-vault**.
+
+**OpenCode Browse MCP**: take a snapshot and call `vault_fill`, e.g. `{"name":"Example","tab":123,"ref":"e12","origin":"https://login.example.com"}`. For live Bitwarden add `"source":"bitwarden"` and use the item ID as `name`. The extension pipes input to `~/.local/bin/browse` (or set `AI_VAULT_BROWSE_BIN` to a trusted absolute CLI path) on the same trusted relay as MCP. No skill, clipboard or `vault_run` required. Only visible top-level password inputs on HTTPS (or HTTP loopback) are supported. The origin must match a saved URI; entries without URIs require separate approval every time. The password passes through the relay to the site; avoid untrusted pages and recording.
 
 In omp, `tab.fillSecret(selector, { name, field?, reason? })` in the browser eval prelude fills a page field straight from a local ai-vault entry: the extension registers the `ai-vault` secret source, the browser host resolves the entry (approval window names the tab, URL and selector) and types it into the page. The value never enters the eval cell, a tool result, or the transcript. A denial fails the fill. (Upstream pi has no browser prelude, so nothing is registered there.)
 

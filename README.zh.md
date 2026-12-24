@@ -192,6 +192,7 @@ ai-vault get <条目> --token <T> --answer-stdin --approval <hex> <<< 'y'
 | `vault_list` | 本地库元数据 | read | 否 |
 | `vault_get` | 读一条的元数据：**先本地库，再 Bitwarden**；命中后按 `bitwarden.import` 处理 | read | 否 |
 | `vault_run` | 用本地条目的密钥（`$VAULT_SECRET`）跑一条命令，输出擦洗 | exec | 否 |
+| `vault_fill` | 把本地或 Bitwarden 登录密码填入 OpenCode Browse MCP 标签页，不提交 | exec | 否 |
 | `vault_add` | 存一条，任意类型；秘密字段在弹窗里输 | write | 否 |
 | `vault_import` | 把 Bitwarden 每种类型的条目按字段抄进本地库（先确认） | write | 否 |
 | `bw_save` | 把本地单条条目复制到 Bitwarden；有来源 ID 时更新原条目（先确认） | write | 否 |

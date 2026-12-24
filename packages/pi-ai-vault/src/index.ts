@@ -42,7 +42,8 @@ import { registerEnte } from "./ente.js";
 import { isOmpHost, onSessionLeave, sessionLabel, subagentId, withTier } from "./host.js";
 import { confirmWindow, forDialog, promptSecret, promptText, untilAborted, type PromptHost } from "./prompt.js";
 import { settingsCli, type Settings, type SettingsAuth } from "./settings.js";
-import { approvalFor } from "./bw-core.js";
+import { approvalFor, approveItem, getItemById } from "./bw-core.js";
+import { browseLaunch, fillPassword, matchesOrigin, validTarget } from "./browse.js";
 
 type Ctx = ExtensionToolContext | ExtensionCommandContext;
 
@@ -576,7 +577,7 @@ interface LocalSecretRead {
 }
 
 type LocalSecretResult =
-	| { ok: true; auth: SettingsAuth; itemName: string; value: string }
+	| { ok: true; auth: SettingsAuth; itemName: string; value: string; uris: string[] }
 	| { ok: false; failure: Failure };
 
 /**
@@ -635,7 +636,7 @@ async function readLocalSecret(
 		const itemName = item.name ?? read.name;
 		const value = localSecretOf(item, read.field);
 		if (!value) return { ok: false, failure: fail(`Field "${read.field}" is empty or missing on item "${itemName}".`) };
-		return { ok: true, auth, itemName, value };
+		return { ok: true, auth, itemName, value, uris: item.uris ?? [] };
 	} catch (error) {
 		if (error instanceof CliError && error.denied) setStatus(ctx, scope, "·denied");
 		return { ok: false, failure: failure(scope, auth, error) };
@@ -652,13 +653,13 @@ interface BrowserSecretRequest {
 	selector?: string;
 }
 
-/** Resolve one local entry for omp's `tab.fillSecret`: the value goes back to the browser host only. */
-async function browserSecret(
+/** Both Browse MCP and omp's tab.fillSecret use the local vault's signed read approval. */
+async function readBrowserSecret(
 	scope: Scope,
 	ctx: Ctx,
 	request: BrowserSecretRequest,
 	signal?: AbortSignal,
-): Promise<string | undefined> {
+) {
 	const name = request.name?.trim();
 	if (!name) throw new Error("no entry name");
 	const field = (request.field ?? "password").trim();
@@ -690,7 +691,13 @@ async function browserSecret(
 				),
 		},
 	});
+	return read;
+}
+
+async function browserSecret(scope: Scope, ctx: Ctx, request: BrowserSecretRequest, signal?: AbortSignal) {
+	const read = await readBrowserSecret(scope, ctx, request, signal);
 	if (!read.ok) throw new Error(read.failure.content.map((part) => part.text).join("\n"));
+	const field = (request.field ?? "password").trim();
 	let origin = "";
 	try {
 		origin = request.url ? new URL(request.url).origin : "";
@@ -703,6 +710,80 @@ async function browserSecret(
 		sessionLabel(ctx),
 	);
 	return read.value;
+}
+
+const vaultFillParams = Type.Object({
+	name: Type.String({ description: "Local login entry name, or Bitwarden item ID with source=bitwarden." }),
+	source: Type.Optional(Type.String({ enum: ["local", "bitwarden"], description: "Default: local ai-vault." })),
+	tab: Type.Integer({ minimum: 1, description: "Numeric tab ID from Browse MCP." }),
+	ref: Type.String({ pattern: "^[ea][0-9]+$", description: "Password input ref from the current snapshot, e.g. e12." }),
+	origin: Type.String({ description: "Exact trusted login origin, e.g. https://login.example.com (no path or trailing slash)." }),
+}, { additionalProperties: false });
+
+function vaultFillTool(scope: Scope, bw: BwState): ToolDefinition<typeof vaultFillParams, ToolOutcome["details"]> {
+	const tool: ToolDefinition<typeof vaultFillParams, ToolOutcome["details"]> = {
+		name: "vault_fill",
+		label: "Vault: fill Browse password",
+		description: "Fill a password in an OpenCode Browse MCP tab via the local browse CLI on the same relay. " +
+			"Top-level visible password inputs only. Checks the saved and current origins. Does not submit or return the password.",
+		promptSnippet: "Fill an ai-vault or Bitwarden password in a Browse MCP tab without revealing it.",
+		promptGuidelines: [
+			"For authorized OpenCode Browse logins use vault_fill with a verified origin, numeric tab and fresh password ref. Never read the password back. Submit separately with Browse after success.",
+		],
+		parameters: vaultFillParams,
+		async execute(_id, params, signal, _onUpdate, ctx) {
+			const { tab, ref, origin, source = "local" } = params;
+			const name = params.name.trim();
+			if (!name || !validTarget(params) || (source !== "local" && source !== "bitwarden")) {
+				return fail("Expected a login, numeric tab, password ref and exact HTTPS origin (HTTP only on loopback).");
+			}
+			const launch = browseLaunch();
+			if (!launch) return fail("Browse CLI not found. Install browse or set AI_VAULT_BROWSE_BIN to its absolute path.");
+			const target = `origin=${origin} tab=${tab} ref=${ref}`;
+			let password: string;
+			let uris: string[];
+			let current: () => void;
+			let fillSignal = signal;
+			if (source === "bitwarden") {
+				const approved = await approveItem(bw, bitwardenHost(ctx), "fill", "Bitwarden: fill in Browse", name,
+					"password", `Browse: ${target}\nFill the password only; do not submit.`, signal);
+				if (!approved) return fail("User declined the browser fill.", true);
+				current = approved.assertCurrent;
+				// Check the URIs from the very same read as the password, not cached list metadata.
+				const { login } = await getItemById(approved.session, approved.item.id, signal);
+				if (!login?.password) return fail("No password on this Bitwarden login.");
+				uris = (login.uris ?? []).map(u => u.uri ?? "");
+				password = login.password;
+			} else {
+				const read = await readBrowserSecret(scope, ctx, { name, tab: String(tab), url: origin, selector: ref, reason: `Browse ${target}` }, signal);
+				if (!read.ok) return read.failure;
+				fillSignal = read.auth.signal;
+				current = () => { if (!read.auth.current()) throw new Error("Vault session changed."); };
+				uris = read.uris;
+				password = read.value;
+			}
+			current();
+			if (uris.length && !uris.some(uri => matchesOrigin(uri, origin))) {
+				return fail("The login origin does not match a saved URI. Password not sent to Browse.");
+			}
+			if (!uris.length) {
+				const allowed = await confirmWindow(dialogs(ctx), tr("Confirm login origin", "确认登录网站"), tr(
+					`No saved URI for ${forDialog(name)}. Fill its password once at ${origin} (tab ${tab}, ${ref})?`,
+					`「${forDialog(name)}」没有保存网址。允许本次将密码填入 ${origin}（标签页 ${tab}，${ref}）吗？`,
+				), fillSignal);
+				if (!allowed) return fail("Login origin not approved.", true);
+				current();
+			}
+			try {
+				await fillPassword(launch, params, password, fillSignal);
+			} catch (error) {
+				return fail(describe(error));
+			}
+			await auditEvent("fill", `success source=${source} item="${forDialog(name)}" ${target}`, sessionLabel(ctx));
+			return { content: [{ type: "text", text: "Password filled. No submit requested." }], details: { ok: true } };
+		},
+	};
+	return withTier(tool, "exec");
 }
 
 function vaultRunTool(scope: Scope): ToolDefinition<typeof vaultRunParams, VaultRunDetails> {
@@ -2132,6 +2213,7 @@ export default function aiVault(pi: ExtensionAPI): void {
 	pi.registerTool(vaultListTool(scope));
 	pi.registerTool(vaultGetTool(scope, bw));
 	pi.registerTool(vaultRunTool(scope));
+	pi.registerTool(vaultFillTool(scope, bw));
 	// omp's browser prelude `tab.fillSecret` resolves a local entry through this source; the
 	// value goes straight to the browser host and never enters the tool result or transcript.
 	const registerSecretSource = (

@@ -1343,7 +1343,7 @@ export async function lock(st: BwState, reason: string, host?: BwHost, opts: Loc
 export async function approveItem(
 	st: BwState,
 	host: BwHost,
-	event: "run" | "inject" | "clipboard" | "reveal" | "delete",
+	event: "fill" | "run" | "inject" | "clipboard" | "reveal" | "delete",
 	title: string,
 	itemRef: string,
 	field: string,

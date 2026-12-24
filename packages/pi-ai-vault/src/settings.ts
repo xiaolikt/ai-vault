@@ -46,7 +46,7 @@ export const DEFAULT_SETTINGS: Settings = {
 	extension: { autoLockMinutes: 0, keepOnResume: true, clipboardClearSeconds: 30, allowReveal: false, maxInjectedEnv: 12 },
 };
 
-export type ApprovalAction = "run" | "inject" | "clipboard" | "reveal" | "delete" | "create" | "edit" | "fallback" | "ente.code" | "import" | "export";
+export type ApprovalAction = "fill" | "run" | "inject" | "clipboard" | "reveal" | "delete" | "create" | "edit" | "fallback" | "ente.code" | "import" | "export";
 type Decision = { effect: "ask" | "allow" | "metadata"; rule: string };
 
 export async function approvalDecision(action: ApprovalAction, signal?: AbortSignal, itemId?: string, auth?: SettingsAuth): Promise<Decision> {
@@ -69,6 +69,7 @@ export async function approvalDecision(action: ApprovalAction, signal?: AbortSig
 			return { effect: bw.confirmCreate === false ? "allow" : "ask", rule: "bitwarden.confirmCreate" };
 		case "edit":
 			return { effect: bw.confirmEdit === false ? "allow" : "ask", rule: "bitwarden.confirmEdit" };
+		case "fill":
 		case "run":
 		case "inject":
 		case "clipboard":

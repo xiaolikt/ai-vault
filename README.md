@@ -263,6 +263,7 @@ cannot sign an "allow".
 | `vault_list` | local store metadata | read | no |
 | `vault_get` | read one entry's metadata: **local store first, Bitwarden second**; a Bitwarden hit follows `bitwarden.import` (ask / import) | read | no |
 | `vault_run` | run one command with a local entry's secret in `$VAULT_SECRET`; output scrubbed | exec | no |
+| `vault_fill` | Fill a local or Bitwarden password in OpenCode Browse MCP without submitting | exec | no |
 | `vault_add` | store one, any type; secret fields are typed in a dialog | write | no |
 | `vault_import` | copy Bitwarden items of every type into the local store, field for field (asks first) | write | no |
 | `vault_export` | copy local entries into Bitwarden, a batch behind one window; updates the originals, creates and links the rest | write | no |

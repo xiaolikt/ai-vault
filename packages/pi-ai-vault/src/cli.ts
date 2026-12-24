@@ -102,7 +102,7 @@ export function npmShimLaunch(shim: string): CliLaunch | undefined {
 }
 
 /** A file that was found, as something `spawn` can start. */
-function launchOf(candidate: string): CliLaunch | undefined {
+export function launchOf(candidate: string): CliLaunch | undefined {
 	if (!existsSync(candidate)) return undefined;
 	if (!WIN32) return { program: candidate, pre: [] };
 	const ext = extname(candidate).toLowerCase();
