@@ -11,6 +11,7 @@ import { createHmac, randomBytes } from "node:crypto";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { setTimeout as delay } from "node:timers/promises";
 import { homedir } from "node:os";
 import { delimiter, dirname, extname, join } from "node:path";
 import { lang, tr } from "./i18n.js";
@@ -479,6 +480,45 @@ export class VaultCli {
 		} catch (error) {
 			if (unsupported(error, "unrecognized subcommand", "prompt-password")) return undefined;
 			throw error;
+		}
+	}
+
+	// Keep local operations FIFO. Other processes coordinate through the CLI's
+	// advisory lock, scoped separately so a Bitwarden dialog cannot deadlock
+	// a local vault prompt. The child releases the lock on EOF or host exit.
+	private bwQueue: Promise<void> = Promise.resolve();
+
+	withBitwardenLock<T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+		const pending = this.bwQueue.then(() => this.runBitwardenLocked(work, signal));
+		this.bwQueue = pending.then(() => {}, () => {});
+		return pending;
+	}
+
+	private async runBitwardenLocked<T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+		const env = { AI_VAULT_DIR: join(storeDir(), ".bw-coordination") };
+		const deadline = Date.now() + 180_000;
+		for (let wait = 50; ; wait = Math.min(500, wait * 2)) {
+			signal?.throwIfAborted();
+			if (!this.available) return work();
+			let started = false;
+			let value!: T;
+			try {
+				// Do not kill the lock holder on cancellation: an already dispatched
+				// save must finish before a queued clear can start.
+				await this.invoke(["prompt-lock"], { env }, async () => {
+					started = true;
+					signal?.throwIfAborted();
+					value = await work();
+				});
+				if (!started) throw new Error("Bitwarden lock was not acquired");
+				return value;
+			} catch (error) {
+				if (started) throw error;
+				if (unsupported(error, "unrecognized subcommand", "prompt-lock")) return work();
+				if (!(error instanceof CliError) || !/another password window|已经有一个密码窗口/.test(error.stderr)
+					|| Date.now() >= deadline) throw error;
+				await delay(wait, undefined, { signal });
+			}
 		}
 	}
 

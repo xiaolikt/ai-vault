@@ -22,7 +22,7 @@ import type { Draft, Field, ItemType, VaultItem } from "./types.js";
 import { CliError, npmShimLaunch, type CliLaunch } from "./cli.js";
 import { approvalDecision, getSettingsSafe, settingsCli, type ApprovalAction, type Settings, type SettingsAuth } from "./settings.js";
 import { tr } from "./i18n.js";
-import { forDialog } from "./prompt.js";
+import { forDialog, untilAborted } from "./prompt.js";
 import { scrubText } from "./scrub.js";
 
 /** A timer handle, whoever made it (Node's has unref; a host's may have clear). */
@@ -50,6 +50,7 @@ export interface BwHost {
 	 * to the clipboard clears it here.
 	 */
 	onLock?(): Promise<void>;
+	warn?(message: string): void;
 }
 
 const STATE_DIR = process.env.OMP_VAULT_BW_DIR ?? path.join(homedir(), ".bw", "pi-extension");
@@ -91,6 +92,17 @@ type BwItem = {
 /** Only metadata is cached; secrets stay in the vault process until needed. */
 type LiteItem = { id: string; name: string; username: string; uri: string; uris: string[]; fingerprint?: string; type: string };
 
+interface UnlockWaiter {
+	signal?: AbortSignal;
+	auth?: SettingsAuth;
+}
+
+interface UnlockAttempt {
+	controller: AbortController;
+	waiters: Set<UnlockWaiter>;
+	result: Promise<{ key: string; epoch: number }>;
+}
+
 type InjectedSecret = { value: string; item: string; field: string; at: number };
 
 /**
@@ -102,7 +114,9 @@ export interface BwState {
 	key?: string;
 	verifiedAt: number;
 	lastActivity: number;
-	inFlight?: Promise<string>;
+	inFlight?: UnlockAttempt;
+	/** A failed explicit CLI lock can be retried after the local key is gone. */
+	retryCliLock?: boolean;
 	/** Bumped by lock(): an unlock that started earlier is discarded. */
 	epoch: number;
 	/** Metadata only; an entry's fields are fetched by id, for an approved request. */
@@ -138,8 +152,8 @@ const MAX_SCRUB_VALUES = 512;
  * Bindings in this process that still hold a Bitwarden session key.
  *
  * `bw lock` destroys every active session key, not just ours, so it must run
- * only when the last binding lets go. A /new, /fork, idle lock or subagent
- * shutdown in one session must not invalidate another session's unlock.
+ * only for an explicit lock of the last local binding. This counter cannot
+ * see other processes or the sealed key saved for the next host.
  */
 let liveSessionKeys = 0;
 
@@ -147,7 +161,7 @@ function acquireSessionKey(): void {
 	liveSessionKeys++;
 }
 
-/** Returns true when this was the last key, i.e. a global `bw lock` is now safe. */
+/** Returns true when no binding in this process holds a key. */
 function releaseSessionKey(): boolean {
 	if (liveSessionKeys > 0) liveSessionKeys--;
 	return liveSessionKeys === 0;
@@ -507,10 +521,10 @@ function toLite(raw: BwItem): LiteItem {
 
 // The same persisted key may be reused after a lock. Check the binding's
 // generation too, so an old dialog or CLI result cannot cross that boundary.
-function sessionGuard(st: BwState, session: string, signal?: AbortSignal): () => void {
+function sessionGuard(st: BwState, session: string, signal?: AbortSignal, auth?: SettingsAuth): () => void {
 	const epoch = st.epoch;
 	return () => {
-		if (signal?.aborted || st.epoch !== epoch || st.key !== session) {
+		if (!isCurrent({ signal, auth }) || st.epoch !== epoch || st.key !== session) {
 			throw new Error("Cancelled: Bitwarden session changed.");
 		}
 	};
@@ -520,9 +534,9 @@ export async function listItems(
 	st: BwState,
 	session: string,
 	signal?: AbortSignal,
-	opts: { fresh?: boolean; sync?: boolean } = {},
+	opts: { fresh?: boolean; sync?: boolean; auth?: SettingsAuth } = {},
 ): Promise<LiteItem[]> {
-	const assertCurrent = sessionGuard(st, session, signal);
+	const assertCurrent = sessionGuard(st, session, signal, opts.auth);
 	assertCurrent();
 	if (opts.sync) {
 		await runBw(["sync"], { session, signal });
@@ -563,17 +577,17 @@ function itemScore(item: LiteItem, query: string): number {
  * Asking the user only needs the name and username; the entry's fields are
  * fetched by id in secretOf(), after the user has agreed.
  */
-export async function resolveItem(st: BwState, session: string, ref: string, signal?: AbortSignal): Promise<LiteItem> {
+export async function resolveItem(st: BwState, session: string, ref: string, signal?: AbortSignal, auth?: SettingsAuth): Promise<LiteItem> {
 	if (UUID_RE.test(ref)) {
-		let items = await listItems(st, session, signal);
+		let items = await listItems(st, session, signal, { auth });
 		// An item created after the cache was filled is missing from it: look once more.
-		if (!items.some((i) => i.id === ref)) items = await listItems(st, session, signal, { fresh: true });
+		if (!items.some((i) => i.id === ref)) items = await listItems(st, session, signal, { fresh: true, auth });
 		const byId = items.find((i) => i.id === ref);
 		if (byId) return byId;
 		throw new Error(`No Bitwarden item with id ${ref}. Use bw_list to browse item ids.`);
 	}
 
-	const items = await listItems(st, session, signal, { fresh: true });
+	const items = await listItems(st, session, signal, { fresh: true, auth });
 	const query = ref.trim().toLowerCase();
 	if (!query) throw new Error("Item reference is empty; pass an item name or id.");
 	const exact = items.filter((i) => i.name.toLowerCase() === query);
@@ -1141,7 +1155,7 @@ function startAutoLock(st: BwState, host: BwHost): void {
 	void extensionConfig()
 		.then(({ autoLockMinutes }) => {
 			st.autoLockStarting = false;
-			if (st.lockTimer) return;
+			if (st.lockTimer || !st.key) return;
 			const autoLockMs = autoLockMinutes > 0 ? autoLockMinutes * 60_000 : 0;
 			if (!autoLockMs) return;
 			const tick = () => {
@@ -1165,42 +1179,80 @@ async function syncIfDue(key: string, lastSync: string | undefined, signal?: Abo
 	});
 }
 
+function requestSignal(signal?: AbortSignal, auth?: SettingsAuth): AbortSignal | undefined {
+	if (!auth?.signal || auth.signal === signal) return signal;
+	return signal ? AbortSignal.any([signal, auth.signal]) : auth.signal;
+}
+
+function isCurrent({ signal, auth }: UnlockWaiter): boolean {
+	return !signal?.aborted && (!auth || auth.current());
+}
+
 export async function ensureUnlocked(st: BwState, host: BwHost, signal?: AbortSignal, auth?: SettingsAuth): Promise<string> {
+	const waiter = { signal: requestSignal(signal, auth), auth };
+	if (!isCurrent(waiter)) throw new Error("Cancelled: vault session changed.");
 	touchActivity(st);
-	// Every audit line of this binding names the session or subagent that asked.
 	st.sessionLabel = host.sessionLabel;
-	if (signal?.aborted) throw new Error("Cancelled.");
 	if (st.key && Date.now() - st.verifiedAt < 30_000) return st.key;
-	const epoch = st.epoch;
+
+	// Share verification as well as the prompt. Each request owns its own
+	// cancellation and authority, including the one that opened the dialog.
+	if (!st.inFlight) {
+		const controller = new AbortController();
+		const waiters = new Set<UnlockWaiter>();
+		const result = Promise.resolve().then(() => refreshSession(st, host, controller.signal, waiters))
+			.finally(() => {
+				if (st.inFlight?.controller === controller) st.inFlight = undefined;
+			});
+		st.inFlight = { controller, waiters, result };
+	}
+	const attempt = st.inFlight;
+	attempt.waiters.add(waiter);
+	try {
+		const stop = attempt.controller.signal;
+		const result = await untilAborted(attempt.result, waiter.signal ? AbortSignal.any([stop, waiter.signal]) : stop);
+		if (!result) throw new Error("Cancelled.");
+		if (!isCurrent(waiter) || result.epoch !== st.epoch || result.key !== st.key) {
+			throw new Error("Cancelled: Bitwarden session changed.");
+		}
+		return result.key;
+	} finally {
+		attempt.waiters.delete(waiter);
+		if (!attempt.waiters.size && st.inFlight === attempt) {
+			st.inFlight = undefined;
+			attempt.controller.abort();
+		}
+	}
+}
+
+async function refreshSession(st: BwState, host: BwHost, signal: AbortSignal, waiters: Set<UnlockWaiter>) {
+	let epoch = st.epoch;
+	// Select a live caller anew at each CLI boundary. A cancelled request
+	// cannot lend its local vault credentials to a remaining waiter.
+	const activeAuth = () => {
+		if (epoch === st.epoch && !signal.aborted) {
+			for (const waiter of waiters) if (isCurrent(waiter)) return waiter.auth;
+		}
+		throw new Error("Cancelled: vault session changed.");
+	};
+	activeAuth();
 	if (st.key) {
 		const key = st.key;
-		const assertCurrent = sessionGuard(st, key, signal);
-		try {
-			const status = await bwStatus(key, signal);
-			assertCurrent();
-			if (status?.status === "unlocked") {
-				st.verifiedAt = Date.now();
-				return key;
-			}
-		} catch {
-			if (signal?.aborted) throw new Error("Cancelled.");
-			/* stale session key */
+		const status = await bwStatus(key, signal).catch(() => undefined);
+		activeAuth();
+		if (status?.status === "unlocked") {
+			st.verifiedAt = Date.now();
+			return { key, epoch };
 		}
-		assertCurrent();
-		st.key = undefined;
-		st.verifiedAt = 0;
-		releaseSessionKey();
+		// Invalidate outstanding approvals without cancelling the refresh itself.
+		dropLocalSession(st);
+		epoch = st.epoch;
+		await Promise.all([host.onLock?.(), auditEvent("lock", "reason=stale", st.sessionLabel)]);
+		activeAuth();
 	}
-	if (st.inFlight) {
-		const key = await st.inFlight;
-		if (epoch !== st.epoch || st.key !== key || signal?.aborted) throw new Error("Cancelled: Bitwarden session changed.");
-		// The shared attempt answers every waiter; the local vault session a
-		// waiter arrived with may be gone by the time it resolves.
-		if (auth && !auth.current()) throw new Error("cancelled: vault session changed");
-		return key;
-	}
-
-	const pending = (async () => {
+	const key = await settingsCli().withBitwardenLock(async () => {
+		// Read only after acquiring the lock: a previous host may just have
+		// saved a key while this request waited.
 		// A live sealed key can be read without opening the local vault. The
 		// CLI checks expiry and removes the file when persistence is disabled.
 		// Whenever it is not used, the audit says why before the window opens:
@@ -1210,16 +1262,29 @@ export async function ensureUnlocked(st: BwState, host: BwHost, signal?: AbortSi
 		let stage = "get";
 		let missed = "no-saved-key";
 		try {
-			const saved = await settingsCli().json<{ key: string }>(
-				["bw-session", "get", ...(auth?.token ? ["--token", auth.token] : [])],
-				{ signal, password: auth?.password, current: auth?.current },
-			);
+			// If the caller supplying local credentials leaves during the read,
+			// retry with a live caller before falling back to another dialog.
+			let saved: { key: string } | undefined;
+			for (;;) {
+				const auth = activeAuth();
+				try {
+					saved = await settingsCli().json<{ key: string }>(
+						["bw-session", "get", ...(auth?.token ? ["--token", auth.token] : [])],
+						{ signal, password: auth?.password, current: auth?.current },
+					);
+					break;
+				} catch (error) {
+					if (!auth || auth.current() || activeAuth() === auth) throw error;
+				}
+			}
+			activeAuth();
 			if (saved?.key) {
 				stage = "verify";
 				const verify = await bwStatus(saved.key, signal);
-				if (verify?.status === "unlocked" && epoch === st.epoch && !signal?.aborted && (!auth || auth.current())) {
+				activeAuth();
+				if (verify?.status === "unlocked") {
 					await syncIfDue(saved.key, verify.lastSync, signal);
-					if (epoch !== st.epoch || signal?.aborted || (auth && !auth.current())) throw new Error("Cancelled.");
+					activeAuth();
 					st.key = saved.key;
 					st.verifiedAt = Date.now();
 					acquireSessionKey();
@@ -1231,18 +1296,21 @@ export async function ensureUnlocked(st: BwState, host: BwHost, signal?: AbortSi
 		} catch (error) {
 			// "No saved key" and "your local-vault session is gone" are the same
 			// CLI error here; only the first may fall through to the password.
-			if (auth && !auth.current()) throw error;
+			activeAuth();
 			/* absent or expired: fall through to the password */
 			missed = stage === "get" ? `get-failed exit=${error instanceof CliError ? error.code : "?"}` : "verify-failed";
 		}
-		if (epoch !== st.epoch || signal?.aborted || (auth && !auth.current())) throw new Error("Cancelled.");
+		activeAuth();
 		await auditEvent("unlock", `sealed-key-miss ${missed}`, st.sessionLabel);
 
 		const status = await bwStatus(undefined, signal); // no session env
 		if (status?.status === "unauthenticated") throw new Error(BW_LOGIN_HINT);
 
+		activeAuth();
 		const pw = await host.askMasterPassword(signal);
+		activeAuth();
 		const bw = await resolveBw();
+		activeAuth();
 		const r = await exec(bw.program, [...bw.pre, "unlock", "--passwordenv", "BW_MASTER_PASSWORD", "--raw"], {
 			env: { BW_MASTER_PASSWORD: pw },
 			timeout: 60_000,
@@ -1257,37 +1325,34 @@ export async function ensureUnlocked(st: BwState, host: BwHost, signal?: AbortSi
 		const verify = await bwStatus(key, signal);
 		if (verify?.status !== "unlocked") throw new Error("Unlock failed: session key not accepted.");
 		await syncIfDue(key, verify.lastSync ?? status?.lastSync, signal);
-		// /bw lock, a session switch, or a local-vault lock ran while the password window was open.
-		if (epoch !== st.epoch || signal?.aborted || (auth && !auth.current())) throw new Error("Cancelled.");
-		st.key = key;
-		st.verifiedAt = Date.now();
-		acquireSessionKey();
-		startAutoLock(st, host);
-		if ((!auth || auth.current()) && epoch === st.epoch) {
+		let saved = false;
+		try {
+			const auth = activeAuth();
 			// Provider keys are machine-wide (`never` or `time`), so keep the key
 			// where the CLI can hand it back; the file's expiry comes from the
 			// bitwarden.hours policy.
 			await settingsCli().run(
 				["bw-session", "put", ...(auth?.token ? ["--token", auth.token] : [])],
-				{ stdin: key, signal, password: auth?.password, current: auth?.current },
-			).catch(() => undefined);
+				{ stdin: key, signal, write: true, password: auth?.password, current: auth?.current },
+			);
+			saved = true;
+		} catch (error) {
+			activeAuth();
+			await auditEvent("unlock", `save-failed exit=${error instanceof CliError ? error.code : "?"}`, st.sessionLabel);
+			host.warn?.(tr("Bitwarden unlocked for this session only. Saving the session key failed.",
+				"Bitwarden 已解锁，但会话密钥保存失败。下次可能需要再次输入主密码。"));
 		}
-		await auditEvent("unlock", "ok", st.sessionLabel);
+		activeAuth();
+		st.key = key;
+		st.verifiedAt = Date.now();
+		acquireSessionKey();
+		startAutoLock(st, host);
+		if (saved) await auditEvent("unlock", "ok", st.sessionLabel);
 		if (epoch !== st.epoch || st.key !== key || signal?.aborted) throw new Error("Cancelled: Bitwarden session changed.");
 		return key;
-	})();
-	st.inFlight = pending;
-	// Only clear the slot if it still belongs to this attempt: a lock followed
-	// by a new unlock must not have its promise erased by the old one.
-	void pending.then(
-		() => {
-			if (st.inFlight === pending) st.inFlight = undefined;
-		},
-		() => {
-			if (st.inFlight === pending) st.inFlight = undefined;
-		},
-	);
-	return pending;
+	}, signal);
+	activeAuth();
+	return { key, epoch };
 }
 
 /** What a lock takes with it, beyond this binding's own copy of the session key. */
@@ -1302,35 +1367,53 @@ export interface LockOptions {
 	explicit?: boolean;
 }
 
-/** Drop this binding's session key and injected variables, and the clipboard. */
-export async function lock(st: BwState, reason: string, host?: BwHost, opts: LockOptions = {}): Promise<void> {
+function dropLocalSession(st: BwState): boolean {
 	const hadSession = !!st.key;
-	if (opts.explicit) void settingsCli().run(["bw-session", "clear"]).catch(() => undefined);
 	st.epoch++;
 	st.key = undefined;
 	st.verifiedAt = 0;
 	st.cache = undefined;
 	st.injected.clear();
-	// An unlock that was waiting for its password window must not be reused;
-	// its epoch check already discards the result, and the next call asks again.
+	st.lockTimer?.clear?.();
+	st.lockTimer = undefined;
+	return hadSession && releaseSessionKey();
+}
+
+/** Drop this binding's session key and injected variables, and the clipboard. */
+export async function lock(st: BwState, reason: string, host?: BwHost, opts: LockOptions = {}): Promise<void> {
+	const hadSession = !!st.key;
+	const lastLocalKey = dropLocalSession(st);
+	const attempt = st.inFlight;
 	st.inFlight = undefined;
-	// From here on nothing of this binding's is to be kept: a copy still in
-	// flight, or a value in the clipboard, is the host's to clear.
-	await host?.onLock?.();
-	if (st.lockTimer) {
-		st.lockTimer.clear?.();
-		st.lockTimer = undefined;
-	}
-	if (hadSession) {
-		await auditEvent("lock", `reason=${reason}`, st.sessionLabel);
-		if (!releaseSessionKey()) return; // another binding still uses its own key
+	attempt?.controller.abort();
+	// Queue the clear before yielding to clipboard cleanup or a new unlock.
+	const clearing = opts.explicit ? settingsCli().withBitwardenLock(async () => {
+		let failed = false;
 		try {
-			const bw = await resolveBw();
-			await exec(bw.program, [...bw.pre, "lock", "--nointeraction"], { timeout: 15_000 });
+			await settingsCli().run(["bw-session", "clear"]);
 		} catch {
-			/* best-effort; dropping our session key is what matters */
+			failed = true;
+			await auditEvent("lock", "clear-failed", st.sessionLabel);
 		}
-	}
+		if ((lastLocalKey || st.retryCliLock) && liveSessionKeys === 0) {
+			try {
+				const bw = await resolveBw();
+				const result = await exec(bw.program, [...bw.pre, "lock", "--nointeraction"], { timeout: 15_000 });
+				if (result.code !== 0) throw new Error("bw lock failed");
+				st.retryCliLock = false;
+			} catch {
+				failed = true;
+				st.retryCliLock = true;
+				await auditEvent("lock", "bw-lock-failed", st.sessionLabel);
+			}
+		}
+		if (failed) throw new Error("Bitwarden lock incomplete");
+	}) : undefined;
+	await Promise.all([
+		host?.onLock?.(),
+		hadSession ? auditEvent("lock", `reason=${reason}`, st.sessionLabel) : undefined,
+		clearing,
+	]);
 }
 
 /**
@@ -1380,8 +1463,11 @@ export async function queryBitwarden(
 	signal?: AbortSignal,
 	auth?: SettingsAuth,
 ): Promise<BitwardenMeta[]> {
+	signal = requestSignal(signal, auth);
 	const session = await ensureUnlocked(st, host, signal, auth);
-	let items = await listItems(st, session, signal, { fresh: true });
+	const assertCurrent = sessionGuard(st, session, signal, auth);
+	let items = await listItems(st, session, signal, { fresh: true, auth });
+	assertCurrent();
 	const query = (search ?? "").trim().toLowerCase();
 	if (query) {
 		items = items.filter((item) => `${item.name}\n${item.username}\n${item.uris.join("\n")}`.toLowerCase().includes(query));
@@ -1401,8 +1487,10 @@ export async function pullBitwardenItems(
 	signal?: AbortSignal,
 	auth?: SettingsAuth,
 ): Promise<Draft[]> {
+	signal = requestSignal(signal, auth);
 	const session = await ensureUnlocked(st, host, signal, auth);
-	const assertCurrent = sessionGuard(st, session, signal);
+	const assertCurrent = sessionGuard(st, session, signal, auth);
+	assertCurrent();
 	const raw: unknown = await runBwJson(["list", "items"], session, signal);
 	assertCurrent();
 	return filterItems(bitwardenItems(raw), search);
@@ -1423,12 +1511,15 @@ export async function lookupBitwardenItem(
 	signal?: AbortSignal,
 	auth?: SettingsAuth,
 ): Promise<BitwardenHit | undefined> {
+	signal = requestSignal(signal, auth);
 	const session = await ensureUnlocked(st, host, signal, auth);
-	const assertCurrent = sessionGuard(st, session, signal);
+	const assertCurrent = sessionGuard(st, session, signal, auth);
+	assertCurrent();
 	let item: LiteItem;
 	try {
-		item = await resolveItem(st, session, ref, signal);
+		item = await resolveItem(st, session, ref, signal, auth);
 	} catch (e) {
+		assertCurrent();
 		if (e instanceof Error && /^No Bitwarden item matches/.test(e.message)) return undefined;
 		throw e;
 	}

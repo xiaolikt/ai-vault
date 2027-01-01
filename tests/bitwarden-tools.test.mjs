@@ -47,6 +47,25 @@ test("one binding's lock does not destroy another binding's Bitwarden key", asyn
 	answers.master(dir);
 });
 
+test("/bw lock reports a failed CLI lock and retries it without an in-memory key", async () => {
+	const b = bind(ompVault, true);
+	const ctx = makeCtx();
+	await b.tool("bw_list", {}, ctx.ctx);
+	const command = b.commands.get("bw");
+	const failure = join(dir, "fail-lock");
+	writeFileSync(failure, "1");
+	try {
+		await command.handler("lock", ctx.ctx);
+		assert.equal(ctx.last().type, "error");
+		assert.match(bwAudit(), /bw-lock-failed/);
+	} finally {
+		rmSync(failure);
+	}
+	await command.handler("lock", ctx.ctx);
+	assert.equal(ctx.last().type, "info");
+	assert.ok(existsSync(join(dir, "locked")));
+});
+
 test("/bw subcommands are case-insensitive", async () => {
 	const b = bind(ompVault, true);
 	answers.master(dir, "testmaster");

@@ -5,12 +5,10 @@
  * ==============
  * - Master password: asked in a desktop window, or the host's input dialog
  *   when no window can open (prompt.ts). Lives in memory only for the duration
- *   of one `bw unlock` call, passed via env var (never argv). The session key
- *   (BW_SESSION) stays in this process's memory: never on disk, never in the
- *   bash environment, never in logs or results.
- * - One unlock per session or subagent: omp rebinds the extension for each, and
- *   every binding owns its session key. A subagent or a second session cannot
- *   use an unlock that is not its own.
+ *   of one `bw unlock` call, passed via env var (never argv). The CLI seals
+ *   the session key for reuse across bindings under the configured policy.
+ *   BW_SESSION is passed only to bw, never to bash, logs or tool results.
+ * - Each binding owns its in-memory copy, cache and injected variables.
  * - bw_inject (pi only): fetches a secret and injects it as an env var into
  *   this binding's bash tool (createBashTool's spawnHook). The model never
  *   sees the value. A tool_result scrubber replaces every active secret
@@ -32,8 +30,8 @@
  * - Auto-lock: configurable idle timeout (config.json, default: session-lifetime,
  *   i.e. unlock once per session); always on /bw lock and when the session is
  *   left (/new, /fork, exit; a /resume keeps it when keepOnResume is set).
- *   `bw lock` is global, so it runs only when the last binding releases its
- *   key; one session's lock cannot invalidate another session's unlock.
+ *   `bw lock` is global, so it runs only on explicit /bw lock when no
+ *   other binding in this process holds a key.
  * - Audit log: ~/.bw/pi-extension/audit.log (timestamps, session/subagent
  *   labels, item names, env var names, allow/deny — never secret values;
  *   rotated at 1 MiB).
@@ -154,6 +152,7 @@ process.once("exit", () => {
 export function bitwardenHost(ctx: ExtensionContext | undefined): BwHost {
 	return {
 		askMasterPassword: (signal) => askMasterPassword(ctx, signal),
+		warn: (message) => ctx?.ui.notify(message, "warning"),
 		confirm: (title, message, signal) => confirmWindow(ctx, title, message, signal),
 		sessionLabel: sessionLabel(ctx),
 		setInterval: (tick, ms) => {
@@ -162,6 +161,7 @@ export function bitwardenHost(ctx: ExtensionContext | undefined): BwHost {
 			return (host?.setInterval ? host.setInterval(tick, ms) : setInterval(tick, ms)) as unknown as ReturnType<BwHost["setInterval"]>;
 		},
 		onLock: async () => {
+			safeStatus(ctx, undefined);
 			// From here on the clipboard is not ours to keep: a copy still in
 			// flight must clear again when it lands (see copyToClipboard).
 			clipboardDrops++;
@@ -875,8 +875,13 @@ export function registerBitwarden(pi: ExtensionAPI, st: BwState, ompHost: boolea
 			const parts = (args ?? "status").trim().split(/\s+/);
 			const sub = (parts[0] || "status").toLowerCase();
 			if (sub === "lock") {
-				await lockBitwardenCore(st, "user", bitwardenHost(ctx), { explicit: true });
-				safeStatus(ctx, undefined);
+				try {
+					await lockBitwardenCore(st, "user", bitwardenHost(ctx), { explicit: true });
+				} catch {
+					ctx.ui.notify(tr("Local state cleared. Bitwarden lock incomplete. Retry /bw lock and check /bw status.",
+						"已清除当前会话的内存数据，但 Bitwarden 锁定未完成。请重试 /bw lock 并检查 /bw status。"), "error");
+					return;
+				}
 				ctx.ui.notify("Bitwarden: locked (session key, its sealed copy + injected env dropped)", "info");
 				return;
 			}

@@ -572,7 +572,13 @@ in a window; after that each call only needs "allow" in the confirm window.
   the reference the model gave.
 - `/bw lock` drops the current binding's session key and the sealed copy, so
   the next call asks for the master password again; a global `bw lock` runs
-  only when the last binding in the process releases its key.
+  only if this command releases the last key in this process. That global
+  lock can invalidate keys in other processes using the same CLI profile.
+- Hosts sharing a store serialize Bitwarden unlocks. Each waiter checks the
+  saved key before prompting. An explicit lock waits for outstanding saves
+  before clearing the key. A failed save leaves the current session usable
+  and shows a warning. Retry an incomplete lock with `/bw lock`. The audit
+  records `save-failed`, `clear-failed` or `bw-lock-failed`.
 - A session that ends (`/new`, `/fork`, a subagent finishing, quitting) or sits
   idle past `extension.autoLockMinutes` locks its own binding only. The sealed
   key belongs to the machine, so it stays for the next session: `time` expires

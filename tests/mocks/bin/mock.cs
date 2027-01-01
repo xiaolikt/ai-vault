@@ -236,6 +236,7 @@ internal static class Mock
         }
         if (command == "lock --nointeraction")
         {
+            if (Has(Path.Combine(dir, "fail-lock"))) return 1;
             File.WriteAllText(locked, "");
             return 0;
         }

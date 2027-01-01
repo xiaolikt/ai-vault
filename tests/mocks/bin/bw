@@ -122,7 +122,9 @@ case "$args" in
 	"get item eeee5555-5555-4555-8555-555555555555 --nointeraction")
 		if bw_store_deleted "eeee5555-5555-4555-8555-555555555555"; then echo "Not found." >&2; exit 1; fi
 		echo '{"object":"item","id":"eeee5555-5555-4555-8555-555555555555","organizationId":null,"folderId":"folder-1","type":1,"name":"LinkedLogin","notes":null,"favorite":true,"reprompt":0,"fields":[{"name":"API_KEY","value":"hf_sk-abc987xyz456","type":1,"linkedId":null}],"login":{"username":"alice","password":"changed-in-bitwarden","passwordRevisionDate":"2026-01-01T00:00:00Z","totp":null,"uris":[{"uri":"https://test.example.com","match":1}]}}' ;;
-	"lock --nointeraction") touch "$MOCK_DIR/locked"; exit 0 ;;
+	"lock --nointeraction")
+		[[ -f "$MOCK_DIR/fail-lock" ]] && exit 1
+		touch "$MOCK_DIR/locked"; exit 0 ;;
 	"get item "*" --nointeraction")
 		id="${args#get item }"; id="${id% --nointeraction}"
 		if item="$(bw_store_get "$id")"; then printf '%s\n' "$item"; else echo "Not found." >&2; exit 1; fi ;;
