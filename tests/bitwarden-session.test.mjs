@@ -418,3 +418,60 @@ test("a remaining caller retries the sealed read if its original authorization e
 	assert.equal(gets, 2);
 	await lock(st, "session-quit", host);
 });
+
+test("native Bitwarden guard shares the old lock and cancels a waiting host on EOF", { timeout: 15000 }, async () => {
+	const { once } = await import("node:events");
+	const bin = process.env.AI_VAULT_BIN;
+	const legacyDir = join(process.env.AI_VAULT_DIR, ".bw-coordination");
+	const legacy = spawn(bin, ["prompt-lock"], { env: { ...process.env, AI_VAULT_DIR: legacyDir } });
+	try {
+		const ready = once(legacy.stdout, "data");
+		assert.match(String((await ready)[0]), /^ready\r?\n$/);
+		const waiter = spawn(bin, ["bw-session-lock"]);
+		let output = "";
+		waiter.stdout.on("data", chunk => { output += chunk; });
+		const done = once(waiter, "close");
+		waiter.stdin.end();
+		assert.equal((await done)[0], 0);
+		assert.equal(output, "");
+	} finally {
+		const closed = once(legacy, "close");
+		legacy.stdin.end();
+		await closed;
+	}
+});
+
+test("cancellation during a write keeps the native guard until completion", { timeout: 15000 }, async () => {
+	const probe = (dir) => spawnSync(process.env.AI_VAULT_BIN, ["prompt-lock"], {
+		env: { ...process.env, AI_VAULT_DIR: dir }, input: "", timeout: 3000,
+	}).status;
+	const dir = process.env.AI_VAULT_DIR;
+	const legacyDir = join(dir, ".bw-coordination");
+	const controller = new AbortController();
+	const result = await settingsCli().withBitwardenLock(async () => {
+		controller.abort();
+		assert.equal(probe(dir), 0, "the local vault prompt stays independent");
+		assert.equal(probe(legacyDir), 1, "legacy hosts cannot race a pending write");
+		return "saved";
+	}, controller.signal);
+	assert.equal(result, "saved");
+	assert.equal(probe(legacyDir), 0);
+});
+
+test("a second SDK host can cancel while the first still holds the Bitwarden guard", { timeout: 10000 }, async () => {
+	const { VaultCli } = await import("@xiaolikt/ai-vault-sdk/cli");
+	const peer = new VaultCli();
+	let ran = false;
+	await settingsCli().withBitwardenLock(async () => {
+		const controller = new AbortController();
+		const pending = peer.withBitwardenLock(async () => { ran = true; }, controller.signal);
+		const timer = setTimeout(() => controller.abort(), 150);
+		try {
+			await assert.rejects(pending, { name: "AbortError" });
+		} finally {
+			clearTimeout(timer);
+		}
+	});
+	assert.equal(ran, false);
+	assert.equal(await peer.withBitwardenLock(async () => "ok"), "ok");
+});

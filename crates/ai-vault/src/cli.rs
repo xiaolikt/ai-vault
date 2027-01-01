@@ -127,6 +127,9 @@ enum Cmd {
     /// While a host opens a password window, hold the store's prompt lock until stdin closes.
     #[command(hide = true)]
     PromptLock,
+    /// Serialize Bitwarden session operations until the host closes stdin.
+    #[command(hide = true)]
+    BwSessionLock,
     /// A host's native password dialog, cancelled by EOF on stdin. Never unlocks.
     #[command(hide = true)]
     PromptPassword {
@@ -378,6 +381,7 @@ fn dispatch(cmd: Cmd, paths: &Paths, json: bool) -> Outcome {
         }
         Cmd::Status { token, requester } => status(paths, &out, token, requester.as_deref()),
         Cmd::PromptLock => hold_prompt_lock(paths, &out),
+        Cmd::BwSessionLock => hold_bw_session_lock(paths, &out),
         Cmd::PromptPassword { every, init } => prompt_password(paths, &out, every, init),
         Cmd::Lock { token, all } => lock(paths, &out, token, all),
         Cmd::List { token } => list(paths, &out, token),
@@ -550,6 +554,47 @@ fn acquire_prompt_lock(paths: &Paths) -> Result<session::PromptLock, Fault> {
             .into(),
         )
     })
+}
+
+/// Race the blocking OS lock against the host disconnecting. This command is a
+/// dedicated process, so returning on EOF or timeout also stops a blocked worker.
+fn hold_bw_session_lock(paths: &Paths, out: &Out) -> Outcome {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    enum Event {
+        Lock(Result<session::PromptLock, String>),
+        Closed(io::Result<u64>),
+    }
+    let paths = Paths { dir: paths.dir.clone() };
+    let (tx, events) = mpsc::channel();
+    let control = tx.clone();
+    std::thread::spawn(move || {
+        let result = io::copy(&mut io::stdin().lock(), &mut io::sink());
+        let _ = control.send(Event::Closed(result));
+    });
+    std::thread::spawn(move || {
+        let _ = tx.send(Event::Lock(session::PromptLock::bitwarden(&paths)));
+    });
+    let mut guard = None;
+    loop {
+        let event = if guard.is_some() {
+            events.recv().map_err(|_| Fault::Error("lost Bitwarden lock control pipe".into()))?
+        } else {
+            events
+                .recv_timeout(Duration::from_secs(180))
+                .map_err(|_| Fault::Error("cannot acquire Bitwarden session lock within 180 seconds".into()))?
+        };
+        match event {
+            Event::Lock(result) => {
+                guard = Some(result?);
+                out.value(json!({ "ok": true }), || "ready".into());
+            }
+            Event::Closed(result) => {
+                return result.map(|_| ()).map_err(|e| Fault::Error(format!("cannot read stdin: {e}")));
+            }
+        }
+    }
 }
 
 fn hold_prompt_lock(paths: &Paths, out: &Out) -> Outcome {

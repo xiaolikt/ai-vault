@@ -524,8 +524,7 @@ pub struct PromptLock {
 }
 
 impl PromptLock {
-    /// `Ok(None)` when somebody else holds it: there is already a window.
-    pub fn try_acquire(paths: &Paths) -> Result<Option<Self>, String> {
+    fn open(paths: &Paths) -> Result<fs::File, String> {
         ensure_session_dir(paths)?;
         let path = paths.dir.join("prompt.lock");
         let file = fs::OpenOptions::new()
@@ -536,6 +535,21 @@ impl PromptLock {
             .open(&path)
             .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
         crate::perms::restrict_file(&path);
+        Ok(file)
+    }
+
+    /// Match older hosts' prompt-lock namespace. Never proceed without a real
+    /// lock when coordinating writes to the shared Bitwarden session.
+    pub fn bitwarden(paths: &Paths) -> Result<Self, String> {
+        let file = Self::open(&Paths { dir: paths.dir.join(".bw-coordination") })?;
+        <fs::File as fs4::fs_std::FileExt>::lock_exclusive(&file)
+            .map_err(|e| format!("cannot lock Bitwarden session: {e}"))?;
+        Ok(Self { file })
+    }
+
+    /// `Ok(None)` when somebody else holds it: there is already a window.
+    pub fn try_acquire(paths: &Paths) -> Result<Option<Self>, String> {
+        let file = Self::open(paths)?;
         match <fs::File as fs4::fs_std::FileExt>::try_lock_exclusive(&file) {
             Ok(true) => Ok(Some(PromptLock { file })),
             Ok(false) => Ok(None),

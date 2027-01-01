@@ -409,7 +409,7 @@ export class VaultCli {
 			// The child may exit before it reads stdin, including on abort.
 			child.stdin.on("error", () => undefined);
 			const onAbort = () => {
-				if (cancelOnEof) child.stdin.end();
+				if (cancelOnEof && !prompt) child.stdin.end();
 				else if (!opts.write) child.kill("SIGKILL");
 			};
 			opts.signal?.addEventListener("abort", onAbort, { once: true });
@@ -495,6 +495,28 @@ export class VaultCli {
 	}
 
 	private async runBitwardenLocked<T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+		signal?.throwIfAborted();
+		if (!this.available) return work();
+		let started = false;
+		let value!: T;
+		try {
+			// Close stdin while queued on cancellation. Once ready, hold the lock
+			// until work settles, including any write already dispatched.
+			await this.invoke(["bw-session-lock"], { signal, write: true }, async () => {
+				started = true;
+				signal?.throwIfAborted();
+				value = await work();
+			}, true);
+			if (!started) {
+				signal?.throwIfAborted();
+				throw new Error("Bitwarden lock was not acquired");
+			}
+			return value;
+		} catch (error) {
+			if (started || !unsupported(error, "unrecognized subcommand", "bw-session-lock")) throw error;
+		}
+
+		// CLI 0.25.0 and earlier only expose the nonblocking prompt lock.
 		const env = { AI_VAULT_DIR: join(storeDir(), ".bw-coordination") };
 		const deadline = Date.now() + 180_000;
 		for (let wait = 50; ; wait = Math.min(500, wait * 2)) {
