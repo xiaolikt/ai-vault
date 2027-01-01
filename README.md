@@ -753,6 +753,17 @@ may *use* passwords but cannot *get around you* to take them.
 
 ## Developing
 
+Run `npm install` in the repository root to link and build the SDK workspace.
+After changing `packages/sdk/src`, run `npm run build:sdk`. Both adapters
+consume the compiled `@xiaolikt/ai-vault-sdk` package. Release the SDK first,
+then update the dependencies and versions of both adapters. The CLI and
+platform packages have their own release cycle.
+
+With Bun installed and a sibling `opencode-ai-vault` checkout with dependencies
+installed, run `npm run test:hosts`. It installs the three packed npm packages in
+a temporary directory and checks that switching between OpenCode and pi
+requires only one mock Bitwarden prompt.
+
 ```bash
 cargo test                  # Rust unit tests (store, crypto format, import mapping)
 npm test                    # builds the CLI, then runs the extension tests (real CLI + mock zenity/ente)
@@ -775,8 +786,8 @@ Layout:
 crates/ai-vault/src/   main.rs cli.rs crypto.rs store.rs session.rs sealed.rs dialog.rs import.rs audit.rs paths.rs perms.rs config.rs
 bin/ai-vault.cjs       npm entry: find the platform package, forward argv/stdio/exit code
 scripts/stage-npm.sh   turn a release binary into an npm platform package
-packages/pi-ai-vault/  the npm package pi-ai-vault: src/ = index.ts (tools/commands) cli.ts (CLI client)
-                       settings.ts ente.ts bitwarden.ts prompt.ts host.ts import-map.ts scrub.ts
+packages/sdk/          shared sessions, approvals, Bitwarden, Ente, clipboard, Browse and output scrubbing
+packages/pi-ai-vault/  pi and omp tools, commands, UI and lifecycle hooks
 test/cli.sh            binary-level integration tests
 test/npm.sh            npm pack/install/forwarding tests
 test/json-contract.sh 每型

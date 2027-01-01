@@ -10,8 +10,8 @@ import { answers, bind, cleanUpOnExit, makeCtx, passwordPrompts, setSetting, tex
 // a throwaway store, plus the mock `bw` and zenity.
 const dir = useMocks();
 const { default: aiVault } = await import("../packages/pi-ai-vault/src/index.ts");
-const { ensureUnlocked, lock, newBwState, pullBitwardenItems, queryBitwarden, lookupBitwardenItem } = await import("../packages/pi-ai-vault/src/bw-core.ts");
-const { settingsCli } = await import("../packages/pi-ai-vault/src/settings.ts");
+const { ensureUnlocked, lock, newBwState, pullBitwardenItems, queryBitwarden, lookupBitwardenItem } = await import("@xiaolikt/ai-vault-sdk/bw-core");
+const { settingsCli } = await import("@xiaolikt/ai-vault-sdk/settings");
 cleanUpOnExit(dir);
 
 const PW = "correct horse battery";
@@ -231,7 +231,7 @@ test("an explicit lock finishes after a pending save and leaves no reusable key"
 test("a second process waits for the first password prompt, then reuses its key", { timeout: 30000 }, async () => {
 	await settingsCli().run(["bw-session", "clear"]);
 	const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
-		import { ensureUnlocked, newBwState } from "${new URL("../packages/pi-ai-vault/src/bw-core.ts", import.meta.url)}";
+		import { ensureUnlocked, newBwState } from "@xiaolikt/ai-vault-sdk/bw-core";
 		await ensureUnlocked(newBwState(), {
 			async askMasterPassword() {
 				process.stdout.write("prompting\\n");

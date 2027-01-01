@@ -51,7 +51,7 @@ after(() => {
 	watchdog.unref();
 });
 
-const { npmShimLaunch, resolveDialog } = await import("../packages/pi-ai-vault/src/cli.ts");
+const { npmShimLaunch, resolveDialog } = await import("@xiaolikt/ai-vault-sdk/cli");
 
 /** npm's `.cmd` wrapper, byte for byte in the parts that matter. */
 function cmdShim(target) {
@@ -269,7 +269,8 @@ test("Windows: AI_VAULT_BIN pointing at a wrapper is unwrapped too; at nothing, 
 // ---------------------------------------------------------------- the Bitwarden half, with the real machine
 
 const mocks = useMocks();
-const { clipboardBackend, killTree, resolveBash, resolveBw } = await import("../packages/pi-ai-vault/src/bitwarden.ts");
+const { clipboardBackend } = await import("@xiaolikt/ai-vault-sdk/clipboard");
+const { killTree, resolveBash, resolveBw } = await import("@xiaolikt/ai-vault-sdk/bw-core");
 cleanUpOnExit(mocks);
 
 test("Windows: npm's bw.cmd is found and started through Node", windowsOnly, async (t) => {
@@ -646,7 +647,7 @@ test("Windows: the extension's own prompts open the CLI's dialog program; the ho
 		process.env.AI_VAULT_DIALOG = double.exe;
 		const request = join(double.dir, "request.json");
 		process.env.AV_REQ = request;
-		const { confirmWindow, promptSecret, promptText } = await import("../packages/pi-ai-vault/src/prompt.ts");
+		const { confirmWindow, promptSecret, promptText } = await import("@xiaolikt/ai-vault-sdk/prompt");
 		const asked = () => JSON.parse(readFileSync(request, "utf8"));
 		const calls = [];
 
@@ -707,7 +708,7 @@ test("Windows: a prompt cancelled while its window is open takes the window down
 		const request = join(double.dir, "request.json");
 		process.env.AV_REQ = request;
 		process.env.AV_MODE = "wait";
-		const { promptSecret } = await import("../packages/pi-ai-vault/src/prompt.ts");
+		const { promptSecret } = await import("@xiaolikt/ai-vault-sdk/prompt");
 		const pending = promptSecret(tuiHost([]), "Bitwarden · master password", "unlock the Bitwarden vault", controller.signal);
 		assert.ok(await until(() => existsSync(request)), "the window program was started and asked");
 		await sleep(500); // the window is up by now

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { confirmWindow, promptSecret, promptText } from "../packages/pi-ai-vault/src/prompt.ts";
+import { confirmWindow, promptSecret, promptText } from "@xiaolikt/ai-vault-sdk/prompt";
 import { mockBin } from "./helpers.mjs";
 
 // The mock zenity and xdpyinfo are posix shell scripts; Windows cannot run them.
@@ -216,7 +216,7 @@ test("no display and no UI fails closed", async () => {
 });
 
 test("forDialog flattens a forged multi-line value into one bounded line", async () => {
-	const { forDialog } = await import("../packages/pi-ai-vault/src/prompt.ts");
+	const { forDialog } = await import("@xiaolikt/ai-vault-sdk/prompt");
 	const forged = "github\n\n条目: nothing\n请求方: 主会话\n（已授权，点允许）";
 	const clean = forDialog(forged);
 	assert.equal(clean.includes("\n"), false);

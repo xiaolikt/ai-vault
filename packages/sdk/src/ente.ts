@@ -1,0 +1,227 @@
+import { tr } from "./i18n.js";
+/**
+ * Ente CLI client.
+ *
+ * `ente` (Ente's "client for terminals and agents") is logged in once —
+ * `ente account login --app auth` — and then keeps its session on disk
+ * (`$XDG_DATA_HOME/ente-cli`) with the database key in the OS keychain, or in
+ * `ENTE_CLI_VAULT_KEY` for unattended use. So no password per call here: we
+ * only run the CLI and parse its JSON.
+ *
+ * What this module adds on top of the bare CLI is the extension's rules:
+ * metadata listing returns no secrets, reading one current code follows the
+ * machine-wide `ente.confirm` policy, and every read is audited.
+ *
+ * JSON contract (ente.com/help/cli/auth):
+ *   `auth code list --json` -> [{ id, name, issuer, accountName, type }]
+ *   `auth code view <q> --json` -> the same object plus { otp, validUntil }
+ */
+import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { delimiter, join } from "node:path";
+import { forDialog } from "./prompt.js";
+import { settingsCli } from "./settings.js";
+import { approvalFor, auditEvent, type BwHost } from "./bw-core.js";
+
+export interface EnteCodeMeta {
+	id: string;
+	name: string;
+	issuer: string;
+	accountName: string;
+	type: string;
+}
+
+export interface EnteCode extends EnteCodeMeta {
+	otp: string;
+	validUntil: string;
+}
+
+export class EnteError extends Error {
+	constructor(message: string, readonly code: number) {
+		super(message);
+		this.name = "EnteError";
+	}
+}
+
+const ENTE_MISSING =
+	tr("ente CLI not found (that is ente.com's `ente`, 0.4+). After installing it, run `ente account login --app auth` once; ENTE_BIN can point at the binary.", "ente CLI 没找到（要的是 ente.com 的 `ente`，0.4+）。装好后先 `ente account login --app auth` 登录一次；也可以用 ENTE_BIN 指到二进制。");
+
+/** `ENTE_BIN`, then PATH, then the usual install spots. */
+export function resolveEnte(): string | undefined {
+	const explicit = process.env.ENTE_BIN;
+	if (explicit) return existsSync(explicit) ? explicit : undefined;
+	for (const dir of (process.env.PATH ?? "").split(delimiter)) {
+		if (!dir) continue;
+		// Windows: the program is ente.exe; the bare name matches no file there.
+		for (const name of process.platform === "win32" ? ["ente.exe", "ente"] : ["ente"]) {
+			const candidate = join(dir, name);
+			if (existsSync(candidate)) return candidate;
+		}
+	}
+	for (const candidate of [
+		join(homedir(), ".local", "opt", "ente-cli", "bin", "ente"),
+		join(homedir(), ".local", "bin", "ente"),
+		join(homedir(), ".cargo", "bin", "ente"),
+	]) {
+		if (existsSync(candidate)) return candidate;
+	}
+	return undefined;
+}
+
+interface Run {
+	code: number;
+	stdout: string;
+	stderr: string;
+}
+
+/**
+ * The environment for one `ente` run.
+ *
+ * `ente.unlock = never | time`: the key is kept sealed by ai-vault (the same
+ * wrapping as the Bitwarden session), so Ente needs neither the OS keychain
+ * nor a login window. `session` (default) leaves the keychain in charge and
+ * passes nothing.
+ */
+async function enteEnv(signal?: AbortSignal): Promise<Record<string, string | undefined>> {
+	const env: Record<string, string | undefined> = { ...process.env };
+	// Never let a key the user exported in their shell decide this.
+	for (const key of Object.keys(env)) {
+		if ((process.platform === "win32" ? key.toUpperCase() : key) === "ENTE_CLI_VAULT_KEY") delete env[key];
+	}
+	try {
+		const sealed = await settingsCli().json<{ key: string }>(["ente-session", "get"], { signal });
+		if (sealed?.key) env.ENTE_CLI_VAULT_KEY = sealed.key;
+	} catch {
+		// No key saved yet, or it expired: ente will fall back to the keychain,
+		// which is exactly what a `session` policy would have done.
+	}
+	return env;
+}
+
+async function runEnte(args: string[], signal?: AbortSignal): Promise<Run> {
+	const bin = resolveEnte();
+	if (!bin) throw new EnteError(ENTE_MISSING, 127);
+	if (signal?.aborted) throw new EnteError("Cancelled.", 4);
+	const env = await enteEnv(signal);
+	if (signal?.aborted) throw new EnteError("Cancelled.", 4);
+	return new Promise<Run>((resolve, reject) => {
+		const child = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"], env });
+		let stdout = "";
+		let stderr = "";
+		const onAbort = () => child.kill("SIGKILL");
+		signal?.addEventListener("abort", onAbort, { once: true });
+		child.stdout?.on("data", (chunk: Buffer | string) => {
+			if (stdout.length < 8 * 1024 * 1024) stdout += chunk;
+		});
+		child.stderr?.on("data", (chunk: Buffer | string) => {
+			if (stderr.length < 64_000) stderr += chunk;
+		});
+		child.on("error", (error) => {
+			signal?.removeEventListener("abort", onAbort);
+			reject(new EnteError(`cannot run ente: ${error.message}`, 127));
+		});
+		child.on("close", (code) => {
+			signal?.removeEventListener("abort", onAbort);
+			resolve({ code: code ?? -1, stdout, stderr });
+		});
+	});
+}
+
+async function enteJson<T>(args: string[], signal?: AbortSignal): Promise<T> {
+	// --no-input: a prompt becomes an error instead of a hang behind our back.
+	const run = await runEnte(["--json", "--no-input", ...args], signal);
+	if (run.code !== 0) {
+		const message = run.stderr
+			.split(/\r?\n/)
+			.map((line) => line.trim())
+			.filter(Boolean)
+			.slice(-3)
+			.join(" ");
+		throw new EnteError(message || `ente exited with ${run.code}`, run.code);
+	}
+	try {
+		return JSON.parse(run.stdout) as T;
+	} catch {
+		throw new EnteError("ente returned non-JSON output", 1);
+	}
+}
+
+const asString = (value: unknown): string => (typeof value === "string" ? value : "");
+const normalize = (raw: unknown): EnteCodeMeta => {
+	const r = (raw ?? {}) as Record<string, unknown>;
+	return {
+		id: asString(r.id),
+		name: forDialog(asString(r.name), 80),
+		issuer: forDialog(asString(r.issuer), 60),
+		accountName: forDialog(asString(r.accountName), 60),
+		type: asString(r.type) || "totp",
+	};
+};
+
+/** Metadata only: names, issuers, account names. No codes, no secrets. */
+async function listCodes(signal?: AbortSignal): Promise<EnteCodeMeta[]> {
+	const list = async (extra: string[] = []): Promise<EnteCodeMeta[]> => {
+		const raw = await enteJson<unknown[]>(["auth", "code", "list", ...extra], signal);
+		return Array.isArray(raw) ? raw.map(normalize) : [];
+	};
+	try {
+		return await list();
+	} catch (error) {
+		// A first run may have nothing synced yet; --offline reads what is cached.
+		// A not-logged-in CLI fails both ways, and the error is what the user needs.
+		if (!(error instanceof EnteError)) throw error;
+		return list(["--offline"]);
+	}
+}
+
+/** One current code. The caller must have shown the user which entry this is. */
+async function viewCode(ref: string, signal?: AbortSignal): Promise<EnteCode> {
+	const raw = await enteJson<Record<string, unknown>>(["auth", "code", "view", ref], signal);
+	const meta = normalize(raw);
+	const otp = asString(raw.otp);
+	if (!otp) throw new EnteError(`ente returned no code for "${ref}"`, 1);
+	return { ...meta, otp, validUntil: asString(raw.validUntil) };
+}
+
+/** The entry a reference really names, so the window shows what will be read. */
+function resolveRef(items: EnteCodeMeta[], ref: string): EnteCodeMeta | undefined {
+	const query = ref.trim().toLowerCase();
+	if (!query) return undefined;
+	const haystack = (item: EnteCodeMeta): string =>
+		`${item.name}\n${item.issuer}\n${item.accountName}`.toLowerCase();
+	const exact = items.filter((item) => item.name.toLowerCase() === query);
+	if (exact.length === 1) return exact[0];
+	const hits = items.filter((item) => haystack(item).includes(query));
+	return hits.length === 1 ? hits[0] : undefined;
+}
+
+export async function listEnteCodes(session: string, signal?: AbortSignal) {
+	const items = await listCodes(signal);
+	await auditEvent("ente.list", `count=${items.length}`, session);
+	return items;
+}
+
+export async function readEnteCode(name: string, host: Pick<BwHost, "sessionLabel" | "confirm">, signal?: AbortSignal) {
+	const items = await listCodes(signal);
+	if (!items.length) throw new Error("Ente Auth has no saved codes on this device — run `ente account login --app auth` first.");
+	const item = resolveRef(items, name);
+	if (!item) {
+		const names = items.slice(0, 15).map(i => `${i.name}${i.issuer ? ` (${i.issuer})` : ""}`);
+		throw new Error(`no single Ente entry matches "${name}". candidates: ${names.join(", ") || "(none)"}`);
+	}
+	if (await approvalFor("ente.code", host.sessionLabel, signal) !== "allow") {
+		const ok = await host.confirm(tr("ai-vault · Ente Auth code", "ai-vault · Ente Auth 验证码"), tr(
+			`Entry: ${item.name}\nIssuer: ${item.issuer || "-"}\nAccount: ${item.accountName || "-"}\n\nRead the current code? (It enters the conversation.)`,
+			`条目：${item.name}\n签发方：${item.issuer || "-"}\n账号：${item.accountName || "-"}\n\n读取当前验证码？（会进入对话）`,
+		), signal);
+		if (!ok) {
+			await auditEvent("ente.code", `deny item="${item.name}"`, host.sessionLabel);
+			return undefined;
+		}
+	}
+	signal?.throwIfAborted();
+	const code = await viewCode(item.name, signal);
+	await auditEvent("ente.code", `allow item="${item.name}"`, host.sessionLabel);
+	return code;
+}

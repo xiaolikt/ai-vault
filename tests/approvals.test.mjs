@@ -7,7 +7,7 @@ import { answers, bind, cleanUpOnExit, dialogTrace, makeCtx, setSetting, textOf,
 
 const dir = useMocks();
 const { default: vault } = await import("../packages/pi-ai-vault/src/index.ts");
-const { approvalDecision } = await import("../packages/pi-ai-vault/src/settings.ts");
+const { approvalDecision } = await import("@xiaolikt/ai-vault-sdk/settings");
 cleanUpOnExit(dir);
 const pw = "correct horse battery";
 const id = "aaaa1111-1111-4111-8111-111111111111";

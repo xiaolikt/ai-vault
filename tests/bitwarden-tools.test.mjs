@@ -391,7 +391,7 @@ test("a lock that runs while a copy is in flight clears the value when it lands"
 });
 
 test("locking during approval invalidates the pending Bitwarden request", async () => {
-	const { approveItem, lock, newBwState } = await import("../packages/pi-ai-vault/src/bw-core.ts");
+	const { approveItem, lock, newBwState } = await import("@xiaolikt/ai-vault-sdk/bw-core");
 	const st = newBwState();
 	let confirmed = false;
 	const host = {
@@ -409,7 +409,7 @@ test("locking during approval invalidates the pending Bitwarden request", async 
 });
 
 test("locking during secret entry prevents the pending Bitwarden write", async () => {
-	const { createBitwardenItem, lock, newBwState } = await import("../packages/pi-ai-vault/src/bw-core.ts");
+	const { createBitwardenItem, lock, newBwState } = await import("@xiaolikt/ai-vault-sdk/bw-core");
 	const st = newBwState();
 	const host = { askMasterPassword: async () => "testmaster", setInterval: () => ({ clear() {} }) };
 	const log = join(dir, "bw.log");

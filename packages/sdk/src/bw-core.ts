@@ -13,9 +13,9 @@
  * tool result.
  */
 
-import { spawn, spawnSync } from "node:child_process";
-import { constants as fsConstants, accessSync, existsSync, promises as fs } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { spawn } from "node:child_process";
+import { existsSync, promises as fs } from "node:fs";
+import { homedir } from "node:os";
 import path from "node:path";
 import { bitwardenItems, filterItems, isSecretField, ITEM_TYPES, localItemToBitwarden } from "./import-map.js";
 import type { Draft, Field, ItemType, VaultItem } from "./types.js";
@@ -993,7 +993,6 @@ export async function editBitwardenItem(
 	options: BitwardenEditOptions,
 	signal?: AbortSignal,
 ): Promise<BitwardenEditResult> {
-	const secrets = req.secrets ?? [];
 	const customFields = req.customFields ?? {};
 	const customSecrets = req.customSecrets ?? [];
 	// Refused before any window: a named secret the type does not have, a
@@ -1855,4 +1854,56 @@ export async function runWithSecret(opts: {
 			? `... (truncated to the last 32000 chars)\n${scrubbed.slice(-32_000)}`
 			: scrubbed;
 	return { code: r.code, output, truncated: r.truncated };
+}
+
+/** Both adapters search the same current metadata, including SSH fingerprints. */
+export async function searchItems(st: BwState, host: BwHost, params: { search?: string; sync?: boolean }, signal?: AbortSignal) {
+	const session = await ensureUnlocked(st, host, signal);
+	let items = [...(await listItems(st, session, signal, { fresh: true, sync: params.sync }))].sort((a, b) => a.name.localeCompare(b.name));
+	const query = (params.search ?? "").trim().toLowerCase();
+	if (query) {
+		items = items.filter((i) => `${i.type}\n${i.fingerprint ?? ""}\n${i.name}\n${i.username}\n${i.uris.join("\n")}`.toLowerCase().includes(query));
+	}
+	return items;
+}
+
+export interface RunRequest {
+	item: string;
+	field?: string;
+	command: string;
+	env?: string;
+	timeout?: number;
+}
+
+/** Validate before prompting. Only scrubbed output and metadata reach the adapter. */
+export async function runBitwardenCommand(st: BwState, host: BwHost, params: RunRequest, cwd: string, signal?: AbortSignal) {
+	const field = (params.field ?? "password").trim();
+	if (field !== "privateKey" && !FIELD_RE.test(field)) {
+		throw new Error(`Invalid field "${field}". Use password | privateKey | totp | code | notes | field:<name>.`);
+	}
+	if (!params.command.trim()) throw new Error("Command is empty.");
+	const envName = normalizeEnvName(params.env ?? "VAULT_SECRET");
+	const timeoutInput = params.timeout;
+	const seconds =
+		typeof timeoutInput === "number" && Number.isFinite(timeoutInput)
+			? Math.min(600, Math.max(1, Math.trunc(timeoutInput)))
+			: 120;
+	const approved = await approveItem(
+		st,
+		host,
+		"run",
+		tr("Bitwarden · run a command", "Bitwarden · 运行命令"),
+		params.item,
+		field,
+		`Env:     $${envName}\nCwd:     ${cwd}\nCommand:\n${params.command}\n\n` +
+			`The command runs once with $${envName} set. The value never enters the chat; output is scrubbed.`,
+		signal,
+	);
+	if (!approved) return undefined;
+	approved.assertCurrent();
+	const { value, itemName } = await secretOf(approved.session, approved.item, field, signal);
+	approved.assertCurrent();
+	const r = await runWithSecret({ envName, value, command: params.command, cwd, timeoutMs: seconds * 1000, signal });
+	await auditEvent("run", `allow env=${envName} item="${itemName}" field=${field} exit=${r.code}`, st.sessionLabel);
+	return { ...r, itemName, envName, field };
 }

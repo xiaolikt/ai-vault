@@ -473,6 +473,13 @@ pi-ai-vault 只是这套 CLI 的客户端，本身不保存 Ente 的任何密钥
 
 ## 开发
 
+在仓库根目录运行 `npm install` 会链接并编译本地 `@xiaolikt/ai-vault-sdk`。
+修改 `packages/sdk/src` 后运行 `npm run build:sdk`，pi 和 OpenCode 都从 SDK 导入公共功能。
+发布时先发布 SDK，再更新两个插件的依赖和版本。CLI 和平台二进制包仍按各自的发布流程管理。
+
+把 `opencode-ai-vault` 检出到相邻目录并安装依赖后，可以运行 `npm run test:hosts`。
+测试需要 Bun，会在临时目录中安装三个 npm 包，用模拟 Bitwarden 验证 OpenCode 和 pi 交替退出、启动时只请求一次密码。
+
 ```bash
 cargo test                  # Rust 单元测试（存储、加密格式、导入映射）
 npm test                    # 先把 CLI 编译出来，再跑插件测试（真实 CLI + mock zenity）
@@ -493,8 +500,8 @@ bash test/smoke.sh pi       # 真宿主冒烟（需要模型凭据）
 crates/ai-vault/src/   main.rs cli.rs crypto.rs store.rs session.rs sealed.rs dialog.rs import.rs audit.rs paths.rs perms.rs config.rs
 bin/ai-vault.cjs       npm 入口：找平台包、转发 argv/stdio/退出码
 scripts/stage-npm.sh   把 release 二进制 stage 成 npm 平台包
-packages/pi-ai-vault/  npm 包 pi-ai-vault：src/ = index.ts（工具/命令） cli.ts（CLI 客户端）
-                       settings.ts ente.ts bitwarden.ts prompt.ts host.ts import-map.ts scrub.ts
+packages/sdk/          公共 SDK，负责会话、审批、Bitwarden、Ente、剪贴板、浏览器填充和输出脱敏
+packages/pi-ai-vault/  pi 与 omp 适配层，注册工具和命令，连接宿主界面、会话与工具钩子
 test/cli.sh            二进制级集成测试
 test/npm.sh            npm 打包/安装/转发测试
 ```

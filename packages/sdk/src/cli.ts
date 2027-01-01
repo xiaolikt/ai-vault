@@ -143,7 +143,7 @@ export function resolveLaunch(): CliLaunch | undefined {
 	const bundled = platformBinary();
 	if (bundled) return bundled;
 
-	// npm layouts hoist differently: walk up from packages/pi-ai-vault/src.
+	// npm layouts hoist differently: walk up from the SDK installation.
 	let dir = dirname(fileURLToPath(import.meta.url));
 	for (let depth = 0; depth < 5; depth++) {
 		for (const name of BIN_NAMES) {

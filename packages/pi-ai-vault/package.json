@@ -1,6 +1,6 @@
 {
 	"name": "pi-ai-vault",
-	"version": "0.27.1",
+	"version": "0.28.0",
 	"description": "pi extension for ai-vault: one machine-wide encrypted secret store, live Bitwarden and Ente Auth. Works in pi and in omp (the omp fork reads the same manifest).",
 	"repository": {
 		"type": "git",
@@ -10,7 +10,7 @@
 	"license": "MIT",
 	"type": "module",
 	"engines": {
-		"node": ">=18"
+		"node": ">=22"
 	},
 	"keywords": [
 		"pi",
@@ -25,7 +25,8 @@
 		"security"
 	],
 	"dependencies": {
-		"@xiaolikt/ai-vault": "0.25.0"
+		"@xiaolikt/ai-vault": "0.25.0",
+		"@xiaolikt/ai-vault-sdk": "^0.1.0"
 	},
 	"peerDependencies": {
 		"@earendil-works/pi-coding-agent": "^1.5.0",

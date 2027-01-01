@@ -212,7 +212,7 @@ test("/new drops the binding's own session and grants, not the machine-wide unlo
 });
 
 test("the extension owns its adopted session even when the shell exports a token", async () => {
-	const { settingsCli } = await import("../packages/pi-ai-vault/src/settings.ts");
+	const { settingsCli } = await import("@xiaolikt/ai-vault-sdk/settings");
 	const cli = settingsCli();
 	const original = await cli.open("unlock", ["--requester", "original", "--password-stdin"], { stdin: `${PW}\n` });
 	const saved = process.env.AI_VAULT_TOKEN;
@@ -708,7 +708,7 @@ test("bw_create writes custom fields: text from the model, hidden ones typed by 
 	assert.doesNotMatch(bitwardenLog(), /sk-live-abc123|R3C0VERY/);
 	assert.doesNotMatch(JSON.stringify(result), /sk-live-abc123|R3C0VERY/);
 	// What was written reads back as it was written: the import's view of the item.
-	const { bitwardenItems } = await import("../packages/pi-ai-vault/src/import-map.ts");
+	const { bitwardenItems } = await import("@xiaolikt/ai-vault-sdk/import-map");
 	const [draft] = bitwardenItems([item]);
 	assert.deepEqual(
 		draft.fields.map((field) => [field.name, field.type]),
@@ -1142,7 +1142,7 @@ test("a fresh binding uses the sealed Bitwarden key in every mode", async () => 
 	assert.equal(set("bitwarden.unlock", "never").status, 0);
 	answers.master(dir, PW);
 	await bind(aiVault, true).cmd("unlock", makeCtx().ctx);
-	const { settingsCli } = await import("../packages/pi-ai-vault/src/settings.ts");
+	const { settingsCli } = await import("@xiaolikt/ai-vault-sdk/settings");
 	const put = spawnSync(bin, ["bw-session", "put"], {
 		input: "GOOD_SESSION",
 		env: { ...process.env, AI_VAULT_HOST: "1", AI_VAULT_HOST_SECRET: settingsCli().host.value },
@@ -1271,7 +1271,7 @@ test("two processes on one machine share the host secret: a session opened in on
 	// Each `bind()` is a fresh extension; each VaultCli is a fresh process as far
 	// as the secret goes. Before, each minted its own and the second could not
 	// read what the first had opened — so every herdr tab asked again.
-	const { VaultCli } = await import("../packages/pi-ai-vault/src/cli.ts");
+	const { VaultCli } = await import("@xiaolikt/ai-vault-sdk/cli");
 	const { mkdtempSync, readFileSync, statSync } = await import("node:fs");
 	const { join } = await import("node:path");
 	const previous = process.env.AI_VAULT_DIR;
@@ -1493,7 +1493,7 @@ test("aborting a locked time-mode desktop unlock releases the window and mints n
 });
 
 test("an existing CLI client renegotiates capabilities after the binary is replaced", async () => {
-	const { VaultCli } = await import("../packages/pi-ai-vault/src/cli.ts");
+	const { VaultCli } = await import("@xiaolikt/ai-vault-sdk/cli");
 	const box = mkdtempSync(join(tmpdir(), "ai-vault-cli-version-"));
 	const windows = process.platform === "win32";
 	const executable = join(box, windows ? "ai-vault.exe" : "ai-vault");
@@ -1540,7 +1540,7 @@ esac
 	}
 });
 test("a tokenless legacy status is re-probed with --requester (the binary may have been replaced)", async () => {
-	const { VaultCli } = await import("../packages/pi-ai-vault/src/cli.ts");
+	const { VaultCli } = await import("@xiaolikt/ai-vault-sdk/cli");
 	const box = mkdtempSync(join(tmpdir(), "ai-vault-reprobe-"));
 	const marker = join(box, "probed");
 	const fake = useFakeCli(box, "reprobe", `#!/bin/sh
@@ -1858,7 +1858,7 @@ test("prompt-password stays host-only and a closed control pipe mints nothing", 
 });
 
 test("a garbled CLI answer is a clean error, not a parse exception", async () => {
-	const { VaultCli } = await import("../packages/pi-ai-vault/src/cli.ts");
+	const { VaultCli } = await import("@xiaolikt/ai-vault-sdk/cli");
 	const box = mkdtempSync(join(tmpdir(), "ai-vault-garbled-"));
 	const fake = useFakeCli(box, "garbled", "#!/bin/sh\nprintf 'not json\\n'\n");
 	try {

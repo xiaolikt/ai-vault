@@ -4,7 +4,7 @@ import { readFileSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { answers, bind, cleanUpOnExit, dialogTrace, makeCtx, setSetting, textOf, useMocks } from "./helpers.mjs";
-const { settingsCli } = await import("../packages/pi-ai-vault/src/settings.ts");
+const { settingsCli } = await import("@xiaolikt/ai-vault-sdk/settings");
 /** The extension's one HostSecret, as env for a CLI call made on its behalf. */
 const hostSecretFor = () => settingsCli().host.value;
 

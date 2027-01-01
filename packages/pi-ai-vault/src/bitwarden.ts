@@ -43,104 +43,39 @@
  *   (the value never enters the conversation).
  */
 
-import { spawn, spawnSync } from "node:child_process";
-import { constants as fsConstants, accessSync, existsSync, promises as fs } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { copyToClipboard, dropClipboard } from "@xiaolikt/ai-vault-sdk/clipboard";
+import { constants as fsConstants, promises as fs } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition, ToolResultEventResult } from "@earendil-works/pi-coding-agent";
 import { createBashTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { bitwardenItems, filterItems, isSecretField, ITEM_TYPES, localItemToBitwarden } from "./import-map.js";
 import {
 	approveItem,
+	extensionConfig,
 	auditEvent,
 	bwStatus,
-	childEnv,
-	COPY_TIMEOUT_MS,
-	createBitwardenItem,
 	deleteBitwardenItem,
 	ensureUnlocked,
-	exec,
 	FIELD_RE,
-	findBitwardenFolder,
-	getItemById,
-	killTree,
-	listItems,
+	searchItems,
+	runBitwardenCommand,
 	lock as lockBitwardenCore,
-	lookupBitwardenItem,
-	newBwState,
 	normalizeEnvName,
 	OUTPUT_CAP,
-	planCustomFields,
-	pullBitwardenItems,
-	queryBitwarden,
 	rememberScrubValue,
-	resolveBash,
-	resolveBw,
-	runWithSecret,
-	saveLocalItemToBitwarden,
 	scrubValues,
-	secretsToAsk,
 	secretOf,
-	systemFile,
 	tail,
 	touchActivity,
-	WIN32,
 	type BitwardenDeleteResult,
 	type BwHost,
 	type BwState,
-} from "./bw-core.js";
-// What the rest of the extension (index.ts) and the tests take from the Bitwarden side.
-export {
-	auditEvent,
-	createBitwardenItem,
-	killTree,
-	resolveBash,
-	resolveBw,
-	editBitwardenItem,
-	deleteBitwardenItem,
-	findBitwardenFolder,
-	lookupBitwardenItem,
-	newBwState,
-	normalizeEnvName,
-	OUTPUT_CAP,
-	planCustomFields,
-	pullBitwardenItems,
-	queryBitwarden,
-	runWithSecret,
-	saveLocalItemToBitwarden,
-	secretsToAsk,
-	type BitwardenCreateRequest,
-	type BitwardenDeleteResult,
-	type BitwardenEditResult,
-	type BitwardenFolder,
-	type BitwardenHit,
-	type BitwardenMeta,
-	type BitwardenSaveOptions,
-	type BitwardenSaveResult,
-	type BwState,
-} from "./bw-core.js";
-import type { Draft, Field, ItemType, VaultItem } from "./types.js";
+} from "@xiaolikt/ai-vault-sdk/bw-core";
 import { onSessionLeave, sessionLabel, withTier } from "./host.js";
-import { confirmWindow, hasDisplay, promptSecret } from "./prompt.js";
-import { npmShimLaunch, type CliLaunch } from "./cli.js";
-import { getSettingsSafe, settingsCli, type Settings, type SettingsAuth } from "./settings.js";
-import { tr } from "./i18n.js";
-import { scrubDeep, scrubText } from "./scrub.js";
-
-/**
- * The extension's own knobs (idle lock, clipboard, injected variables,
- * reveal) are settings in the store now, like every other switch: one machine,
- * one answer, inside the ciphertext. A locked store means the defaults.
- */
-async function extensionConfig(): Promise<Settings["extension"]> {
-	return (await getSettingsSafe()).extension;
-}
-
-/** Env names the model may never claim (shell/loader injection vectors + Bitwarden internals). */
-process.once("exit", () => {
-	clearClipboardSync();
-});
+import { confirmWindow, hasDisplay, promptSecret } from "@xiaolikt/ai-vault-sdk/prompt";
+import { tr } from "@xiaolikt/ai-vault-sdk/i18n";
+import { scrubDeep, scrubText } from "@xiaolikt/ai-vault-sdk/scrub";
 
 // ---------------------------------------------------------------------------
 // The host: pi's windows, its session label, its timer
@@ -158,14 +93,15 @@ export function bitwardenHost(ctx: ExtensionContext | undefined): BwHost {
 		setInterval: (tick, ms) => {
 			// A timer made through omp's context is cleared for us on session_shutdown.
 			const host = ctx as { setInterval?: (callback: () => void, ms?: number) => NodeJS.Timeout } | undefined;
-			return (host?.setInterval ? host.setInterval(tick, ms) : setInterval(tick, ms)) as unknown as ReturnType<BwHost["setInterval"]>;
+			const timer = host?.setInterval ? host.setInterval(tick, ms) : setInterval(tick, ms);
+			return {
+				clear: () => "clear" in timer && typeof timer.clear === "function" ? timer.clear() : clearInterval(timer),
+				unref: () => timer.unref?.(),
+			};
 		},
 		onLock: async () => {
 			safeStatus(ctx, undefined);
-			// From here on the clipboard is not ours to keep: a copy still in
-			// flight must clear again when it lands (see copyToClipboard).
-			clipboardDrops++;
-			await clearClipboardIfOwner();
+			await dropClipboard();
 		},
 	};
 }
@@ -204,213 +140,6 @@ async function askMasterPassword(ctx: ExtensionContext | undefined, signal?: Abo
 function injectedListText(st: BwState): string {
 	if (st.injected.size === 0) return "(none)";
 	return [...st.injected.entries()].map(([env, r]) => `$${env} ← "${r.item}" (${r.field})`).join(", ");
-}
-
-// ---------------------------------------------------------------------------
-// Clipboard
-// ---------------------------------------------------------------------------
-type ClipboardBackend = {
-	copy: [string, string[]];
-	clear: [string, string[]];
-	read: [string, string[]];
-	/** wl-copy and xclip keep running to own the selection; the others set it and exit. */
-	lingers: boolean;
-};
-
-/**
- * Windows: Windows PowerShell with WinForms. The value travels as UTF-8
- * bytes on stdin and stdout: never on a command line, and never through the
- * console's code page, which is not UTF-8 on a Chinese Windows.
- */
-const PS_CLIP_ARGS = ["-NoProfile", "-NonInteractive", "-STA", "-Command"];
-const PS_SET_CLIP =
-	"Add-Type -AssemblyName System.Windows.Forms; $stdin = [Console]::OpenStandardInput(); $buffer = New-Object System.IO.MemoryStream; " +
-	"$stdin.CopyTo($buffer); $text = [System.Text.Encoding]::UTF8.GetString($buffer.ToArray()); " +
-	"if ($text.Length -eq 0) { exit 1 }; [System.Windows.Forms.Clipboard]::SetText($text); exit 0";
-const PS_GET_CLIP =
-	"Add-Type -AssemblyName System.Windows.Forms; $bytes = [System.Text.Encoding]::UTF8.GetBytes([System.Windows.Forms.Clipboard]::GetText()); " +
-	"$stdout = [Console]::OpenStandardOutput(); $stdout.Write($bytes, 0, $bytes.Length); $stdout.Flush(); exit 0";
-const PS_CLEAR_CLIP =
-	"Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Clipboard]::Clear(); exit 0";
-
-/** Whether an executable is on PATH, so a Wayland session can fall back to X11. */
-function commandExists(command: string): boolean {
-	for (const dir of (process.env.PATH ?? "").split(path.delimiter)) {
-		if (!dir) continue;
-		for (const name of WIN32 ? [command, `${command}.exe`] : [command]) {
-			try {
-				accessSync(path.join(dir, name), fsConstants.X_OK);
-				return true;
-			} catch {
-				/* not in this directory */
-			}
-		}
-	}
-	return false;
-}
-
-export function clipboardBackend(): ClipboardBackend | undefined {
-	// An explicit Wayland/X11 display wins on every platform: WSLg and remote
-	// sessions can provide wl-clipboard/xclip on Windows too, and the tests use
-	// the same selection to exercise the lingering-copy path without a desktop.
-	if (process.env.WAYLAND_DISPLAY && commandExists("wl-copy") && commandExists("wl-paste")) {
-		return {
-			copy: ["wl-copy", []],
-			clear: ["wl-copy", ["-c"]],
-			read: ["wl-paste", ["--no-newline"]],
-			lingers: true,
-		};
-	}
-	if (process.env.DISPLAY && commandExists("xclip")) {
-		return {
-			copy: ["xclip", ["-selection", "clipboard"]],
-			clear: ["xclip", ["-selection", "clipboard", "/dev/null"]],
-			read: ["xclip", ["-selection", "clipboard", "-o"]],
-			lingers: true,
-		};
-	}
-	if (WIN32) {
-		const powershell = systemFile("System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-		return {
-			copy: [powershell, [...PS_CLIP_ARGS, PS_SET_CLIP]],
-			clear: [powershell, [...PS_CLIP_ARGS, PS_CLEAR_CLIP]],
-			read: [powershell, [...PS_CLIP_ARGS, PS_GET_CLIP]],
-			lingers: false,
-		};
-	}
-	if (process.platform === "darwin") {
-		return { copy: ["pbcopy", []], clear: ["pbcopy", []], read: ["pbpaste", []], lingers: false };
-	}
-	return undefined;
-}
-
-let clipboardValue: string | undefined;
-/** Set while a copy is in flight, so exit cleanup can still clear it. */
-let clipboardPending: string | undefined;
-let clipboardTimer: NodeJS.Timeout | undefined;
-/**
- * Bumped whenever the clipboard is dropped for good (a lock or an exit), not by
- * the auto-clear timer. A copy that was in flight across a drop puts its value
- * back afterwards, so it compares this and clears again instead of only
- * arming its own timer.
- */
-let clipboardDrops = 0;
-
-function clipboardMatches(current: string, value: string): boolean {
-	return current === value || current.replace(/[\r\n]+$/, "") === value.replace(/[\r\n]+$/, "");
-}
-
-async function copyToClipboard(value: string): Promise<void> {
-	const backend = clipboardBackend();
-	if (!backend) throw new Error("No clipboard available (need Wayland, X11, macOS, or Windows PowerShell).");
-	const drops = clipboardDrops;
-	const [cmd, args] = backend.copy;
-	const { promise, resolve, reject } = Promise.withResolvers<void>();
-	// A backend that owns the selection stays alive, detached from this process.
-	const child = spawn(cmd, args, { stdio: ["pipe", "ignore", "pipe"], detached: backend.lingers, env: childEnv(), windowsHide: true });
-	let settled = false;
-	let stderr = "";
-	const watchdog = setTimeout(() => finish(new Error(`${cmd} did not finish`)), COPY_TIMEOUT_MS);
-	const finish = (err?: Error) => {
-		if (settled) return;
-		settled = true;
-		clearTimeout(watchdog);
-		if (err) reject(err);
-		else {
-			child.unref();
-			resolve();
-		}
-	};
-	child.stderr?.on("data", (d) => (stderr += d));
-	child.on("error", finish);
-	child.on("exit", (code) => {
-		if (code === 0) finish();
-		else finish(new Error(`${cmd} exited with ${code}${stderr ? `: ${tail(stderr, 120)}` : ""}`));
-	});
-	child.stdin?.on("error", (e) => finish(e instanceof Error ? e : new Error(String(e))));
-	child.stdin?.write(value, (err) => {
-		if (err) {
-			finish(err);
-			return;
-		}
-		child.stdin?.end();
-		// A backend that owns the selection never exits: after a moment without an
-		// error, the value is in place. Every other backend is waited for, so that
-		// a copy that failed is reported and never looks like success.
-		if (backend.lingers) setTimeout(() => finish(), 500);
-	});
-	clipboardPending = value;
-	try {
-		await promise;
-	} catch (e) {
-		if (clipboardPending === value) clipboardPending = undefined;
-		throw e;
-	}
-	if (clipboardPending === value) clipboardPending = undefined;
-	clearTimeout(clipboardTimer);
-	clipboardValue = value;
-	clipboardTimer = undefined;
-	// A lock or an exit ran while this copy was in flight: the value is back in
-	// the clipboard, so it goes again, now and once more in case the copy
-	// command has not taken the selection yet.
-	if (drops !== clipboardDrops) {
-		await clearClipboardIfOwner();
-		clipboardValue = value;
-		clipboardTimer = setTimeout(() => void clearClipboardIfOwner(), 1000);
-		clipboardTimer.unref?.();
-		throw new Error("Bitwarden was locked while copying; the clipboard is being cleared.");
-	}
-	const { clipboardClearSeconds } = await extensionConfig();
-	if (clipboardClearSeconds > 0) {
-		clipboardTimer = setTimeout(() => void clearClipboardIfOwner(), clipboardClearSeconds * 1000);
-		clipboardTimer.unref?.();
-	}
-}
-
-/** Clear only if the clipboard still holds our value (never wipe a newer user copy). */
-async function clearClipboardIfOwner(): Promise<boolean> {
-	const value = clipboardValue ?? clipboardPending;
-	const backend = clipboardBackend();
-	clipboardValue = undefined;
-	clipboardPending = undefined;
-	if (clipboardTimer) {
-		clearTimeout(clipboardTimer);
-		clipboardTimer = undefined;
-	}
-	if (!value || !backend) return false;
-	try {
-		const r = await exec(backend.read[0], backend.read[1], { timeout: 3000 });
-		if (r.code === 0 && r.stdout.length > 0 && !clipboardMatches(r.stdout, value)) return false;
-	} catch {
-		/* unreadable clipboard: clear anyway (fail-safe) */
-	}
-	try {
-		await exec(backend.clear[0], backend.clear[1], { timeout: 5000, input: "" });
-	} catch {
-		/* best-effort */
-	}
-	return true;
-}
-
-/** Exit-path cleanup: timers never run after the process exits. */
-function clearClipboardSync(): void {
-	clipboardDrops++;
-	const value = clipboardValue ?? clipboardPending;
-	const backend = clipboardBackend();
-	clipboardValue = undefined;
-	clipboardPending = undefined;
-	if (!value || !backend) return;
-	try {
-		const r = spawnSync(backend.read[0], backend.read[1], { encoding: "utf8", timeout: WIN32 ? 3000 : 1000, env: childEnv(), windowsHide: true });
-		if (r.status === 0 && typeof r.stdout === "string" && r.stdout.length > 0 && !clipboardMatches(r.stdout, value)) return;
-	} catch {
-		/* clear anyway */
-	}
-	try {
-		spawnSync(backend.clear[0], backend.clear[1], { input: "", timeout: WIN32 ? 3000 : 2000, env: childEnv(), windowsHide: true });
-	} catch {
-		/* best-effort */
-	}
 }
 
 /** The exact file shape pi's bash tool writes for truncated output. */
@@ -552,7 +281,6 @@ export function registerBitwarden(pi: ExtensionAPI, st: BwState, ompHost: boolea
 		],
 		parameters: bwListParams,
 		async execute(_id, params, signal, _onUpdate, ctx) {
-			const session = await ensureUnlocked(st, bitwardenHost(ctx), signal);
 			const offsetInput = params.offset;
 			const limitInput = params.limit;
 			const offset =
@@ -563,11 +291,8 @@ export function registerBitwarden(pi: ExtensionAPI, st: BwState, ompHost: boolea
 				typeof limitInput === "number" && Number.isFinite(limitInput)
 					? Math.min(200, Math.max(1, Math.trunc(limitInput)))
 					: 60;
-			let items = [...(await listItems(st, session, signal, { fresh: true, sync: params.sync }))].sort((a, b) => a.name.localeCompare(b.name));
-			const query = (params.search ?? "").trim().toLowerCase();
-			if (query) {
-				items = items.filter((i) => `${i.type}\n${i.fingerprint ?? ""}\n${i.name}\n${i.username}\n${i.uris.join("\n")}`.toLowerCase().includes(query));
-			}
+			const items = await searchItems(st, bitwardenHost(ctx), params, signal);
+			const query = params.search?.trim();
 			const page = items.slice(offset, offset + limit);
 			const lines = page.map(
 				(i) => `${i.name || "?"} | user: ${i.username || "-"} | type: ${i.type}${i.fingerprint ? " | fingerprint: " + i.fingerprint : ""} | uri: ${i.uri || "-"} | id: ${i.id}`,
@@ -709,35 +434,10 @@ export function registerBitwarden(pi: ExtensionAPI, st: BwState, ompHost: boolea
 		],
 		parameters: bwRunParams,
 		async execute(_id, params, signal, _onUpdate, ctx) {
-			const field = (params.field ?? "password").trim();
-			if (field !== "privateKey" && !FIELD_RE.test(field)) {
-				throw new Error(`Invalid field "${field}". Use password | privateKey | totp | code | notes | field:<name>.`);
-			}
-			if (!params.command.trim()) throw new Error("Command is empty.");
-			const envName = normalizeEnvName(params.env ?? "VAULT_SECRET");
-			const timeoutInput = params.timeout;
-			const seconds =
-				typeof timeoutInput === "number" && Number.isFinite(timeoutInput)
-					? Math.min(600, Math.max(1, Math.trunc(timeoutInput)))
-					: 120;
 			const cwd = params.cwd?.trim() || ctx.cwd || process.cwd();
-			const approved = await approveItem(
-				st,
-				bitwardenHost(ctx),
-				"run",
-				"Bitwarden: run command with secret",
-				params.item,
-				field,
-				`Env:     $${envName}\nCwd:     ${cwd}\nCommand:\n${params.command}\n\n` +
-					`The command runs once with $${envName} set. The value never enters the chat; output is scrubbed.`,
-				signal,
-			);
-			if (!approved) throw new Error("User declined the command.");
-			approved.assertCurrent();
-			const { value, itemName } = await secretOf(approved.session, approved.item, field, signal);
-			approved.assertCurrent();
-			const r = await runWithSecret({ envName, value, command: params.command, cwd, timeoutMs: seconds * 1000, signal });
-			await auditEvent("run", `allow env=${envName} item="${itemName}" field=${field} exit=${r.code}`, st.sessionLabel);
+			const r = await runBitwardenCommand(st, bitwardenHost(ctx), params, cwd, signal);
+			if (!r) throw new Error("User declined the command.");
+			const { itemName, field, envName } = r;
 			const dropped = r.truncated ? "(command output past 8 MiB was dropped)\n" : "";
 			return {
 				content: [

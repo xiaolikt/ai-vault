@@ -1,4 +1,9 @@
-import { tr } from "./i18n.js";
+import { LOCAL_FIELD_RE, readLocalField, type LocalSecretRead } from "@xiaolikt/ai-vault-sdk/field";
+import {
+	CLI_MISSING, callOpts, ensureUnlocked as unlockVault, forgetRejectedToken, lockNow, newScope,
+	tokenArgs, track, type Scope, type StatusResult, type UnlockModeName, type UnlockResult,
+} from "@xiaolikt/ai-vault-sdk/session";
+import { tr } from "@xiaolikt/ai-vault-sdk/i18n";
 /**
  * ai-vault — the pi/omp extension.
  *
@@ -8,13 +13,12 @@ import { tr } from "./i18n.js";
  * command, keeps one session token per binding, and opens host dialogs when
  * the CLI has no desktop window of its own.
  *
- * Bitwarden stays here: `bw_*` tools query the live vault through the `bw`
- * CLI, and `vault_import` copies login items into the local store via
- * `ai-vault save`.
+ * The shared SDK handles provider sessions, approvals and secret delivery.
  */
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
+	approvalFor,
 	auditEvent,
 	lookupBitwardenItem,
 	newBwState,
@@ -22,10 +26,8 @@ import {
 	pullBitwardenItems,
 	queryBitwarden,
 	findBitwardenFolder,
-	registerBitwarden,
 	runWithSecret,
 	saveLocalItemToBitwarden,
-	bitwardenHost,
 	createBitwardenItem,
 	planCustomFields,
 	secretsToAsk,
@@ -34,48 +36,20 @@ import {
 	type BitwardenSaveResult,
 	type BwState,
 	editBitwardenItem,
-} from "./bitwarden.js";
-import { CliError, EXIT } from "./cli.js";
-import { ITEM_TYPES, isSecretField, parseItemType } from "./import-map.js";
-import type { Draft, ItemType, ItemSummary, VaultItem } from "./types.js";
+} from "@xiaolikt/ai-vault-sdk/bw-core";
+import { bitwardenHost, registerBitwarden } from "./bitwarden.js";
+import { CliError } from "@xiaolikt/ai-vault-sdk/cli";
+import { ITEM_TYPES, isSecretField, parseItemType } from "@xiaolikt/ai-vault-sdk/import-map";
+import type { Draft, ItemType, ItemSummary, VaultItem } from "@xiaolikt/ai-vault-sdk/types";
 import { registerEnte } from "./ente.js";
 import { isOmpHost, onSessionLeave, sessionLabel, subagentId, withTier } from "./host.js";
-import { confirmWindow, forDialog, promptSecret, promptText, untilAborted, type PromptHost } from "./prompt.js";
-import { settingsCli, type Settings, type SettingsAuth } from "./settings.js";
-import { approvalFor, approveItem, getItemById } from "./bw-core.js";
-import { browseLaunch, fillPassword, matchesOrigin, validTarget } from "./browse.js";
+import { confirmWindow, forDialog, promptSecret, promptText, type PromptHost } from "@xiaolikt/ai-vault-sdk/prompt";
+import { settingsCli, type Settings, type SettingsAuth } from "@xiaolikt/ai-vault-sdk/settings";
+import { fillLogin } from "@xiaolikt/ai-vault-sdk/browse";
 
 type Ctx = ExtensionToolContext | ExtensionCommandContext;
 
 const GRANT_MS_DEFAULT = 5 * 60_000;
-
-type UnlockModeName = "never" | "time" | "every";
-
-interface StatusResult {
-	ok: boolean;
-	unlocked: boolean;
-	/** The session the call ran under; a binding that came without a token adopts it. */
-	token?: string | null;
-	items: number;
-	requester: string;
-	idleMs: number;
-	expiresAt: number | null;
-	mode: UnlockModeName;
-	hours: number;
-	auto: boolean;
-	grants: Record<string, { expiresAt: number; leftMs: number }>;
-}
-
-interface UnlockResult {
-	ok: boolean;
-	token: string | null;
-	expiresAt: number | null;
-	items: number;
-	mode?: UnlockModeName;
-	auto?: boolean;
-	/** Minted by the CLI for a host; kept in memory only, signs approvals. */
-	hostSecret?: string;
-}
 
 interface ListResult {
 	ok: boolean;
@@ -99,27 +73,7 @@ interface AuditResult {
 	entries: { ts: string; session: string; event: string; item?: string; reason?: string }[];
 }
 
-/**
- * One binding (a session, or a subagent) and the CLI session token it holds.
- * The token is not the key: the key never leaves the ai-vault process tree.
- */
-interface Scope {
-	token?: string;
-	/** Bumped when access is dropped; an unlock prompt opened before is discarded. */
-	epoch: number;
-	cancel: AbortController;
-	/** Cached entry count for the status line. */
-	items: number;
-	unlocking?: { cancel: AbortController; waiters: number; result: Promise<UnlockModeName | false> };
-	locking?: Promise<void>;
-	pending: Set<Promise<unknown>>;
-}
-
 const cli = settingsCli();
-
-const CLI_MISSING =
-	tr("ai-vault CLI not found. Install it once for a machine-wide store: cargo install --path <repo>/crates/ai-vault (or point AI_VAULT_BIN at a compiled binary)", "ai-vault CLI 没找到。装一次就有全机共享的库：cargo install --path <repo>/crates/ai-vault（或用 AI_VAULT_BIN 指向编译好的二进制）");
-const NOT_INITIALIZED = tr("the local store is not initialised — run /vault init", "本地库还没初始化 — 运行 /vault init");
 const LOCKED = "local vault is locked (no master password entered, or the window was cancelled)";
 
 const dialogs = (ctx: Ctx): PromptHost => ctx as unknown as PromptHost;
@@ -153,10 +107,6 @@ const fail = (text: string, denied = false): Failure => ({
 });
 
 /** Turn a CLI error into a tool result, dropping a token the CLI rejected. */
-function forgetRejectedToken(scope: Scope, auth: SettingsAuth): void {
-	if (auth.current() && scope.token === auth.token) scope.token = undefined;
-}
-
 function failure(scope: Scope, auth: SettingsAuth, error: unknown): Failure {
 	if (error instanceof CliError && error.auth) {
 		forgetRejectedToken(scope, auth);
@@ -171,165 +121,12 @@ const setStatus = (ctx: Ctx, scope: Scope, suffix = ""): void => {
 	ctx.ui.setStatus("ai-vault", `${base}${suffix}`);
 };
 
-/** End this binding's CLI session. The CLI deletes the token file. */
-async function lockNow(scope: Scope): Promise<void> {
-	const { token, unlocking, locking } = scope;
-	scope.token = undefined;
-	scope.epoch++;
-	scope.cancel.abort();
-	scope.cancel = new AbortController();
-	scope.items = 0;
-	const revoke = token && cli.available ? cli.run(["lock", "--token", token]) : undefined;
-	// A tokenless status can only adopt after the old token and any token
-	// minted by a superseded unlock have been cleaned up.
-	const pending = Promise.allSettled([locking, unlocking?.result, revoke, ...scope.pending]).then(() => {
-		if (scope.locking === pending) scope.locking = undefined;
-	});
-	scope.locking = pending;
-	await pending;
-}
-
-/** Args for a CLI call: this binding's token, or the machine-wide session. */
-const tokenArgs = ({ token }: { token?: string }): string[] => (token ? ["--token", token] : []);
-function callOpts(auth: SettingsAuth, signal?: AbortSignal) {
-	return { signal: auth.signal ?? signal, password: auth.password, current: auth.current };
-}
-
-function track<T>(scope: Scope, pending: Promise<T>): Promise<T> {
-	scope.pending.add(pending);
-	const done = () => { scope.pending.delete(pending); };
-	void pending.then(done, done);
-	return pending;
-}
-
-/** Share the reusable unlock, never the password or approval for an `every` call. */
-async function ensureUnlocked(scope: Scope, ctx: Ctx, signal?: AbortSignal): Promise<SettingsAuth | undefined> {
-	if (!cli.available) {
-		note(ctx, CLI_MISSING, "error");
-		return;
-	}
-	const binding = scope.cancel.signal;
-	const combined = signal ? AbortSignal.any([binding, signal]) : binding;
-	const current = () => !combined.aborted;
-	if (scope.locking) await untilAborted(scope.locking, combined);
-	if (!current()) return;
-	const title = tr("ai-vault · unlock", "ai-vault · 解锁");
-	const askPassword = (label: string, promptSignal: AbortSignal) => promptSecret(
-		dialogs(ctx),
-		title,
-		label,
-		promptSignal,
-		// A master password: the window offers to show what was typed (a typo is
-		// expensive), as the CLI's own window for it does.
-		(ask) => cli.withPromptLock(ask, { signal: promptSignal, current: () => !promptSignal.aborted }),
-		{ reveal: true },
-	);
-
-	const startUnlock = (attemptSignal: AbortSignal): Promise<UnlockModeName | false> => {
-		const adopt = async (result: StatusResult | UnlockResult, minted: boolean): Promise<UnlockModeName | false> => {
-			const mode = result.mode ?? (result.auto ? "never" : "time");
-			const token = !result.auto && mode !== "every" ? result.token ?? undefined : undefined;
-			if (attemptSignal.aborted) {
-				if (minted && token) await cli.run(["lock", "--token", token]).catch(() => undefined);
-				return false;
-			}
-			scope.items = result.items;
-			if (token) scope.token = token;
-			// Keep a normal token for cleanup in never mode, but do not use
-			// it for commands while the machine-wide session is available.
-			return mode;
-		};
-		return (async () => {
-			const existing = scope.token;
-			if (existing) {
-				try {
-					const status = await cli.json<StatusResult>(["status", ...tokenArgs({ token: existing })], { signal: attemptSignal });
-					return await adopt(status, false);
-				} catch (error) {
-					if (!(error instanceof CliError) || !error.auth) throw error;
-					if (attemptSignal.aborted) return false;
-					if (scope.token === existing) scope.token = undefined;
-				}
-			}
-			try {
-				// Let this finish even on cancellation so we can revoke any token it minted.
-				const status = await cli.adoptStatus<StatusResult>(sessionLabel(ctx));
-				return await adopt(status, true);
-			} catch (error) {
-				if (error instanceof CliError && error.needsUi === "password") return "every" as const;
-				if (!(error instanceof CliError) || !error.auth) throw error;
-			}
-			if (attemptSignal.aborted) return false;
-			const args = ["--requester", sessionLabel(ctx)];
-			let password: string | undefined;
-			if (process.platform !== "linux") {
-				try {
-					password = await cli.nativePassword(false, attemptSignal);
-					if (password === undefined && !attemptSignal.aborted) {
-						// Older binaries combine the dialog and mint. Let them
-						// finish so we can clean up a token even if cancelled.
-						return await adopt(await cli.open<UnlockResult>("unlock", args), true);
-					}
-				} catch (error) {
-					if (!(error instanceof CliError) || !error.needsUi) throw error;
-				}
-			}
-			password ??= await askPassword(tr("local store master password", "本地库主密码"), attemptSignal);
-			if (!password || attemptSignal.aborted) return false;
-			const result = await cli.open<UnlockResult>("unlock", [...args, "--password-stdin"], { stdin: `${password}\n` });
-			return await adopt(result, true);
-		})();
-	};
-
-	try {
-		// A new request must not join an attempt whose last waiter left.
-		while (scope.unlocking?.cancel.signal.aborted) {
-			await untilAborted(scope.unlocking.result.catch(() => undefined), combined);
-			if (!current()) return;
-		}
-		if (!scope.unlocking) {
-			const cancel = new AbortController();
-			const result = startUnlock(AbortSignal.any([binding, cancel.signal])).finally(() => {
-				if (scope.unlocking?.result === result) scope.unlocking = undefined;
-			});
-			scope.unlocking = { cancel, result, waiters: 0 };
-		}
-		const attempt = scope.unlocking;
-		attempt.waiters++;
-		let unlocked: UnlockModeName | false | undefined;
-		try {
-			unlocked = await untilAborted(attempt.result, combined);
-		} finally {
-			if (--attempt.waiters === 0) attempt.cancel.abort();
-		}
-		if (!unlocked || !current()) return;
-		if (unlocked !== "every") {
-			const owned = scope.token;
-			const token = unlocked === "never" ? undefined : owned;
-			return { token, signal: combined, current: () => current() && scope.token === owned };
-		}
-
-		const password = await track(scope, (async () => {
-			if (process.platform !== "linux") {
-				try {
-					const native = await cli.nativePassword(true, combined);
-					if (native !== undefined) return native;
-				} catch (error) {
-					if (!(error instanceof CliError) || !error.needsUi) throw error;
-				}
-			}
-			return askPassword(tr("master password (asked on every call)", "主密码（每次调用都会问）"), combined);
-		})());
-		if (!password || !current()) return;
-		const status = await cli.json<StatusResult>(["status"], { signal: combined, password });
-		if (!current() || status.mode !== "every") return;
-		scope.items = status.items;
-		return { password, signal: combined, current };
-	} catch (error) {
-		if (!current()) return;
-		if (error instanceof CliError && /not initialized/i.test(error.message)) note(ctx, NOT_INITIALIZED, "warning");
-		else note(ctx, `ai-vault: ${describe(error)}`, "error");
-	}
+function ensureUnlocked(scope: Scope, ctx: Ctx, signal?: AbortSignal) {
+	return unlockVault(scope, {
+		requester: sessionLabel(ctx),
+		dialogs: dialogs(ctx),
+		notify: (message, level) => note(ctx, message, level),
+	}, signal);
 }
 
 // ---------------------------------------------------------------- local vault
@@ -551,31 +348,6 @@ type VaultRunDetails = {
 	truncated?: boolean;
 };
 
-const LOCAL_FIELD_RE = /^(password|notes|field:[\w.\- ]{1,64}|[A-Za-z][A-Za-z0-9_-]{0,63})$/;
-
-/** One field of a local entry, by name. The value is never printed by the caller. */
-function localSecretOf(item: VaultItem, field: string): string | undefined {
-	const data = (item.data ?? {}) as Record<string, unknown>;
-	const text = (value: unknown): string | undefined => (typeof value === "string" && value.length > 0 ? value : undefined);
-	if (field === "password") {
-		return text(item.password) ?? text(data.password) ?? text(data[ITEM_TYPES[item.type]?.primary ?? ""]);
-	}
-	if (field === "notes") return text(item.notes);
-	if (field.startsWith("field:")) {
-		const name = field.slice(6);
-		return text(item.fields?.find((f) => f.name === name)?.value);
-	}
-	return text(data[field]);
-}
-
-interface LocalSecretRead {
-	name: string;
-	field: string;
-	reason?: string;
-	/** Confirmation window the host shows when the CLI asks the host to confirm the read. */
-	confirm: { title: string; message: string };
-}
-
 type LocalSecretResult =
 	| { ok: true; auth: SettingsAuth; itemName: string; value: string; uris: string[] }
 	| { ok: false; failure: Failure };
@@ -593,50 +365,9 @@ async function readLocalSecret(
 ): Promise<LocalSecretResult> {
 	const auth = await ensureUnlocked(scope, ctx, signal);
 	if (!auth) return { ok: false, failure: fail(LOCKED) };
-	const cancelled = () => fail(tr("cancelled: vault session changed", "已取消：密码库会话已更改"), true);
 	try {
-		const base = ["get", read.name, ...(read.reason ? ["--reason", read.reason] : []), ...tokenArgs(auth), "--json"];
-		const runRead = async (extra: string[] = [], stdin?: string): Promise<string> => {
-			// AI_VAULT_NO_UI: the confirmation is the host's window, with this
-			// caller's wording; the CLI's own window says the value enters the conversation.
-			const run = await cli.run([...base, ...extra], {
-				...callOpts(auth, signal),
-				...(stdin !== undefined ? { stdin } : {}),
-				env: { AI_VAULT_NO_UI: "1" },
-			});
-			if (!auth.current()) throw new CliError(EXIT.denied, undefined, "cancelled: vault session changed", "");
-			return run.stdout;
-		};
-		let stdout: string;
-		try {
-			stdout = await runRead();
-		} catch (error) {
-			if (!(error instanceof CliError) || error.needsUi !== "confirm") throw error;
-			const allowed = await confirmWindow(dialogs(ctx), read.confirm.title, read.confirm.message, auth.signal);
-			if (!auth.current()) return { ok: false, failure: cancelled() };
-			// Relaying is our privilege as the host: sign the answer under the
-			// host secret so the CLI can tell us from the model's own bash.
-			const token = auth.token ?? "";
-			const approval = cli.host.approve(token, read.name, allowed);
-			if (!approval) {
-				return {
-					ok: false,
-					failure: fail("cannot relay an approval: no host secret for this session — run /vault unlock again"),
-				};
-			}
-			stdout = await runRead(["--answer-stdin", "--approval", approval], allowed ? "y\n" : "n\n");
-			setStatus(ctx, scope, "·granted");
-		}
-		let item: VaultItem;
-		try {
-			item = JSON.parse(stdout) as VaultItem;
-		} catch {
-			return { ok: false, failure: fail("ai-vault returned an unreadable entry") };
-		}
-		const itemName = item.name ?? read.name;
-		const value = localSecretOf(item, read.field);
-		if (!value) return { ok: false, failure: fail(`Field "${read.field}" is empty or missing on item "${itemName}".`) };
-		return { ok: true, auth, itemName, value, uris: item.uris ?? [] };
+		const result = await readLocalField(auth, read, dialogs(ctx), signal, () => setStatus(ctx, scope, "·granted"));
+		return { ok: true, ...result };
 	} catch (error) {
 		if (error instanceof CliError && error.denied) setStatus(ctx, scope, "·denied");
 		return { ok: false, failure: failure(scope, auth, error) };
@@ -653,7 +384,7 @@ interface BrowserSecretRequest {
 	selector?: string;
 }
 
-/** Both Browse MCP and omp's tab.fillSecret use the local vault's signed read approval. */
+/** Adapt omp's tab.fillSecret request to the shared signed field read. */
 async function readBrowserSecret(
 	scope: Scope,
 	ctx: Ctx,
@@ -732,54 +463,17 @@ function vaultFillTool(scope: Scope, bw: BwState): ToolDefinition<typeof vaultFi
 		],
 		parameters: vaultFillParams,
 		async execute(_id, params, signal, _onUpdate, ctx) {
-			const { tab, ref, origin, source = "local" } = params;
-			const name = params.name.trim();
-			if (!name || !validTarget(params) || (source !== "local" && source !== "bitwarden")) {
-				return fail("Expected a login, numeric tab, password ref and exact HTTPS origin (HTTP only on loopback).");
-			}
-			const launch = browseLaunch();
-			if (!launch) return fail("Browse CLI not found. Install browse or set AI_VAULT_BROWSE_BIN to its absolute path.");
-			const target = `origin=${origin} tab=${tab} ref=${ref}`;
-			let password: string;
-			let uris: string[];
-			let current: () => void;
-			let fillSignal = signal;
-			if (source === "bitwarden") {
-				const approved = await approveItem(bw, bitwardenHost(ctx), "fill", "Bitwarden: fill in Browse", name,
-					"password", `Browse: ${target}\nFill the password only; do not submit.`, signal);
-				if (!approved) return fail("User declined the browser fill.", true);
-				current = approved.assertCurrent;
-				// Check the URIs from the very same read as the password, not cached list metadata.
-				const { login } = await getItemById(approved.session, approved.item.id, signal);
-				if (!login?.password) return fail("No password on this Bitwarden login.");
-				uris = (login.uris ?? []).map(u => u.uri ?? "");
-				password = login.password;
-			} else {
-				const read = await readBrowserSecret(scope, ctx, { name, tab: String(tab), url: origin, selector: ref, reason: `Browse ${target}` }, signal);
-				if (!read.ok) return read.failure;
-				fillSignal = read.auth.signal;
-				current = () => { if (!read.auth.current()) throw new Error("Vault session changed."); };
-				uris = read.uris;
-				password = read.value;
-			}
-			current();
-			if (uris.length && !uris.some(uri => matchesOrigin(uri, origin))) {
-				return fail("The login origin does not match a saved URI. Password not sent to Browse.");
-			}
-			if (!uris.length) {
-				const allowed = await confirmWindow(dialogs(ctx), tr("Confirm login origin", "确认登录网站"), tr(
-					`No saved URI for ${forDialog(name)}. Fill its password once at ${origin} (tab ${tab}, ${ref})?`,
-					`「${forDialog(name)}」没有保存网址。允许本次将密码填入 ${origin}（标签页 ${tab}，${ref}）吗？`,
-				), fillSignal);
-				if (!allowed) return fail("Login origin not approved.", true);
-				current();
-			}
 			try {
-				await fillPassword(launch, params, password, fillSignal);
+				const sub = subagentId(ctx);
+				await fillLogin(params, bw, bitwardenHost(ctx), {
+					requester: sub ? `subagent ${forDialog(sub, 32)}` : "main session",
+					dialogs: dialogs(ctx),
+					unlock: () => ensureUnlocked(scope, ctx, signal),
+					onGranted: () => setStatus(ctx, scope, "·granted"),
+				}, signal);
 			} catch (error) {
-				return fail(describe(error));
+				return fail(describe(error), error instanceof CliError && error.denied);
 			}
-			await auditEvent("fill", `success source=${source} item="${forDialog(name)}" ${target}`, sessionLabel(ctx));
 			return { content: [{ type: "text", text: "Password filled. No submit requested." }], details: { ok: true } };
 		},
 	};
@@ -2208,7 +1902,7 @@ function commandHandler(scope: Scope, bw: BwState) {
 
 export default function aiVault(pi: ExtensionAPI): void {
 	const omp = isOmpHost(pi);
-	const scope: Scope = { epoch: 0, items: 0, cancel: new AbortController(), pending: new Set() };
+	const scope = newScope();
 	const bw = newBwState();
 	pi.registerTool(vaultListTool(scope));
 	pi.registerTool(vaultGetTool(scope, bw));

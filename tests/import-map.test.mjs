@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { bitwardenItems, filterItems, isSecretField, localItemToBitwarden, parseItemType } from "../packages/pi-ai-vault/src/import-map.ts";
+import { bitwardenItems, filterItems, isSecretField, localItemToBitwarden, parseItemType } from "@xiaolikt/ai-vault-sdk/import-map";
 
 const login = (name, extra = {}) => ({
 	id: extra.id,

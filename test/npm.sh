@@ -44,9 +44,10 @@ PINS="$(cd "$ROOT" && node -e '
 const root = require("./package.json");
 const ext = require("./packages/pi-ai-vault/package.json");
 const wrong = [];
-if (ext.version !== root.version) wrong.push("extension " + ext.version);
+const sdk = require("./packages/sdk/package.json");
+if (ext.dependencies?.[sdk.name] !== "^" + sdk.version) wrong.push("SDK dependency");
 for (const [name, version] of Object.entries(root.optionalDependencies ?? {})) if (version !== root.version) wrong.push(name + " " + version);
-for (const [name, version] of Object.entries(ext.dependencies ?? {})) if (version !== root.version) wrong.push("extension -> " + name + " " + version);
+if (ext.dependencies?.[root.name] !== root.version) wrong.push("plugin CLI dependency");
 if (wrong.length) { console.log(wrong.join(", ")); process.exit(1); }
 ' 2>&1)"
 [[ -z "$PINS" ]] && ok "the version and its pins agree ($VERSION)" || bad "pins disagree with $VERSION: $PINS"

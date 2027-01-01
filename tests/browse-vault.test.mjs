@@ -7,7 +7,7 @@ import { answers, bind, cleanUpOnExit, dialogTrace, makeCtx, saveDrafts, setSett
 const dir = useMocks();
 cleanUpOnExit(dir);
 const { default: aiVault } = await import("../packages/pi-ai-vault/src/index.ts");
-const { validTarget } = await import("../packages/pi-ai-vault/src/browse.ts");
+const { validTarget } = await import("@xiaolikt/ai-vault-sdk/browse");
 const target = { name: "Demo", tab: 123, ref: "e2", origin: "https://example.org" };
 const PW = "correct horse battery";
 const dummy = "demo-'\"`$-密码";

@@ -42,7 +42,7 @@
 	"files": [
 		"bin",
 		"crates",
-		"packages",
+		"packages/pi-ai-vault",
 		"Cargo.toml",
 		"Cargo.lock",
 		"install.sh",
@@ -54,14 +54,18 @@
 	"scripts": {
 		"build:cli": "cargo build --release",
 		"stage:npm": "bash scripts/stage-npm.sh",
-		"pretest": "cargo build --release",
+		"pretest": "npm run build:sdk && cargo build --release",
 		"test": "node --import tsx --test tests/*.test.mjs",
 		"test:cli": "bash test/cli.sh",
 		"test:npm": "bash test/npm.sh",
+		"test:hosts": "node test/hosts.mjs",
 		"test:cargo": "cargo test",
 		"test:smoke": "bash test/smoke.sh",
 		"typecheck": "tsc --noEmit",
-		"test:json": "bash test/json-contract.sh"
+		"test:json": "bash test/json-contract.sh",
+		"build:sdk": "tsc -p packages/sdk/tsconfig.json",
+		"prepare": "npm run build:sdk",
+		"pretypecheck": "npm run build:sdk"
 	},
 	"devDependencies": {
 		"@earendil-works/pi-coding-agent": "^1.5.0",
@@ -74,5 +78,14 @@
 		"extensions": [
 			"./packages/pi-ai-vault/src/index.ts"
 		]
-	}
+	},
+	"dependencies": {
+		"@xiaolikt/ai-vault-sdk": "^0.1.0"
+	},
+	"workspaces": [
+		"packages/sdk"
+	],
+	"bundleDependencies": [
+		"@xiaolikt/ai-vault-sdk"
+	]
 }
