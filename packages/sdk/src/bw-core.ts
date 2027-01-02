@@ -22,6 +22,7 @@ import type { Draft, Field, ItemType, VaultItem } from "./types.js";
 import { CliError, npmShimLaunch, type CliLaunch } from "./cli.js";
 import { approvalDecision, getSettingsSafe, settingsCli, type ApprovalAction, type Settings, type SettingsAuth } from "./settings.js";
 import { tr } from "./i18n.js";
+import { loginPassword } from "./entry.js";
 import { LOCAL_FIELD_RE, readLocalField } from "./field.js";
 import { forDialog, untilAborted, type PromptHost } from "./prompt.js";
 import { scrubText } from "./scrub.js";
@@ -713,6 +714,7 @@ export interface BitwardenSaveResult {
 }
 
 export interface BitwardenCreateRequest {
+	password?: string;
 	name: string;
 	type: ItemType;
 	/** The type's own non-secret fields, by Bitwarden's names. Values the model gave. */
@@ -829,6 +831,7 @@ async function nameTaken(st: BwState, session: string, name: string, signal?: Ab
 
 /** What `bw_edit` changes on one item. Every member is optional: what is left out stays as it is. */
 export interface BitwardenEditRequest {
+	password?: string;
 	/** The item: its name, its id, or whatever else resolves to exactly one item. */
 	item: string;
 	/** A new name for the item. */
@@ -1018,11 +1021,13 @@ async function applyBitwardenEdit(
 			throw new Error(`"${field}" is a secret field: name it in \`secrets\` so the user types it in a dialog`);
 		}
 	}
+	const password = loginPassword(req.password, undefined, req.secrets);
 	const customFields = req.customFields ?? {};
 	const customSecrets = req.customSecrets ?? [];
 	// Refused before any window: a named secret the type does not have, a
 	// custom field given both ways, or one to remove and to set.
 	const wanted = secretsToAskForEdit(req);
+	if (password !== undefined) wanted.push("password");
 	const planned = planCustomFields(customFields, customSecrets);
 	const removing = new Set((req.removeCustomFields ?? []).map((name) => normalizeCustomFieldName(name)));
 	for (const name of [...planned.fields.map((f) => f.name), ...planned.hidden]) {
@@ -1083,7 +1088,7 @@ async function applyBitwardenEdit(
 	assertCurrent();
 	const typed = new Map<string, string>();
 	for (const field of wanted) {
-		const value = await options.askSecret(`${item.name} · ${field}`, signal);
+		const value = field === "password" && password !== undefined ? password : await options.askSecret(`${item.name} · ${field}`, signal);
 		assertCurrent();
 		if (!value) throw new Error("Cancelled.");
 		typed.set(field, value);
@@ -1661,13 +1666,8 @@ export async function saveLocalItemToBitwarden(
 /**
  * Create an item in Bitwarden directly, with nothing in the local store.
  *
- * The model supplies the name, the type and the non-secret fields; every
- * secret field of that type is typed by the user, in a window, one at a time,
- * and goes from that window to `bw create item`: the value is in no argv, no
- * conversation and no result. A secret the model filled in is refused here as
- * well as by the tool, so this cannot be used to slip one in. The item is
- * built through the same mapping the local → Bitwarden copy uses, so its
- * JSON is the shape `bw` has already been taking.
+ * Login passwords can be supplied explicitly or collected through the host.
+ * Other secrets come from individual prompts. The payload travels on stdin.
  */
 export async function createBitwardenItem(
 	st: BwState,
@@ -1700,12 +1700,14 @@ function planCreate(req: BitwardenCreateRequest) {
 	}
 	// Which secrets and custom fields there will be is settled before the
 	// first window, so nothing is refused after the user has typed anything.
+	const password = loginPassword(req.password, kind, req.secrets);
 	const secrets = secretsToAsk(kind, req.secrets);
 	const planned = planCustomFields(req.customFields, req.customSecrets);
-	return { given, secrets, planned };
+	return { given, secrets, planned, password };
 }
 
 export interface BwCreateInput {
+	password?: string;
 	name: string;
 	type?: string;
 	username?: string;
@@ -1729,7 +1731,7 @@ export async function createFromTool(
 	const kind = parseItemType(input.type) ?? (input.type ? undefined : "login");
 	if (!kind) throw new Error(`unknown type "${input.type}" — login, note, card, identity, sshkey, bankaccount, driverslicense, passport`);
 	const req: BitwardenCreateRequest = {
-		name: input.name.trim(), type: kind, username: input.username, notes: input.notes,
+		name: input.name.trim(), type: kind, username: input.username, notes: input.notes, password: input.password,
 		uris: input.uri ? [input.uri] : [], fields: input.fields, secrets: input.secrets,
 		customFields: input.customFields, customSecrets: input.customSecrets,
 	};
@@ -1754,8 +1756,8 @@ export async function createFromTool(
 	const allowed = decision === "allow" || await host.confirm(
 		tr("Bitwarden · create item", "Bitwarden · 新建条目"),
 		tr(
-			`Create the ${kind} "${forDialog(req.name)}" in Bitwarden?${shown.length ? `\n${shown.join("\n")}` : ""}${folder ? `\nFolder: ${forDialog(folder, 80)}` : ""}\n\nA window opens next for each hidden field. Nothing enters the conversation.`,
-			`在 Bitwarden 新建${kind}「${forDialog(req.name)}」吗？${shown.length ? `\n${shown.join("\n")}` : ""}${folder ? `\n文件夹: ${forDialog(folder, 80)}` : ""}\n\n接下来每个隐藏字段弹一个窗口。密钥不会进入对话。`,
+			`Create the ${kind} "${forDialog(req.name)}" in Bitwarden?${shown.length ? `\n${shown.join("\n")}` : ""}${folder ? `\nFolder: ${forDialog(folder, 80)}` : ""}\n\nMissing secrets will be requested separately.`,
+			`在 Bitwarden 新建${kind}「${forDialog(req.name)}」吗？${shown.length ? `\n${shown.join("\n")}` : ""}${folder ? `\n文件夹: ${forDialog(folder, 80)}` : ""}\n\n未提供的密钥将另行询问。`,
 		),
 		signal,
 	);
@@ -1780,7 +1782,7 @@ async function writeNewItem(
 	host: BwHost,
 	req: BitwardenCreateRequest,
 	options: BitwardenCreateOptions,
-	{ given, secrets, planned }: ReturnType<typeof planCreate>,
+	{ given, secrets, planned, password }: ReturnType<typeof planCreate>,
 	signal?: AbortSignal,
 ): Promise<BitwardenSaveResult> {
 	const kind = req.type;
@@ -1795,7 +1797,7 @@ async function writeNewItem(
 	}
 	const data: Record<string, string> = { ...given };
 	for (const field of secrets) {
-		const value = await options.askSecret(`${req.name} · ${field}`, signal);
+		const value = field === "password" && password !== undefined ? password : await options.askSecret(`${req.name} · ${field}`, signal);
 		assertCurrent();
 		// promptSecret answers undefined for a window closed or left empty:
 		// either way the user stopped, and nothing is created.

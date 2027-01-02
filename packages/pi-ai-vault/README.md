@@ -29,23 +29,37 @@ Do not install `pi-bitwarden` or `omp-vault` as well: they register the same `bw
 
 ## Tools
 
-| Tool | What it does | Model sees the secret? |
+| Tool | What it does | Secret in tool result? |
 |---|---|---|
 | `vault_list` | local store metadata | no |
 | `vault_get` | read one entry's metadata: local store first, then Bitwarden; a Bitwarden hit follows `bitwarden.import` (ask / import) | no |
 | `vault_run` | run one command with a local entry's secret in `$VAULT_SECRET`; output scrubbed | no |
 | `vault_fill` | Fill a local or Bitwarden password in OpenCode Browse MCP without submitting | no |
-| `vault_add` | store one, any Bitwarden type (login, note, card, identity, sshkey, bankaccount, driverslicense, passport); secret fields are typed in a dialog | no |
+| `vault_add` | create or update a local entry with an optional login password | no |
 | `vault_import` | copy matching Bitwarden entries into the local store after confirmation | no |
 | `bw_save` | copy one local entry back to Bitwarden (asks first) | no |
 | `vault_export` | copy local entries back to Bitwarden in one confirmed batch | no |
 | `bw_list` / `bw_run` / `bw_clipboard` / `bw_reveal` | live Bitwarden through the `bw` CLI | no (`bw_reveal` excepted) |
-| `bw_create` | create a Bitwarden item directly (asks first; the user types each secret in a window) | no |
+| `bw_create` | create a Bitwarden item with an optional login password | no |
 | `bw_edit` | change one Bitwarden item in place: only what you name, after a window lists every change | no |
 | `bw_delete` | delete one Bitwarden item; its trash by default, for good with `permanent: true` (asks every time) | no |
 | `bw_inject` | inject into the bash env (**pi only**; omp does not register it) | no |
 | `ente_list` | Ente Auth entry metadata | no |
 | `ente_code` | one current TOTP/Steam code, confirmed per call | yes, user-approved on the spot |
+
+### Saving an available login password
+
+For a login password the agent has already obtained or generated, pass the
+top-level `password` argument to `vault_add`, `bw_create` or `bw_edit`.
+The password goes to the CLI on stdin. Confirmation settings still apply.
+The write result omits the password, but the host may retain tool arguments
+in its transcript or logs. Never ask the user to paste a password into chat.
+
+Omit `password` to prompt privately on creation or keep the current password
+on update. For a manual Bitwarden password change, use `secrets: ["password"]`
+instead. Keep passwords out of `fields` and `notes`. This option never unlocks
+a vault or changes its master password.
+
 
 `bw_list` reads the Bitwarden CLI's local list on every call. Use `search: "sshKey"` to list SSH keys and their fingerprints, or search by name, username, any URI, or fingerprint. If a recent change is missing, retry with `sync: true` to sync with the server first. This reuses the current unlock while it remains valid.
 

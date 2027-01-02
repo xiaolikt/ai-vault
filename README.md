@@ -216,7 +216,7 @@ ai-vault [--dir DIR] [--json] <command>
 | `lock --token T \| --all` | drop a token (`--all` ends every session on the machine) |
 | `list --token T` | entry metadata (name/username/URI); no passwords |
 | `get <name> [--reason R] [--answer-stdin]` | read one entry; a confirm window opens unless a grant is live |
-| `add --name N [--type TYPE] [--field NAME[=VALUE]]… [--secret NAME=VALUE]… [--username U] [--uri U] [--notes N] [--password-stdin] [--yes]` | create/update any type; a hidden field left out is typed in a dialog (`--secret` is for a host that already asked) |
+| `add --name N [--type TYPE] [--field NAME[=VALUE]]… [--username U] [--uri U] [--notes N] [--password-stdin or --secrets-stdin] [--yes]` | create or update an entry using a dialog or stdin |
 | `save --yes [--file F]` | read an array of entries as JSON and write them (the import path) |
 | `remove <name> [--yes]` | delete (quote names with spaces) |
 | `grant <name> [--minutes N]` / `revoke <name\|--all>` | a standing read grant (default 5 min, max 60); `grant` costs the master password |
@@ -258,18 +258,18 @@ cannot sign an "allow".
 
 ## Extension tools
 
-| Tool | What it does | Tier | Model sees the secret? |
+| Tool | What it does | Tier | Secret in tool result? |
 |---|---|---|---|
 | `vault_list` | local store metadata | read | no |
 | `vault_get` | read one entry's metadata: **local store first, Bitwarden second**; a Bitwarden hit follows `bitwarden.import` (ask / import) | read | no |
 | `vault_run` | run one command with a local entry's secret in `$VAULT_SECRET`; output scrubbed | exec | no |
 | `vault_fill` | Fill a local or Bitwarden password in OpenCode Browse MCP without submitting | exec | no |
-| `vault_add` | store one, any type; secret fields are typed in a dialog | write | no |
+| `vault_add` | create or update a local entry with an optional login password | write | no |
 | `vault_import` | copy Bitwarden items of every type into the local store, field for field (asks first) | write | no |
 | `vault_export` | copy local entries into Bitwarden, a batch behind one window; updates the originals, creates and links the rest | write | no |
 | `bw_save` | copy one local entry into Bitwarden; updates the original when it has a Bitwarden source id (asks first) | write | no |
 | `bw_list` | live Bitwarden metadata | read | no |
-| `bw_create` | create a Bitwarden item directly; the user types each secret in a window (asks first by default) | write | no |
+| `bw_create` | create a Bitwarden item with an optional login password | write | no |
 | `bw_edit` | change one Bitwarden item in place; by default a window lists the changes first | write | no |
 | `bw_delete` | delete one Bitwarden item: to its trash by default (restorable for 30 days), for good with `permanent: true`; asks every time | write | no |
 | `bw_run` | run one command with `$VAULT_SECRET` in its env; output scrubbed | exec | no |
@@ -318,31 +318,32 @@ a person's name, the key's fingerprint…); it never shows a password, card
 number or code, private key, PIN, account or document number, a hidden custom
 field, a TOTP seed, or a secure note's body. `get` returns the whole entry.
 
-The `vault_add` tool takes `type` and `fields` the same way. A secret field the
-model fills in itself is refused: those are typed by the user in a dialog, one
-window per field.
+### Saving an available login password
 
-`bw_create` makes an item in Bitwarden with nothing in the local store. The
-model gives the name, the type and the non-secret fields; the type's own
-secret (a login's password, a card's code, an SSH key's private key) is typed
-by the user in a window, as `ai-vault add` asks for it, and any further secret
-(a login's TOTP seed, a card's number) only when the request names it in
-`secrets` — a window left empty cannot be told from one closed, so a secret
-the item may well lack is not asked for uninvited. A secret the model filled
-in, a field the type does not have, or a name that is already in the vault is
-refused before any window opens. Custom fields go two ways: ones the model can
-supply (`customFields`, name → value) are stored as plain text; ones that are
-secrets — an API key, a recovery code — are named in `customSecrets`, typed by
-the user and stored hidden, and a name given both ways is refused. The item
-goes to `bw create item` as JSON on
-stdin: it is in no argv, no conversation and no result, and only the id comes
-back. A name that exists is an update, so that is `bw_save`'s job.
+For a login password the agent has already obtained or generated, pass the
+top-level `password` argument to `vault_add`, `bw_create` or `bw_edit`.
+The password goes to the CLI on stdin. Confirmation settings still apply.
+The write result omits the password, but the host may retain tool arguments
+in its transcript or logs. Never ask the user to paste a password into chat.
+
+Omit `password` to prompt privately on creation or keep the current password
+on update. For a manual Bitwarden password change, use `secrets: ["password"]`
+instead. Keep passwords out of `fields` and `notes`. This option never unlocks
+a vault or changes its master password.
+
+For CLI callers, `ai-vault add --name Example --password-stdin` reads one
+line for the primary secret on both create and update. Use `--secrets-stdin`
+with a JSON object for multiline values or multiple hidden fields. Avoid
+passing secrets in command-line arguments.
+
+`bw_create` accepts plain custom fields in `customFields`. List hidden custom
+field names in `customSecrets` to collect their values privately. List other
+hidden fields such as a TOTP seed in `secrets`.
 
 `bw_edit` changes one Bitwarden item in place, with nothing in the local store. You name what
 changes — fields, the name, notes, URIs, custom fields — and everything you leave out stays as
 it is, including what only Bitwarden keeps: collections, favourites, attachments, password
-history, and a URI's match rule. A field named with `""` is cleared. A secret to change is
-named in `secrets` and typed by the user in a window, after a window that lists every change
+history, and a URI's match rule. A field named with `""` is cleared. For manual entry, name the secret in `secrets` and enter it privately. The confirmation lists each change
 as `field: before → after`, each secret as dots on both sides. A custom field the item lacks is
 added; `removeCustomFields` takes one away; `folder` moves the item to a folder that exists.
 A request that changes nothing is refused without a window, and so is one that names a secret

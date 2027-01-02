@@ -178,7 +178,7 @@ enum Cmd {
         #[arg(long, value_name = "HEX")]
         approval: Option<String>,
     },
-    /// Create or update an entry of any type; the secret is typed in a dialog
+    /// Create or update an entry using a dialog or stdin
     Add {
         #[arg(long)]
         name: String,
@@ -200,7 +200,10 @@ enum Cmd {
         /// it, NAME=VALUE; repeatable. Never printed, never in a window.
         #[arg(long = "secret", value_name = "NAME=VALUE")]
         secrets: Vec<String>,
-        /// Read the secret from stdin instead of a dialog
+        /// Read a JSON object of hidden fields from stdin, including on updates
+        #[arg(long, conflicts_with_all = ["password_stdin", "secrets"])]
+        secrets_stdin: bool,
+        /// Read the primary secret from stdin for a create or update
         #[arg(long)]
         password_stdin: bool,
         /// Skip the "save this?" confirm window (the user already approved)
@@ -414,12 +417,14 @@ fn dispatch(cmd: Cmd, paths: &Paths, json: bool) -> Outcome {
         Cmd::Get { name, token, reason, answer_stdin, approval } => {
             get(paths, &out, token, &name, reason.as_deref(), answer_stdin, approval)
         }
-        Cmd::Add { name, r#type, username, uri, notes, fields, secrets, password_stdin, yes, token } => add(
-            paths,
-            &out,
-            token,
-            AddRequest { name, r#type, username, uri, notes, fields, secrets, password_stdin, yes },
-        ),
+        Cmd::Add { name, r#type, username, uri, notes, fields, secrets, secrets_stdin, password_stdin, yes, token } => {
+            add(
+                paths,
+                &out,
+                token,
+                AddRequest { name, r#type, username, uri, notes, fields, secrets, secrets_stdin, password_stdin, yes },
+            )
+        }
         Cmd::LinkBitwarden { token, yes } => link_bitwarden(paths, &out, token.as_deref(), yes),
         Cmd::Save { token, file, yes } => save(paths, &out, token, file, yes),
         Cmd::Remove { name, yes, token } => remove(paths, &out, token, &name, yes),
@@ -2188,6 +2193,7 @@ struct AddRequest {
     notes: Option<String>,
     fields: Vec<String>,
     secrets: Vec<String>,
+    secrets_stdin: bool,
     password_stdin: bool,
     yes: bool,
 }
@@ -2256,6 +2262,29 @@ fn add(paths: &Paths, out: &Out, token: Option<String>, req: AddRequest) -> Outc
         }
         data.insert(field, serde_json::Value::String(value.to_string()));
     }
+    if req.secrets_stdin {
+        let supplied: std::collections::BTreeMap<String, String> = serde_json::from_str(&read_stdin_text()?)
+            .map_err(|_| Fault::Usage("expected a JSON object of hidden fields on stdin".into()))?;
+        for (field, value) in supplied {
+            if !kind.fields().contains(&field.as_str()) || !is_secret_field(kind, &field) || value.is_empty() {
+                return Err(Fault::Usage("invalid or empty hidden field on stdin".into()));
+            }
+            if data.contains_key(&field) {
+                return Err(Fault::Usage("duplicate hidden field".into()));
+            }
+            to_type.retain(|name| name != &field);
+            data.insert(field, serde_json::Value::String(value));
+        }
+    }
+    if req.password_stdin {
+        let primary = kind.primary_field().ok_or_else(|| Fault::Usage("this type has no primary secret".into()))?;
+        if data.contains_key(primary) {
+            return Err(Fault::Usage("duplicate primary secret".into()));
+        }
+        if !to_type.iter().any(|name| name == primary) {
+            to_type.push(primary.into());
+        }
+    }
     // The conventional flags feed the login fields and the shared notes.
     if kind == ItemType::Login {
         if let Some(user) = req.username.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
@@ -2320,8 +2349,8 @@ fn add(paths: &Paths, out: &Out, token: Option<String>, req: AddRequest) -> Outc
             "{action}{}\n{}",
             if meta.is_empty() { String::new() } else { format!("\n{}", meta.join("\n")) },
             tr(
-                "A window opens next for each hidden field. Nothing enters the conversation.",
-                "接下来每个隐藏字段弹一个窗口。密码不会进入对话。"
+                "Supplied hidden fields are masked. Missing required secrets will be requested separately.",
+                "已提供的隐藏字段以掩码显示。缺失的必填密钥将另行询问。"
             )
         );
         match dialog::confirm(tr("ai-vault · save to local store", "ai-vault · 保存到本地库"), &message) {
@@ -2341,7 +2370,7 @@ fn add(paths: &Paths, out: &Out, token: Option<String>, req: AddRequest) -> Outc
     let mut secret_fields: Vec<String> = to_type;
     if fresh {
         if let Some(field) = primary {
-            if !data.contains_key(field) {
+            if !data.contains_key(field) && !secret_fields.iter().any(|name| name == field) {
                 secret_fields.push(field.to_string());
             }
         }
@@ -2431,9 +2460,7 @@ fn finish_add(
     if let Some(record) = value.as_object_mut() {
         record.insert("fields".into(), json!(kind.fields()));
     }
-    out.value(value, || {
-        format!("saved \"{name}\" as a {} (hidden fields typed in the dialog, not shown)", kind_label(kind))
-    });
+    out.value(value, || format!("saved \"{name}\" as a {} (hidden fields omitted)", kind_label(kind)));
     Ok(())
 }
 

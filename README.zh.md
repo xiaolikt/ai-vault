@@ -152,7 +152,7 @@ ai-vault [--dir DIR] [--json] <命令>
 | `lock --token T \| --all` | 丢掉令牌（`--all` 清空本机所有会话） |
 | `list --token T` | 条目元数据（名称/用户名/URI），没有密码 |
 | `get <名字> [--reason R] [--answer-stdin]` | 读一条；没有授权时先弹确认窗 |
-| `add --name N [--type TYPE] [--field NAME[=VALUE]]… [--secret NAME=VALUE]… [--username U] [--uri U] [--notes N] [--password-stdin] [--yes]` | 新增/更新任意类型；没给的隐藏字段弹窗输（`--secret` 给已经问过用户的宿主用） |
+| `add --name N [--type TYPE] [--field NAME[=VALUE]]… [--username U] [--uri U] [--notes N] [--password-stdin 或 --secrets-stdin] [--yes]` | 通过弹窗或标准输入新建或更新条目 |
 | `save --yes [--file F]` | 从 stdin 读一组条目 JSON，批量写入（导入用） |
 | `remove <名字> [--yes]` | 删除（带空格的名称加引号） |
 | `grant <名字> [--minutes N]` / `revoke <名字\|--all>` | 手动给/撤读授权（默认 5 分钟，上限 60）；`grant` 要主密码 |
@@ -187,18 +187,18 @@ ai-vault get <条目> --token <T> --answer-stdin --approval <hex> <<< 'y'
 
 ## 插件里的工具
 
-| 工具 | 作用 | 等级 | 模型看到密码？ |
+| 工具 | 作用 | 等级 | 结果含密钥？ |
 |---|---|---|---|
 | `vault_list` | 本地库元数据 | read | 否 |
 | `vault_get` | 读一条的元数据：**先本地库，再 Bitwarden**；命中后按 `bitwarden.import` 处理 | read | 否 |
 | `vault_run` | 用本地条目的密钥（`$VAULT_SECRET`）跑一条命令，输出擦洗 | exec | 否 |
 | `vault_fill` | 把本地或 Bitwarden 登录密码填入 OpenCode Browse MCP 标签页，不提交 | exec | 否 |
-| `vault_add` | 存一条，任意类型；秘密字段在弹窗里输 | write | 否 |
+| `vault_add` | 新建或更新本地条目，登录密码可直接传入或手动输入 | write | 否 |
 | `vault_import` | 把 Bitwarden 每种类型的条目按字段抄进本地库（先确认） | write | 否 |
 | `bw_save` | 把本地单条条目复制到 Bitwarden；有来源 ID 时更新原条目（先确认） | write | 否 |
 | `vault_export` | 把本地条目批量复制到 Bitwarden，整批一个确认窗；有来源的更新，其余新建并关联 | write | 否 |
 | `bw_list` | 查在线 Bitwarden 元数据 | read | 否 |
-| `bw_create` | 直接在 Bitwarden 新建条目，不经过本地库；模型给非密钥字段，用户在窗口里逐个输入密钥（默认先确认） | write | 否 |
+| `bw_create` | 在 Bitwarden 新建条目，可直接传入登录密码 | write | 否 |
 | `bw_edit` | 原地修改一个 Bitwarden 条目：只改你点名的，其余保持原样；默认先弹窗列出改动 | write | 否 |
 | `bw_delete` | 删除一个 Bitwarden 条目：默认进回收站（30 天内可恢复），`permanent: true` 则彻底删除；每次都确认 | write | 否 |
 | `bw_run` | 用 `$VAULT_SECRET` 跑一条命令，输出擦洗 | exec | 否 |
@@ -238,11 +238,17 @@ ai-vault add --name server --type sshkey --field publicKey="ssh-ed25519 AAAA"   
 
 `list` 显示类型和非秘密字段（持卡人、品牌、有效期、人名、密钥指纹……）；绝不显示密码、卡号和 CVV、私钥、PIN、账号和证件号、隐藏的自定义字段、TOTP 种子、安全笔记的正文。`get` 返回整条。
 
-`vault_add` 工具同样接受 `type` 和 `fields`。模型自己填秘密字段会被拒绝：那些由用户在弹窗里输，一个字段一个窗口。
+### 保存 Agent 已有的登录密码
 
-`bw_create` 直接在 Bitwarden 新建条目，本地库不留任何东西。模型给出名称、类型和非密钥字段；该类型自己的密钥（登录的密码、卡的 CVV、SSH 的私钥）由用户在窗口里输入，与 `ai-vault add` 问的是同一个；其余密钥（登录的 TOTP 种子、卡的卡号）只有请求在 `secrets` 里点名时才问——窗口留空和关掉分不出来，所以条目很可能没有的密钥不主动问。模型自己填了密钥、字段不属于该类型、或者名称已在保险库里，都会在弹任何窗口之前被拒绝。自定义字段分两种：模型能给的在 `customFields` 里（名称 → 值），按纯文本存；属于密钥的（API 密钥、恢复码）只在 `customSecrets` 里给出名称，由用户输入并按隐藏类型存；同一个名字两边都给会被拒绝。条目以 JSON 经 stdin 交给 `bw create item`：不进 argv、不进对话、不进结果，只返回 id。名称已存在属于更新，那是 `bw_save` 的事。
+Agent 已获取或生成登录密码时，可通过 `vault_add`、`bw_create` 或 `bw_edit` 的顶层参数 `password` 直接保存。密码通过标准输入传给 CLI，写入仍遵循已有的确认设置。工具结果不回显密码，但宿主可能在会话记录或日志中保留工具参数。请勿让用户把密码发到聊天里。
 
-`bw_edit` 原地修改一个 Bitwarden 条目，不经过本地库。你点名要改什么——字段、名称、备注、URI、自定义字段——没点到的保持原样，包括只有 Bitwarden 才有的：集合、收藏、附件、密码历史、URI 的匹配规则。字段给 `""` 即清空。要改的密钥在 `secrets` 里点名，由用户在窗口输入；在那之前先弹一个窗，按 `字段: 原值 → 新值` 列出全部改动，密钥两边都显示为圆点。条目没有的自定义字段会被添加；`removeCustomFields` 删除一个；`folder` 把条目移到已有文件夹。没有任何改动的请求不弹窗直接拒绝，点名了该类型没有的密钥也一样。类型不能改：那是另一个条目了。
+省略 `password` 时，新建登录条目会弹窗询问密码，更新条目则保留原密码。如需手工修改 Bitwarden 登录密码，改用 `secrets: ["password"]`。请勿把密码放进 `fields` 或 `notes`。此参数不能解锁保险库或修改主密码。
+
+命令行调用 `ai-vault add --name Example --password-stdin` 可从标准输入读取一行密码，新建和更新都适用。多行密码或多个隐藏字段可用 `--secrets-stdin` 读取 JSON 对象。请勿把密码写进命令行参数。
+
+`bw_create` 支持在 `customFields` 中传入明文自定义字段。在 `customSecrets` 中指定隐藏自定义字段名，或在 `secrets` 中指定 TOTP 种子等其他密钥字段，由用户在窗口中输入。
+
+`bw_edit` 原地修改一个 Bitwarden 条目，不经过本地库。你点名要改什么——字段、名称、备注、URI、自定义字段——没点到的保持原样，包括只有 Bitwarden 才有的：集合、收藏、附件、密码历史、URI 的匹配规则。字段给 `""` 即清空。手动输入时，在 `secrets` 里点名，由用户在窗口输入；在那之前先弹一个窗，按 `字段: 原值 → 新值` 列出全部改动，密钥两边都显示为圆点。条目没有的自定义字段会被添加；`removeCustomFields` 删除一个；`folder` 把条目移到已有文件夹。没有任何改动的请求不弹窗直接拒绝，点名了该类型没有的密钥也一样。类型不能改：那是另一个条目了。
 
 `bw_delete` 删除一个 Bitwarden 条目（`bw delete item`）。确认窗显示真正匹配到的那一条（名称和用户名），并且不管 `bitwarden.confirm` 怎么设，每次调用都会弹窗：删除永远不会被放行。不带 `permanent: true` 时条目进入 Bitwarden 回收站，30 天内可恢复；带上则窗口明说，条目彻底删除。引用匹配不到、或匹配到多条时，什么也不删。本地库里从该条目导入的那一份是独立的副本，不受影响。
 

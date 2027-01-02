@@ -35,8 +35,9 @@ import { ITEM_TYPES, isSecretField, parseItemType } from "@xiaolikt/ai-vault-sdk
 import type { Draft, ItemType, ItemSummary } from "@xiaolikt/ai-vault-sdk/types";
 import { registerEnte } from "./ente.js";
 import { isOmpHost, onSessionLeave, sessionLabel, subagentId, withTier } from "./host.js";
-import { confirmWindow, forDialog, promptSecret, promptText, type PromptHost } from "@xiaolikt/ai-vault-sdk/prompt";
+import { confirmWindow, forDialog, promptSecret, type PromptHost } from "@xiaolikt/ai-vault-sdk/prompt";
 import { settingsCli, type Settings, type SettingsAuth } from "@xiaolikt/ai-vault-sdk/settings";
+import { saveEntry, passwordDescription, type EntryInput } from "@xiaolikt/ai-vault-sdk/entry";
 import { importFile, importProviderEntries, exportLocalEntries, type ExportDetails, type ExportRequest } from "@xiaolikt/ai-vault-sdk/transfer";
 import { fillLogin } from "@xiaolikt/ai-vault-sdk/browse";
 
@@ -523,6 +524,7 @@ function vaultRunTool(scope: Scope): ToolDefinition<typeof vaultRunParams, Vault
 }
 
 const vaultAddParams = Type.Object({
+	password: Type.Optional(Type.String({ minLength: 1, description: passwordDescription })),
 	name: Type.String({ description: "Entry name to create or update, e.g. 'github'" }),
 	type: Type.Optional(
 		Type.String({
@@ -551,37 +553,15 @@ const vaultAddParams = Type.Object({
 function vaultAddTool(scope: Scope): ToolDefinition<typeof vaultAddParams, { ok?: boolean; item?: string }> {
 	const tool: ToolDefinition<typeof vaultAddParams, { ok?: boolean; item?: string }> = {
 		name: "vault_add",
-		label: "Vault: store a secret via dialog",
+		label: "Vault: save a local entry",
 		description:
-			"Create or update an entry of any Bitwarden type in the machine-wide ai-vault store (login, note, card, identity, sshkey, " +
-			"bankaccount, driverslicense, passport). You supply the name, the type and its non-secret fields. " +
-			"Secret fields (password, card number and code, private key, PIN, SSN…) are typed by the user in a desktop window: " +
-			"leave them empty, they are NEVER accepted from you and NEVER returned. Do not ask the user to paste a secret into the chat.",
-		promptSnippet: "Save a local vault entry; the user types the password in a window.",
+			"Create or update a local vault entry. Use password for an already obtained login password. " +
+			"Leave it out for manual entry on creation or to keep the stored password on update. Never ask for secrets in chat. " +
+			"Use fields only for non-secret values. No secret is returned.",
+		promptSnippet: "Save a local vault entry with an available login password or a user prompt.",
 		parameters: vaultAddParams,
 		async execute(_id, params, signal, _onUpdate, ctx) {
-			const kind = parseItemType(params.type);
-			if (!kind) {
-				return fail(`unknown type "${params.type}" — login, note, card, identity, sshkey, bankaccount, driverslicense, passport`);
-			}
-			// A secret field the model filled in is refused rather than stored:
-			// only the user types secrets, in a dialog.
-			const fields: Record<string, string | undefined> = {};
-			for (const [field, value] of Object.entries(params.fields ?? {})) {
-				if (value !== undefined && value !== "" && isSecretField(kind, field)) {
-					return fail(`"${field}" is a secret field: leave it empty so the user types it in a dialog`);
-				}
-				fields[field] = value === "" ? undefined : value;
-			}
-			const result = await saveLocalEntry(scope, ctx, {
-				name: params.name,
-				type: kind,
-				username: params.username,
-				uri: params.uri,
-				notes: params.notes,
-				fields,
-				signal,
-			});
+			const result = await saveLocalEntry(scope, ctx, { ...params, signal });
 			const ok = result.startsWith("saved ");
 			return {
 				content: [{ type: "text" as const, text: result }],
@@ -635,6 +615,7 @@ const bwSaveParams = Type.Object({
 });
 
 const bwCreateParams = Type.Object({
+	password: Type.Optional(Type.String({ minLength: 1, description: passwordDescription })),
 	name: Type.String({ description: "Name for the new Bitwarden item" }),
 	type: Type.Optional(
 		Type.String({
@@ -659,7 +640,7 @@ const bwCreateParams = Type.Object({
 		Type.Array(Type.String(), {
 			description:
 				"Further secret fields the user should also type in a window, by Bitwarden's name (a login's 'totp', a card's 'number', an identity's 'ssn'). " +
-				"The type's own secret (a login's password, a card's code, an SSH key's privateKey) is always asked for; a type with none of its own (note, identity) asks for nothing unless a field is named here.",
+				"Missing primary secrets are requested in a window; a type with none of its own (note, identity) asks for nothing unless a field is named here.",
 		}),
 	),
 	customFields: Type.Optional(
@@ -781,12 +762,12 @@ function bwCreateTool(bw: BwState): ToolDefinition<typeof bwCreateParams, Create
 		label: "Bitwarden: create an item",
 		description:
 			"Create a new item directly in Bitwarden (bw create item), with nothing in the local ai-vault store. " +
-			"You supply the name, the type and its non-secret fields; every secret field of that type (password, card number and code, private key, PIN, SSN…) is typed by the user in a desktop window, one at a time. " +
-			"A secret you filled in is refused instead of stored. The type's own secret is always asked for; name any other in `secrets` (a login's 'totp', a card's 'number') to have it typed too. " +
+			"Use password for an already obtained login password or omit it for manual input. " +
+			"Name additional hidden fields in secrets to have the user enter them privately. " +
 			"Custom fields: plain-text ones in `customFields`; ones the user should type (an API key, a recovery code) are named in `customSecrets` and stored hidden. " +
 			"Confirmation follows bitwarden.confirmCreate (default on). Never returns secret values. " +
 			"A name that is already in the vault is refused: that is an update, so use bw_save on a local entry instead.",
-		promptSnippet: "Create a Bitwarden item; the user types each secret in a window.",
+		promptSnippet: "Create a Bitwarden item with an available login password or manual input.",
 		promptGuidelines: [
 			"Never ask the user for a secret in the chat: name the field and let the window collect it.",
 			"bw_create makes a new item. To change one that exists, import it (vault_get falls back to Bitwarden) and use bw_save.",
@@ -799,7 +780,7 @@ function bwCreateTool(bw: BwState): ToolDefinition<typeof bwCreateParams, Create
 				if (result.denied) return fail(`user denied creating "${params.name}" in Bitwarden — do not retry`, true);
 				const { kind, saved } = result;
 				return {
-					content: [{ type: "text" as const, text: `Created the Bitwarden ${kind} "${saved.name}" (${saved.id}). Secrets were typed in windows, not shown.` }],
+					content: [{ type: "text" as const, text: `Created the Bitwarden ${kind} "${saved.name}" (${saved.id}). Secret values omitted.` }],
 					details: saved,
 				};
 			} catch (error) {
@@ -811,6 +792,7 @@ function bwCreateTool(bw: BwState): ToolDefinition<typeof bwCreateParams, Create
 }
 
 const bwEditParams = Type.Object({
+	password: Type.Optional(Type.String({ minLength: 1, description: passwordDescription })),
 	item: Type.String({ description: "The Bitwarden item to change: name or id (see bw_list); must match exactly one item" }),
 	name: Type.Optional(Type.String({ description: "A new name for the item" })),
 	username: Type.Optional(Type.String({ description: "Login: the new username. \"\" clears it" })),
@@ -854,9 +836,9 @@ function bwEditTool(bw: BwState): ToolDefinition<typeof bwEditParams, EditDetail
 		description:
 			"Change one Bitwarden item in place (bw edit item), with nothing in the local ai-vault store. " +
 			"You name what changes: fields, the name, notes, URIs, custom fields; everything you leave out stays as it is, including what only Bitwarden keeps (folder aside, collections, favourites, attachments, password history). " +
-			"A secret to change is named in `secrets` and typed by the user in a window. By default bitwarden.confirmEdit shows the changes first. " +
+			"Set password directly for an available login password, or name the field in secrets for manual input. By default bitwarden.confirmEdit shows the changes first. " +
 			"Never returns secret values. For a new item use bw_create; to delete, bw_delete.",
-		promptSnippet: "Change a Bitwarden item; the user types any new secret in a window.",
+		promptSnippet: "Change a Bitwarden item, optionally supplying a new login password.",
 		promptGuidelines: [
 			"Name only what should change. An empty string clears a field; leaving it out keeps it.",
 			"Never ask the user for a secret in the chat: name the field in `secrets` and let the window collect it.",
@@ -899,97 +881,19 @@ function vaultExportTool(scope: Scope, bw: BwState): ToolDefinition<typeof vault
 	};
 	return withTier(tool, "write");
 }
-interface SaveRequest {
-	name?: string;
-	type?: ItemType;
-	username?: string;
-	uri?: string;
-	notes?: string;
-	/** The type's own fields, NAME=VALUE; a value of `undefined` means "typed in a dialog". */
-	fields?: Record<string, string | undefined>;
-	signal?: AbortSignal;
-}
 
-/** Save one entry, following the CLI's dialog windows through the host UI. */
-async function saveLocalEntry(scope: Scope, ctx: Ctx, req: SaveRequest): Promise<string> {
-	const auth = await ensureUnlocked(scope, ctx, req.signal);
-	if (!auth) return LOCKED;
-	const dialogSignal = auth.signal ?? req.signal;
-	let name = req.name?.trim() ?? "";
-	if (!name) {
-		const entered = await promptText(dialogs(ctx), tr("ai-vault · new entry", "ai-vault · 新条目"), tr("name", "名称"), dialogSignal);
-		name = entered?.trim() ?? "";
+async function saveLocalEntry(scope: Scope, ctx: Ctx, req: EntryInput & { signal?: AbortSignal }): Promise<string> {
+	let auth: SettingsAuth | undefined;
+	try {
+		const saved = await saveEntry(req, dialogs(ctx), async () => (auth = await ensureUnlocked(scope, ctx, req.signal)), req.signal);
+		if (!saved) return LOCKED;
+		if (saved.created) scope.items++;
+		setStatus(ctx, scope);
+		return `saved "${saved.item}" as a ${saved.type} (hidden fields omitted)`;
+	} catch (error) {
+		if (auth && error instanceof CliError && error.auth) forgetRejectedToken(scope, auth);
+		return error instanceof CliError && error.denied ? error.message : `ai-vault: ${describe(error)}`;
 	}
-	if (!name) return "cancelled: no entry name";
-
-	const kind = req.type ?? "login";
-	const args = ["add", "--name", name, "--type", kind, ...tokenArgs(auth)];
-	if (req.username !== undefined) args.push("--username", req.username);
-	if (req.uri?.trim()) args.push("--uri", req.uri.trim());
-	if (req.notes?.trim()) args.push("--notes", req.notes.trim());
-	const secrets = new Map<string, string>();
-	const shown: string[] = [];
-	for (const [field, value] of Object.entries(req.fields ?? {})) {
-		if (value === undefined) shown.push(`${field} ••••`);
-		else {
-			args.push("--field", `${field}=${value}`);
-			shown.push(`${field} ${isSecretField(kind, field) ? "••••" : forDialog(value, 120)}`);
-		}
-	}
-	const flush = () => {
-		// --secret args are re-added on every attempt: the CLI is stateless.
-		for (let i = args.length - 1; i >= 0; i--) if (args[i] === "--secret") args.splice(i, 2);
-		for (const [field, value] of secrets) args.push("--secret", `${field}=${value}`);
-	};
-	for (let attempt = 0; attempt < 8; attempt++) {
-		flush();
-		try {
-			const run = await cli.run([...args, "--json"], { ...callOpts(auth, req.signal) });
-			const saved = JSON.parse(run.stdout) as { item?: string; created?: boolean; type?: string };
-			if (saved.created) scope.items += 1;
-			setStatus(ctx, scope);
-			return `saved "${saved.item ?? name}" as a ${saved.type ?? kind} (hidden fields entered in dialogs, not shown)`;
-		} catch (error) {
-			if (!(error instanceof CliError) || !error.needsUi) {
-				if (error instanceof CliError && error.auth) forgetRejectedToken(scope, auth);
-				return error instanceof CliError && error.denied ? error.message : `ai-vault: ${describe(error)}`;
-			}
-			if (error.needsUi === "confirm") {
-				const meta = [
-					...shown,
-					req.username?.trim() ? tr(`Username: ${forDialog(req.username, 60)}`, `用户名: ${forDialog(req.username, 60)}`) : "",
-					req.uri?.trim() ? `URI: ${forDialog(req.uri, 120)}` : "",
-					req.notes?.trim() ? tr(`Notes: ${forDialog(req.notes, 120)}`, `备注: ${forDialog(req.notes, 120)}`) : "",
-				]
-					.filter(Boolean)
-					.join("\n");
-				const ok = await confirmWindow(
-					dialogs(ctx),
-					tr("ai-vault · save to local store", "ai-vault · 保存到本地库"),
-					tr(
-						`Save the ${kind} entry "${forDialog(name)}".${meta ? `\n${meta}` : ""}\nA window opens next for each hidden field. Nothing enters the conversation.`,
-						`保存${kind}条目「${forDialog(name)}」。${meta ? `\n${meta}` : ""}\n接下来每个隐藏字段弹一个窗口。密码不会进入对话。`,
-					),
-					dialogSignal,
-				);
-				if (!ok) return `user denied saving "${name}"`;
-				args.push("--yes");
-				continue;
-			}
-			if (error.needsUi === "text") {
-				const entered = await promptText(dialogs(ctx), `ai-vault · ${name}`, tr("username (optional)", "用户名（可留空）"), dialogSignal);
-				if (entered === undefined) return "cancelled";
-				args.push("--username", entered);
-				continue;
-			}
-			// needsUi === "password": one hidden field at a time, named by the CLI.
-			const field = error.field ?? ITEM_TYPES[kind].primary ?? "password";
-			const password = await promptSecret(dialogs(ctx), tr("ai-vault · password", "ai-vault · 密码"), `${name} · ${field}`, dialogSignal);
-			if (!password) return "cancelled: no password entered";
-			secrets.set(field, password);
-		}
-	}
-	return "cancelled: the save dialog did not settle";
 }
 
 async function importBitwarden(

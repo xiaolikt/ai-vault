@@ -27,23 +27,30 @@ omp plugin install npm:pi-ai-vault  # omp，同一个包
 
 ## 工具
 
-| 工具 | 作用 | 模型看到密码？ |
+| 工具 | 作用 | 结果含密钥？ |
 |---|---|---|
 | `vault_list` | 本地库条目元数据 | 否 |
 | `vault_get` | 读一条的元数据：**先本地库，再 Bitwarden**；Bitwarden 命中按 `bitwarden.import` 处理（问 / 导入） | 否 |
 | `vault_run` | 用本地条目的密钥（`$VAULT_SECRET`）跑一条命令，输出擦洗 | 否 |
 | `vault_fill` | 把本地或 Bitwarden 登录密码填入 OpenCode Browse MCP 标签页，不提交 | 否 |
-| `vault_add` | 存一条，Bitwarden 的全部类型（登录、笔记、银行卡、身份、SSH 密钥、银行账户、驾照、护照）；秘密字段在弹窗里输 | 否 |
+| `vault_add` | 新建或更新本地条目，登录密码可直接传入或手动输入 | 否 |
 | `vault_import` | 确认后将匹配的 Bitwarden 条目导入本地库 | 否 |
 | `bw_save` | 把本地单条条目复制回 Bitwarden（先确认） | 否 |
 | `vault_export` | 把本地条目批量复制回 Bitwarden，整批一次确认 | 否 |
 | `bw_list` / `bw_run` / `bw_clipboard` / `bw_reveal` | 在线 Bitwarden（`bw` CLI） | 否，`bw_reveal` 除外 |
-| `bw_create` | 直接在 Bitwarden 新建条目（先确认；用户在窗口里输入每个密钥） | 否 |
+| `bw_create` | 在 Bitwarden 新建条目，可直接传入登录密码 | 否 |
 | `bw_edit` | 原地修改一个 Bitwarden 条目：只改点名的，先弹窗列出全部改动 | 否 |
 | `bw_delete` | 删除一个 Bitwarden 条目；默认进回收站，`permanent: true` 彻底删除（每次都确认） | 否 |
 | `bw_inject` | 注入 bash 环境（**仅 pi**，omp 不注册） | 否 |
 | `ente_list` | Ente Auth 条目元数据 | 否 |
 | `ente_code` | 当前 TOTP/Steam 验证码（默认每次确认） | 是，除非 `ente.confirm` 关闭 |
+
+### 保存 Agent 已有的登录密码
+
+Agent 已获取或生成登录密码时，可通过 `vault_add`、`bw_create` 或 `bw_edit` 的顶层参数 `password` 直接保存。密码通过标准输入传给 CLI，写入仍遵循已有的确认设置。工具结果不回显密码，但宿主可能在会话记录或日志中保留工具参数。请勿让用户把密码发到聊天里。
+
+省略 `password` 时，新建登录条目会弹窗询问密码，更新条目则保留原密码。如需手工修改 Bitwarden 登录密码，改用 `secrets: ["password"]`。请勿把密码放进 `fields` 或 `notes`。此参数不能解锁保险库或修改主密码。
+
 
 `bw_list` 每次都会重新读取 Bitwarden CLI 的本地列表。用 `search: "sshKey"` 可以列出 SSH 密钥及其指纹，也可以按名称、用户名、任一 URI 或指纹搜索。若缺少刚更新的条目，带上 `sync: true` 重试即可先同步服务器。在当前解锁会话仍有效时，无需再次输入主密码。
 
