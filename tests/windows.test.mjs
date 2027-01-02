@@ -84,6 +84,12 @@ function fakeNpm(dir, { wrapper = true, platform = "hoisted", dispatcher = true 
 	mkdirSync(plugin, { recursive: true });
 	const src = join(ROOT, "packages", "pi-ai-vault", "src");
 	for (const name of readdirSync(src)) copyFileSync(join(src, name), join(plugin, name));
+	// The vault CLI wrapper moved into the SDK: the tree carries it too.
+	const sdkSrc = join(ROOT, "packages", "sdk", "src");
+	const sdk = join(nm, "@xiaolikt", "ai-vault-sdk");
+	mkdirSync(join(sdk, "src"), { recursive: true });
+	copyFileSync(join(ROOT, "packages", "sdk", "package.json"), join(sdk, "package.json"));
+	for (const name of readdirSync(sdkSrc)) copyFileSync(join(sdkSrc, name), join(sdk, "src", name));
 	if (dispatcher) {
 		const pkg = join(nm, "@xiaolikt", "ai-vault");
 		mkdirSync(join(pkg, "bin"), { recursive: true });
@@ -110,7 +116,7 @@ function fakeNpm(dir, { wrapper = true, platform = "hoisted", dispatcher = true 
 		mkdirSync(join(nm, ".bin"), { recursive: true });
 		writeFileSync(join(nm, ".bin", WIN32 ? "ai-vault.cmd" : "ai-vault"), cmdShim("..\\@xiaolikt\\ai-vault\\bin\\ai-vault.cjs"));
 	}
-	return { nm, cli: join(plugin, "cli.ts") };
+	return { nm, cli: join(nm, "@xiaolikt", "ai-vault-sdk", "src", "cli.ts") };
 }
 
 function scratch() {
