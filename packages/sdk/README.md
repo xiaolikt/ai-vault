@@ -24,10 +24,16 @@ export function bind(host: BwHost) {
 }
 ```
 
-Use `runBitwardenCommand` for scrubbed command output and `browse.fillLogin`
+Use `runLocalCommand` or `runBitwardenCommand` for scrubbed command output and `browse.fillLogin`
 for a password fill. Only pass the approved field from `field.readLocalField`
 to its intended destination. A normal shutdown drops local state. Only an
 explicit user lock clears the machine's saved Bitwarden session.
+
+The `transfer` module handles live imports, JSON file imports and exports.
+Use `exportLocalEntries` for both single and batch copies. It asks before reading
+full entries. Check each result for a warning before retrying a copy. The new
+CLI links a successful export under the store lock. CLI 0.25 checks the
+revision and saves the link in two separate calls.
 
 Use `approvalDecision` for provider policy. The CLI evaluates
 `ai-vault approval <action> [--item-id <resolved-id>] --json` against the

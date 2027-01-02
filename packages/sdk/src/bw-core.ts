@@ -22,7 +22,8 @@ import type { Draft, Field, ItemType, VaultItem } from "./types.js";
 import { CliError, npmShimLaunch, type CliLaunch } from "./cli.js";
 import { approvalDecision, getSettingsSafe, settingsCli, type ApprovalAction, type Settings, type SettingsAuth } from "./settings.js";
 import { tr } from "./i18n.js";
-import { forDialog, untilAborted } from "./prompt.js";
+import { LOCAL_FIELD_RE, readLocalField } from "./field.js";
+import { forDialog, untilAborted, type PromptHost } from "./prompt.js";
 import { scrubText } from "./scrub.js";
 
 /** A timer handle, whoever made it (Node's has unref; a host's may have clear). */
@@ -940,6 +941,7 @@ export function planItemEdit(
 	}
 
 	// Custom fields: by name, case-sensitively as Bitwarden keeps them.
+	const beforeCustomChanges = changes.length;
 	const oldCustom = Array.isArray(before.fields) ? (before.fields as Record<string, unknown>[]).map(objectBlock) : [];
 	const custom = oldCustom.map((field) => ({ ...field }));
 	const removed = new Set((req.removeCustomFields ?? []).map((name) => name.trim()).filter(Boolean));
@@ -965,13 +967,13 @@ export function planItemEdit(
 	};
 	for (const field of planned.fields) setCustom(field.name, field.value, 0, false);
 	for (const name of planned.hidden) setCustom(name, EDIT_SECRET_PLACEHOLDER, 1, true);
-	if (changes.some((c) => c.field !== "name" && c.field !== "notes")) patch.fields = after;
+	if (changes.length > beforeCustomChanges) patch.fields = after;
 
 	return { changes, patch: { ...patch, [key]: next } };
 }
 
 /** Stands for a secret in the patch until the user has typed it. */
-const EDIT_SECRET_PLACEHOLDER = "\u0000ai-vault:secret\u0000";
+const EDIT_SECRET_PLACEHOLDER = Symbol("typed secret");
 
 /**
  * Change one item in Bitwarden in place, with nothing in the local store.
@@ -993,6 +995,29 @@ export async function editBitwardenItem(
 	options: BitwardenEditOptions,
 	signal?: AbortSignal,
 ): Promise<BitwardenEditResult> {
+	try {
+		return await applyBitwardenEdit(st, host, req, options, signal);
+	} catch (error) {
+		if (!(error instanceof Error && error.message === "User declined the edit.")) {
+			await auditEvent("bw.edit", `error item="${forDialog(req.item, 80)}"`, host.sessionLabel);
+		}
+		throw error;
+	}
+}
+
+async function applyBitwardenEdit(
+	st: BwState,
+	host: BwHost,
+	req: BitwardenEditRequest,
+	options: BitwardenEditOptions,
+	signal?: AbortSignal,
+): Promise<BitwardenEditResult> {
+	for (const [field, value] of Object.entries(req.fields ?? {})) {
+		const types = (Object.keys(ITEM_TYPES) as ItemType[]).filter(type => ITEM_TYPES[type].fields.includes(field));
+		if (value && types.length && types.every(type => isSecretField(type, field))) {
+			throw new Error(`"${field}" is a secret field: name it in \`secrets\` so the user types it in a dialog`);
+		}
+	}
 	const customFields = req.customFields ?? {};
 	const customSecrets = req.customSecrets ?? [];
 	// Refused before any window: a named secret the type does not have, a
@@ -1005,6 +1030,12 @@ export async function editBitwardenItem(
 	}
 	const session = await ensureUnlocked(st, host, signal);
 	const assertCurrent = sessionGuard(st, session, signal);
+	const folder = req.folder?.trim();
+	if (folder && !options.folderId) {
+		const resolved = await findBitwardenFolder(st, host, folder, signal);
+		assertCurrent();
+		options = { ...options, folderId: resolved.id, folderName: resolved.name };
+	}
 	const item = await resolveItem(st, session, req.item, signal);
 	if (!item.id) throw new Error(`Bitwarden item "${item.name}" has no id, so it cannot be edited.`);
 	assertCurrent();
@@ -1025,16 +1056,21 @@ export async function editBitwardenItem(
 			throw new Error(`"${field}" is not a secret field of a ${kind}.${own.length ? ` Its secret fields: ${own.join(", ")}.` : ""}`);
 		}
 	}
-	const { changes, patch } = planItemEdit(before, kind, req, planned);
+	for (const field of Object.keys(req.fields ?? {})) {
+		if (!ITEM_TYPES[kind].fields.includes(field)) throw new Error(`"${field}" is not a field of a ${kind}.`);
+		if (req.fields?.[field] && isSecretField(kind, field)) throw new Error(`"${field}" is a secret field: use secrets instead`);
+	}
+	const { changes, patch } = planItemEdit(before, kind, { ...req, secrets: wanted }, planned);
+	if (options.folderId && options.folderId !== before.folderId) {
+		changes.push({ field: "folder", before: "(current)", after: forDialog(options.folderName || options.folderId, 80) });
+	}
 	if (changes.length === 0) throw new Error(`nothing to change on "${item.name}": every field already holds the value given.`);
 
 	const lines = changes.slice(0, 20).map((c) => `${c.field}:  ${c.before}  →  ${c.after}`);
 	const more = changes.length > 20 ? `\n… and ${changes.length - 20} more` : "";
-	const folder = options.folderName ?? "";
 	const approved = await approveEdit(
 		host,
 		`Item:  ${item.name}${item.username ? ` (user: ${item.username})` : ""}\n\n${lines.join("\n")}${more}` +
-			(folder ? `\nFolder: ${forDialog(folder, 80)}` : "") +
 			"\n\nFields not listed stay as they are.",
 		signal,
 	);
@@ -1052,11 +1088,12 @@ export async function editBitwardenItem(
 		if (!value) throw new Error("Cancelled.");
 		typed.set(field, value);
 	}
+	const typedCustom = new Map<string, string>();
 	for (const name of planned.hidden) {
 		const value = await options.askSecret(`${item.name} · ${name}`, signal);
 		assertCurrent();
 		if (!value) throw new Error("Cancelled.");
-		typed.set(name, value);
+		typedCustom.set(name, value);
 	}
 	// Every placeholder is the whole value of the field it sits under, and
 	// that field has a typed secret by now: the type's own under its name,
@@ -1071,7 +1108,7 @@ export async function editBitwardenItem(
 	}
 	const nextFields = Array.isArray(patch.fields)
 		? (patch.fields as Record<string, unknown>[]).map((field) => {
-				const secret = field.value === EDIT_SECRET_PLACEHOLDER ? typed.get(String(field.name)) : undefined;
+				const secret = field.value === EDIT_SECRET_PLACEHOLDER ? typedCustom.get(String(field.name)) : undefined;
 				if (field.value === EDIT_SECRET_PLACEHOLDER && secret === undefined) throw new Error("a secret was not typed; Bitwarden was left unchanged");
 				return field.value === EDIT_SECRET_PLACEHOLDER ? { ...field, value: secret } : field;
 			})
@@ -1083,7 +1120,6 @@ export async function editBitwardenItem(
 	if (patch.name !== undefined) payload.name = patch.name;
 	if (patch.notes !== undefined) payload.notes = patch.notes;
 	if (nextFields) payload.fields = nextFields;
-	if (JSON.stringify(payload).includes(EDIT_SECRET_PLACEHOLDER)) throw new Error("a secret was not typed; Bitwarden was left unchanged");
 	const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString("base64");
 	assertCurrent();
 	await runBw(["edit", "item", item.id], { session, input: `${encoded}\n`, signal });
@@ -1452,7 +1488,7 @@ export async function approveItem(
 	return { session, item, assertCurrent };
 }
 
-export type BitwardenMeta = { id: string; name: string; username: string; uri: string };
+export type BitwardenMeta = Pick<LiteItem, "id" | "name" | "username" | "uri" | "type">;
 
 /** Metadata only. Unlocks Bitwarden (master-password window) on first use. */
 export async function queryBitwarden(
@@ -1471,7 +1507,7 @@ export async function queryBitwarden(
 	if (query) {
 		items = items.filter((item) => `${item.name}\n${item.username}\n${item.uris.join("\n")}`.toLowerCase().includes(query));
 	}
-	return items.map((item) => ({ id: item.id, name: item.name, username: item.username, uri: item.uri }));
+	return items.map((item) => ({ id: item.id, name: item.name, username: item.username, uri: item.uri, type: item.type }));
 }
 
 /**
@@ -1485,6 +1521,7 @@ export async function pullBitwardenItems(
 	search: string | undefined,
 	signal?: AbortSignal,
 	auth?: SettingsAuth,
+	approved?: readonly BitwardenMeta[],
 ): Promise<Draft[]> {
 	signal = requestSignal(signal, auth);
 	const session = await ensureUnlocked(st, host, signal, auth);
@@ -1492,7 +1529,20 @@ export async function pullBitwardenItems(
 	assertCurrent();
 	const raw: unknown = await runBwJson(["list", "items"], session, signal);
 	assertCurrent();
-	return filterItems(bitwardenItems(raw), search);
+	if (!approved) return filterItems(bitwardenItems(raw), search);
+	// The list may have changed while the confirmation was open. Match the
+	// approved identities, never a second search that could include new items.
+	if (!Array.isArray(raw)) throw new Error("invalid Bitwarden item list");
+	const byId = new Map(raw.map(item => [item.id, item]));
+	return bitwardenItems(approved.map(entry => {
+		const item = byId.get(entry.id);
+		const current = item && toLite(item);
+		if (!entry.id || !current || current.name !== entry.name || current.type !== entry.type
+			|| current.username !== entry.username || current.uri !== entry.uri) {
+			throw new Error("Bitwarden entry changed after preview; retry the import");
+		}
+		return item;
+	}));
 }
 
 export type BitwardenHit = { draft: Draft; label: string };
@@ -1962,12 +2012,7 @@ export interface RunRequest {
 	timeout?: number;
 }
 
-/** Validate before prompting. Only scrubbed output and metadata reach the adapter. */
-export async function runBitwardenCommand(st: BwState, host: BwHost, params: RunRequest, cwd: string, signal?: AbortSignal) {
-	const field = (params.field ?? "password").trim();
-	if (field !== "privateKey" && !FIELD_RE.test(field)) {
-		throw new Error(`Invalid field "${field}". Use password | privateKey | totp | code | notes | field:<name>.`);
-	}
+function commandOptions(params: Pick<RunRequest, "command" | "env" | "timeout">) {
 	if (!params.command.trim()) throw new Error("Command is empty.");
 	const envName = normalizeEnvName(params.env ?? "VAULT_SECRET");
 	const timeoutInput = params.timeout;
@@ -1975,6 +2020,57 @@ export async function runBitwardenCommand(st: BwState, host: BwHost, params: Run
 		typeof timeoutInput === "number" && Number.isFinite(timeoutInput)
 			? Math.min(600, Math.max(1, Math.trunc(timeoutInput)))
 			: 120;
+	return { envName, timeoutMs: seconds * 1000 };
+}
+
+export interface LocalCommandHost {
+	dialogs: PromptHost;
+	unlock(): Promise<SettingsAuth | undefined>;
+	onGranted?(): void;
+	subagent?: string;
+	cwd: string;
+}
+
+/** Resolve a local field and send it directly to the scrubbed command runner. */
+export async function runLocalCommand(
+	params: Omit<RunRequest, "item"> & { name: string; reason?: string; cwd?: string },
+	host: LocalCommandHost, signal?: AbortSignal,
+) {
+	const field = (params.field ?? "password").trim();
+	if (!LOCAL_FIELD_RE.test(field)) {
+		throw new Error(`Invalid field "${field}". Use password | notes | field:<name> | a data field name.`);
+	}
+	const { envName, timeoutMs } = commandOptions(params);
+	const cwd = params.cwd?.trim() || host.cwd;
+	const sub = host.subagent;
+	const auth = await host.unlock();
+	if (!auth) return undefined;
+	const read = await readLocalField(auth, {
+		name: params.name, field, reason: params.reason,
+		confirm: {
+			title: tr("ai-vault · run with local secret", "ai-vault · 用本地密钥运行命令"),
+			message: tr(
+				`Entry: ${forDialog(params.name)}\nField: ${field}\nRequester: ${sub ? `subagent ${forDialog(sub, 32)}` : "main session"}\nReason: ${forDialog(params.reason ?? "(none given)", 120)}\nEnv: $${envName}\nCwd: ${cwd}\nCommand:\n${params.command}\n\n`,
+				`条目: ${forDialog(params.name)}\n字段: ${field}\n请求方: ${sub ? `子代理 ${forDialog(sub, 32)}` : "主会话"}\n原因: ${forDialog(params.reason ?? "(未说明)", 120)}\n环境变量: $${envName}\n工作目录: ${cwd}\n命令:\n${params.command}\n\n`,
+			) + tr(
+				"Allowing lets the same requester read it again for 5 minutes. The value goes into the command's environment. Output is scrubbed.",
+				"允许后 5 分钟内同一请求方可再次读取。值只进入命令的环境变量，命令输出会被擦洗。",
+			),
+		},
+	}, host.dialogs, signal, host.onGranted);
+	const active = requestSignal(signal, auth);
+	if (!auth.current() || active?.aborted) throw new Error("Cancelled: vault session changed.");
+	const result = await runWithSecret({ envName, value: read.value, command: params.command, cwd, timeoutMs, signal: active });
+	return { ...result, itemName: read.itemName, envName, field };
+}
+
+/** Validate before prompting. Only scrubbed output and metadata reach the adapter. */
+export async function runBitwardenCommand(st: BwState, host: BwHost, params: RunRequest, cwd: string, signal?: AbortSignal) {
+	const field = (params.field ?? "password").trim();
+	if (field !== "privateKey" && !FIELD_RE.test(field)) {
+		throw new Error(`Invalid field "${field}". Use password | privateKey | totp | code | notes | field:<name>.`);
+	}
+	const { envName, timeoutMs } = commandOptions(params);
 	const approved = await approveItem(
 		st,
 		host,
@@ -1990,7 +2086,7 @@ export async function runBitwardenCommand(st: BwState, host: BwHost, params: Run
 	approved.assertCurrent();
 	const { value, itemName } = await secretOf(approved.session, approved.item, field, signal);
 	approved.assertCurrent();
-	const r = await runWithSecret({ envName, value, command: params.command, cwd, timeoutMs: seconds * 1000, signal });
+	const r = await runWithSecret({ envName, value, command: params.command, cwd, timeoutMs, signal });
 	await auditEvent("run", `allow env=${envName} item="${itemName}" field=${field} exit=${r.code}`, st.sessionLabel);
 	return { ...r, itemName, envName, field };
 }

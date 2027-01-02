@@ -1869,3 +1869,27 @@ test("a garbled CLI answer is a clean error, not a parse exception", async () =>
 		rmSync(box, { recursive: true, force: true });
 	}
 });
+
+test("bw_edit moves folders alone and keeps built-in and custom secrets independent", async () => {
+	const b = bind(aiVault, true);
+	const ctx = makeCtx().ctx;
+	const id = await editableItem(b, ctx, "FolderOnly");
+	answers.questions(dir, "y");
+	const moved = await b.tool("bw_edit", { item: "FolderOnly", folder: "Personal" }, ctx);
+	assert.equal(moved.isError, undefined, textOf(moved));
+	assert.equal(moved.details.changes, 1);
+	assert.equal(storedItem(id).folderId, "folder-2");
+	answers.questions(dir, "y");
+	writeFileSync(join(dir, "entry-passwords"), "native-test-pw\ncustom-test-pw\n");
+	const changed = await b.tool("bw_edit", {
+		item: "FolderOnly", secrets: ["password"], customSecrets: ["password"],
+	}, ctx);
+	assert.equal(changed.isError, undefined, textOf(changed));
+	assert.equal(storedItem(id).login.password, "native-test-pw");
+	assert.equal(storedItem(id).fields.find(f => f.name === "password").value, "custom-test-pw");
+	assert.doesNotMatch(JSON.stringify(changed), /native-test-pw|custom-test-pw/);
+	answers.questions(dir, "y");
+	const custom = await b.tool("bw_edit", { item: "FolderOnly", customFields: { notes: "custom note" } }, ctx);
+	assert.equal(custom.isError, undefined, textOf(custom));
+	assert.equal(storedItem(id).fields.find(f => f.name === "notes").value, "custom note");
+});

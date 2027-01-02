@@ -219,6 +219,14 @@ enum Cmd {
         #[arg(long)]
         yes: bool,
     },
+    /// Link only the exact local revision that was exported.
+    #[command(hide = true)]
+    LinkBitwarden {
+        #[arg(long, env = "AI_VAULT_TOKEN")]
+        token: Option<String>,
+        #[arg(long)]
+        yes: bool,
+    },
     /// Delete one entry
     Remove {
         name: String,
@@ -412,6 +420,7 @@ fn dispatch(cmd: Cmd, paths: &Paths, json: bool) -> Outcome {
             token,
             AddRequest { name, r#type, username, uri, notes, fields, secrets, password_stdin, yes },
         ),
+        Cmd::LinkBitwarden { token, yes } => link_bitwarden(paths, &out, token.as_deref(), yes),
         Cmd::Save { token, file, yes } => save(paths, &out, token, file, yes),
         Cmd::Remove { name, yes, token } => remove(paths, &out, token, &name, yes),
         Cmd::Grant { name, minutes, password_stdin, token } => {
@@ -2469,6 +2478,37 @@ fn kind_label(kind: ItemType) -> &'static str {
     }
 }
 
+fn link_bitwarden(paths: &Paths, out: &Out, token: Option<&str>, yes: bool) -> Outcome {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Link {
+        id: String,
+        updated_at: String,
+        bitwarden_id: String,
+    }
+    if !yes {
+        return Err(Fault::Usage("link-bitwarden requires a confirmed export".into()));
+    }
+    let session = load_session(paths, token)?;
+    let link: Link =
+        serde_json::from_str(&read_stdin_text()?).map_err(|_| Fault::Usage("invalid export link".into()))?;
+    if link.bitwarden_id.trim().is_empty() {
+        return Err(Fault::Usage("missing Bitwarden item id".into()));
+    }
+    mutate(paths, &session, |items, now, _| {
+        let item = items
+            .iter_mut()
+            .find(|item| item.id == link.id && item.updated_at == link.updated_at)
+            .ok_or_else(|| Fault::Denied("local entry changed during export".into()))?;
+        item.source = Some(store::Source { kind: "bitwarden".into(), id: link.bitwarden_id });
+        item.updated_at = now.into();
+        Ok(())
+    })?;
+    audit::append(&paths.audit(), &session.requester, "link_bitwarden", Some(&link.id), None);
+    out.value(json!({"ok": true}), || "linked".into());
+    Ok(())
+}
+
 fn save(paths: &Paths, out: &Out, token: Option<String>, file: Option<PathBuf>, yes: bool) -> Outcome {
     if !yes {
         return Err(Fault::Usage("save needs --yes: the caller must confirm the write with the user".into()));
@@ -2633,7 +2673,7 @@ fn import_file(paths: &Paths, out: &Out, token: Option<String>, file: &PathBuf, 
         std::fs::read_to_string(file).map_err(|e| Fault::Error(format!("cannot read {}: {e}", file.display())))?;
     let drafts = import::parse_bitwarden_json(&text)?;
     if drafts.is_empty() {
-        return Err(Fault::Error("no login items with a password in that export".into()));
+        return Err(Fault::Error("no supported items in that export".into()));
     }
     if !yes {
         audit::append(&paths.audit(), &session.requester, "approval", None, Some("import ask mandatory"));
@@ -2655,11 +2695,13 @@ fn import_file(paths: &Paths, out: &Out, token: Option<String>, file: &PathBuf, 
             String::new()
         };
         let message = format!(
-            "{} {} {}\n\n{shown}{more}\n\n{}",
-        tr("Matched", "匹配"),
-        drafts.len(),
-        tr("items. Login items with a password are written to the local encrypted store; same-name entries are updated. Import?", "条。其中带密码的登录项会写入本地加密库，同名条目会被更新。允许导入？"),
-            drafts.len()
+            "{} {} {}\n\n{shown}{more}",
+            tr("Import", "导入"),
+            drafts.len(),
+            tr(
+                "items into the local encrypted store? Same-name entries will be updated.",
+                "条到本地加密库？同名条目会被更新。"
+            )
         );
         match dialog::confirm(tr("ai-vault · import from Bitwarden", "ai-vault · 从 Bitwarden 导入"), &message) {
             Answer::Value(true) => {}
@@ -2680,7 +2722,7 @@ fn import_file(paths: &Paths, out: &Out, token: Option<String>, file: &PathBuf, 
     })?;
     let _ = touch(paths, &session);
     audit::append(&paths.audit(), &session.requester, "import", Some(&format!("json:{count}")), None);
-    out.value(json!({ "ok": true, "count": count, "names": names }), || format!("imported {count} login items"));
+    out.value(json!({ "ok": true, "count": count, "names": names }), || format!("imported {count} items"));
     Ok(())
 }
 

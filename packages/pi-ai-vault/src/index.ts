@@ -22,15 +22,9 @@ import {
 	auditEvent,
 	lookupBitwardenItem,
 	newBwState,
-	normalizeEnvName,
-	pullBitwardenItems,
-	queryBitwarden,
-	findBitwardenFolder,
-	runWithSecret,
-	saveLocalItemToBitwarden,
+	runLocalCommand,
 	createFromTool,
 	type BitwardenEditResult,
-	type BitwardenMeta,
 	type BitwardenSaveResult,
 	type BwState,
 	editBitwardenItem,
@@ -38,11 +32,12 @@ import {
 import { bitwardenHost, registerBitwarden } from "./bitwarden.js";
 import { CliError } from "@xiaolikt/ai-vault-sdk/cli";
 import { ITEM_TYPES, isSecretField, parseItemType } from "@xiaolikt/ai-vault-sdk/import-map";
-import type { Draft, ItemType, ItemSummary, VaultItem } from "@xiaolikt/ai-vault-sdk/types";
+import type { Draft, ItemType, ItemSummary } from "@xiaolikt/ai-vault-sdk/types";
 import { registerEnte } from "./ente.js";
 import { isOmpHost, onSessionLeave, sessionLabel, subagentId, withTier } from "./host.js";
 import { confirmWindow, forDialog, promptSecret, promptText, type PromptHost } from "@xiaolikt/ai-vault-sdk/prompt";
 import { settingsCli, type Settings, type SettingsAuth } from "@xiaolikt/ai-vault-sdk/settings";
+import { importFile, importProviderEntries, exportLocalEntries, type ExportDetails, type ExportRequest } from "@xiaolikt/ai-vault-sdk/transfer";
 import { fillLogin } from "@xiaolikt/ai-vault-sdk/browse";
 
 type Ctx = ExtensionToolContext | ExtensionCommandContext;
@@ -136,7 +131,7 @@ function vaultListTool(scope: Scope): ToolDefinition<typeof vaultListParams, { o
 		label: "Vault: list local entries",
 		description:
 			"List entries in the machine-wide ai-vault store (metadata only: name, username, uris). " +
-			"This is NOT Bitwarden — use bw_list to query Bitwarden live, and vault_import to copy Bitwarden logins into this store. " +
+			"This is NOT Bitwarden — use bw_list to query Bitwarden live, and vault_import to copy Bitwarden items into this store. " +
 			"Use vault_get to read one entry's metadata; use vault_run to use a secret without showing it.",
 		promptSnippet: "List local vault metadata (no secrets); vault_get reads one entry's metadata, vault_run uses a secret.",
 		parameters: vaultListParams,
@@ -494,41 +489,18 @@ function vaultRunTool(scope: Scope): ToolDefinition<typeof vaultRunParams, Vault
 		],
 		parameters: vaultRunParams,
 		async execute(_id, params, signal, _onUpdate, ctx) {
-			const field = (params.field ?? "password").trim();
-			if (!LOCAL_FIELD_RE.test(field)) {
-				throw new Error(`Invalid field "${field}". Use password | notes | field:<name> | a data field name.`);
-			}
-			if (!params.command.trim()) throw new Error("Command is empty.");
-			const envName = normalizeEnvName(params.env ?? "VAULT_SECRET");
-			const timeoutInput = params.timeout;
-			const seconds =
-				typeof timeoutInput === "number" && Number.isFinite(timeoutInput)
-					? Math.min(600, Math.max(1, Math.trunc(timeoutInput)))
-					: 120;
-			const cwd = params.cwd?.trim() || ctx.cwd || process.cwd();
-			const sub = subagentId(ctx);
-			const read = await readLocalSecret(scope, ctx, signal, {
-				name: params.name,
-				field,
-				reason: params.reason,
-				confirm: {
-					title: tr("ai-vault · run with local secret", "ai-vault · 用本地密钥运行命令"),
-					message:
-						tr(
-							`Entry: ${forDialog(params.name)}\nRequester: ${sub ? `subagent ${forDialog(sub, 32)}` : "main session"}\nReason: ${forDialog(params.reason ?? "(none given)", 120)}\nEnv: $${envName}\nCommand:\n${forDialog(params.command, 400)}\n\n`,
-							`条目: ${forDialog(params.name)}\n请求方: ${sub ? `子代理 ${forDialog(sub, 32)}` : "主会话"}\n原因: ${forDialog(params.reason ?? "(未说明)", 120)}\n环境变量: $${envName}\n命令:\n${forDialog(params.command, 400)}\n\n`,
-						) +
-						tr(
-							"Allowing lets the same requester read it again for 5 minutes. The value goes into the command's environment, not the conversation; the command's output is scrubbed.",
-							"允许后 5 分钟内同一请求方可再次读取。值只进入命令的环境变量，不会进入对话；命令输出会被擦洗。",
-						),
-				},
-			});
-			if (!read.ok) return read.failure;
+			let auth: SettingsAuth | undefined;
 			try {
-				const r = await runWithSecret({ envName, value: read.value, command: params.command, cwd, timeoutMs: seconds * 1000, signal });
+				const r = await runLocalCommand(params, {
+					dialogs: dialogs(ctx),
+					subagent: subagentId(ctx),
+					cwd: ctx.cwd || process.cwd(),
+					unlock: async () => (auth = await ensureUnlocked(scope, ctx, signal)),
+					onGranted: () => setStatus(ctx, scope, "·granted"),
+				}, signal);
+				if (!r) return fail(LOCKED);
+				const { itemName, envName, field } = r;
 				const dropped = r.truncated ? "(command output past 8 MiB was dropped)\n" : "";
-				const itemName = read.itemName;
 				return {
 					content: [
 						{
@@ -541,7 +513,9 @@ function vaultRunTool(scope: Scope): ToolDefinition<typeof vaultRunParams, Vault
 					details: { item: itemName, field, env: envName, exit: r.code, truncated: r.truncated },
 				};
 			} catch (error) {
-				return failure(scope, read.auth, error);
+				if (!auth) throw error;
+				if (error instanceof CliError && error.denied) setStatus(ctx, scope, "·denied");
+				return failure(scope, auth, error);
 			}
 		},
 	};
@@ -629,10 +603,10 @@ function vaultImportTool(scope: Scope, bw: BwState): ToolDefinition<typeof vault
 		name: "vault_import",
 		label: "Vault: import from Bitwarden",
 		description:
-			"Copy Bitwarden login items into the machine-wide encrypted ai-vault store. " +
+			"Copy Bitwarden items into the machine-wide encrypted ai-vault store. " +
 			"Asks the user to approve in a window, then stores passwords locally. Does not return secret values. " +
 			"Use bw_list to query Bitwarden without copying it. Same-name local entries are updated.",
-		promptSnippet: "Import Bitwarden logins into the local vault after the user confirms.",
+		promptSnippet: "Import Bitwarden items into the local vault after the user confirms.",
 		parameters: vaultImportParams,
 		async execute(_id, params, signal, _onUpdate, ctx) {
 			const result = await importBitwarden(scope, ctx, bw, params.search, signal);
@@ -716,38 +690,6 @@ const vaultExportParams = Type.Object({
 	folder: folderParam,
 });
 
-type SaveMode = BitwardenSaveResult["mode"];
-
-/** One local entry and what happened to it in Bitwarden. */
-interface ExportLine {
-	name: string;
-	mode?: SaveMode;
-	id?: string;
-	/** Bitwarden has the item, but the local entry could not be pointed at it. */
-	warning?: string;
-	error?: string;
-}
-
-interface ExportDetails {
-	ok?: boolean;
-	denied?: boolean;
-	count: number;
-	created: number;
-	updated: number;
-	unchanged: number;
-	failed: number;
-	items: ExportLine[];
-	folderId?: string;
-}
-
-interface ExportRequest {
-	/** These local entries, by exact name. */
-	names?: string[];
-	/** Every local entry whose name, username, or URI contains this text. */
-	search?: string;
-	folder?: string;
-}
-
 type ExportOutcome = ToolOutcome & { details: ExportDetails };
 
 /** The message a failed copy reports, in the terms the other tools use. */
@@ -759,31 +701,6 @@ function exportError(scope: Scope, auth: SettingsAuth, error: unknown): string {
 	return error instanceof CliError && error.denied ? error.message : describe(error);
 }
 
-/**
- * Record on a local entry which Bitwarden item it owns, so the next copy
- * updates that item instead of making a second one. The entry is written back
- * as it was, matched by its local id; only the link is new.
- */
-async function pointEntryAtBitwardenItem(auth: SettingsAuth, item: VaultItem, id: string): Promise<boolean> {
-	try {
-		await cli.json(["save", "--yes", ...tokenArgs(auth)], {
-			stdin: JSON.stringify([{ ...item, source: { kind: "bitwarden", id } }]),
-			write: true,
-			...callOpts(auth),
-		});
-		return true;
-	} catch {
-		return false;
-	}
-}
-
-/**
- * Copy local entries into Bitwarden: one window for the whole batch, then
- * `bw create item` or `bw edit item` for each. An entry that records where it
- * came from updates that item and is skipped when nothing differs; any other
- * entry is created and then linked to the new item. Secrets travel store →
- * bw over pipes: none enters the conversation or the result.
- */
 async function exportToBitwarden(scope: Scope, ctx: Ctx, bw: BwState, req: ExportRequest, signal?: AbortSignal): Promise<ExportOutcome> {
 	const empty = (): ExportDetails => ({ count: 0, created: 0, updated: 0, unchanged: 0, failed: 0, items: [] });
 	const stop = (text: string, denied = false, details: ExportDetails = empty()): ExportOutcome => ({
@@ -793,119 +710,32 @@ async function exportToBitwarden(scope: Scope, ctx: Ctx, bw: BwState, req: Expor
 	const auth = await ensureUnlocked(scope, ctx, signal);
 	if (!auth) return stop(LOCKED, false, { ...empty(), failed: 1 });
 
-	let entries: ItemSummary[];
+	let details: ExportDetails;
 	try {
-		entries = (await cli.json<{ items?: ItemSummary[] }>(["list", ...tokenArgs(auth)], callOpts(auth, signal))).items ?? [];
+		details = await exportLocalEntries(auth, bw, bitwardenHost(ctx), req, signal, error => exportError(scope, auth, error));
 	} catch (error) {
 		return stop(exportError(scope, auth, error), error instanceof CliError && error.denied);
 	}
-	const byName = (name: string) => entries.find((entry) => entry.name.toLowerCase() === name.toLowerCase());
-	let chosen: ItemSummary[];
-	if (req.names) {
-		const missing = req.names.find((name) => !byName(name));
-		if (missing) {
-			const names = entries.map((entry) => entry.name).join(", ");
-			return stop(`no such entry: "${missing}". available: ${names || "(empty)"}`);
-		}
-		chosen = req.names.map((name) => byName(name) as ItemSummary);
-	} else {
-		const query = (req.search ?? "").trim().toLowerCase();
-		chosen = entries.filter(
-			(entry) => !query || `${entry.name}\n${entry.username ?? ""}\n${(entry.uris ?? []).join("\n")}`.toLowerCase().includes(query),
-		);
+	if (details.denied) {
+		return stop(tr(
+			`user denied copying ${details.count} entries to Bitwarden — do not retry`,
+			`用户拒绝复制 ${details.count} 条到 Bitwarden — 不要重试`,
+		), true, details);
 	}
-	if (chosen.length === 0) return stop(tr(`no local entries match "${req.search}"`, `没有匹配「${req.search}」的本地条目`));
-
-	const shown = chosen
-		.slice(0, 15)
-		.map((entry) => `• ${forDialog(entry.name, 80)}  (${entry.type})${entry.username ? `  user:${forDialog(entry.username, 60)}` : ""}`)
-		.join("\n");
-	const more = chosen.length > 15 ? tr(`\n… and ${chosen.length - 15} more`, `\n… 还有 ${chosen.length - 15} 条`) : "";
-	const folder = req.folder?.trim();
-	await approvalFor("export", sessionLabel(ctx), signal);
-	const allowed = await confirmWindow(
-		dialogs(ctx),
-		tr("ai-vault · save to Bitwarden", "ai-vault · 保存到 Bitwarden"),
-		tr(
-			`Copy ${chosen.length} local ${chosen.length === 1 ? "entry" : "entries"} to Bitwarden?\n${shown}${more}\n` +
-				(folder ? `Folder: ${forDialog(folder, 80)}\n` : "") +
-				"Entries that came from Bitwarden update their original item; the others are created. No secret enters the conversation.",
-			`把 ${chosen.length} 条本地条目复制到 Bitwarden 吗？\n${shown}${more}\n` +
-				(folder ? `文件夹: ${forDialog(folder, 80)}\n` : "") +
-				"来自 Bitwarden 的条目更新原条目，其余新建。密钥不会进入对话。",
-		),
-		auth.signal ?? signal,
-	);
-	if (!auth.current()) return stop("cancelled: vault session changed", true);
-	if (!allowed) {
-		await auditEvent("bw.save", `deny items=${chosen.length}`, sessionLabel(ctx));
-		return stop(
-			tr(`user denied copying ${chosen.length} entries to Bitwarden — do not retry`, `用户拒绝复制 ${chosen.length} 条到 Bitwarden — 不要重试`),
-			true,
-			{ ...empty(), count: chosen.length },
-		);
-	}
-
-	let folderId: string | undefined;
-	if (folder) {
-		try {
-			folderId = (await findBitwardenFolder(bw, bitwardenHost(ctx), folder, signal)).id;
-		} catch (error) {
-			await auditEvent("bw.save", `error folder="${forDialog(folder, 60)}" ${describe(error)}`, sessionLabel(ctx));
-			return stop(exportError(scope, auth, error));
-		}
-	}
-
-	// A read the CLI wants confirmed is covered by the window above, which
-	// named these entries. The answer is signed with the host secret, as for vault_run.
-	const readFull = async (name: string): Promise<VaultItem> => {
-		const base = ["get", name, ...tokenArgs(auth)];
-		try {
-			return await cli.json<VaultItem>(base, callOpts(auth, signal));
-		} catch (error) {
-			if (!(error instanceof CliError) || error.needsUi !== "confirm") throw error;
-			const approval = cli.host.approve(auth.token ?? "", name, true);
-			if (!approval) throw new Error("cannot relay the local read approval: no host secret for this session — run /vault unlock again");
-			return await cli.json<VaultItem>([...base, "--answer-stdin", "--approval", approval], { stdin: "y\n", ...callOpts(auth, signal) });
-		}
-	};
-
-	const details: ExportDetails = { ...empty(), count: chosen.length, ...(folderId ? { folderId } : {}) };
-	for (const entry of chosen) {
-		try {
-			const item = await readFull(entry.name);
-			const saved = await saveLocalItemToBitwarden(bw, bitwardenHost(ctx), item, signal, { folderId });
-			const line: ExportLine = { name: entry.name, mode: saved.mode, id: saved.id };
-			if (saved.mode === "created" || saved.relinked) {
-				const linked = await pointEntryAtBitwardenItem(auth, item, saved.id);
-				if (!linked) {
-					line.warning = "saved to Bitwarden, but the local entry could not be linked to the new item: the next copy would create another one";
-				}
-			}
-			details.items.push(line);
-			details[saved.mode] += 1;
-		} catch (error) {
-			await auditEvent("bw.save", `error item="${forDialog(entry.name, 60)}" ${describe(error)}`, sessionLabel(ctx));
-			details.items.push({ name: entry.name, error: exportError(scope, auth, error) });
-			details.failed += 1;
-		}
-	}
-
-	// One line was pushed per chosen entry.
-	const first = details.items[0] as ExportLine;
+	const first = details.items[0]!;
 	let text: string;
-	if (chosen.length === 1) {
+	if (details.count === 1) {
 		const name = forDialog(first.name, 80);
-		text = first.error
-			? tr(`could not save "${name}" to Bitwarden: ${first.error}`, `无法把「${name}」保存到 Bitwarden：${first.error}`)
-			: first.mode === "created"
-				? tr(
-						`Created the Bitwarden item "${name}" (${first.id}). The local entry is linked to it: later saves update it. No secret was returned.`,
-						`已新建 Bitwarden 条目「${name}」（${first.id}）。本地条目已关联到它，之后保存会更新它。没有返回密钥。`,
-					)
-				: first.mode === "updated"
-					? tr(`Updated the Bitwarden item "${name}" (${first.id}). No secret was returned.`, `已更新 Bitwarden 条目「${name}」（${first.id}）。没有返回密钥。`)
-					: tr(`"${name}" is already in Bitwarden unchanged (${first.id}); nothing was written.`, `「${name}」在 Bitwarden 里已是一样（${first.id}），没有写入。`);
+		if (first.error) {
+			text = tr(`could not save "${name}" to Bitwarden: ${first.error}`, `无法把「${name}」保存到 Bitwarden：${first.error}`);
+		} else if (first.mode === "created") {
+			text = tr(`Created the Bitwarden item "${name}" (${first.id}).`, `已新建 Bitwarden 条目「${name}」（${first.id}）。`);
+			if (!first.warning) text += tr(" The local entry is linked to it: later saves update it. No secret was returned.", "本地条目已关联到它，之后保存会更新它。没有返回密钥。");
+		} else if (first.mode === "updated") {
+			text = tr(`Updated the Bitwarden item "${name}" (${first.id}). No secret was returned.`, `已更新 Bitwarden 条目「${name}」（${first.id}）。没有返回密钥。`);
+		} else {
+			text = tr(`"${name}" is already in Bitwarden unchanged (${first.id}); nothing was written.`, `「${name}」在 Bitwarden 里已是一样（${first.id}），没有写入。`);
+		}
 	} else {
 		const tally = [
 			tr(`${details.created} created`, `${details.created} 条新建`),
@@ -913,7 +743,7 @@ async function exportToBitwarden(scope: Scope, ctx: Ctx, bw: BwState, req: Expor
 			tr(`${details.unchanged} unchanged`, `${details.unchanged} 条无变化`),
 			...(details.failed ? [tr(`${details.failed} failed`, `${details.failed} 条失败`)] : []),
 		];
-		text = tr(`Copied ${chosen.length} local entries to Bitwarden: ${tally.join(", ")}.`, `已把 ${chosen.length} 条本地条目复制到 Bitwarden：${tally.join("，")}。`);
+		text = tr(`Copied ${details.count} local entries to Bitwarden: ${tally.join(", ")}.`, `已把 ${details.count} 条本地条目复制到 Bitwarden：${tally.join("，")}。`);
 		const failed = details.items.filter((line) => line.error).slice(0, 10);
 		if (failed.length) text += `\n${failed.map((line) => `• ${forDialog(line.name, 80)}: ${line.error}`).join("\n")}`;
 	}
@@ -1033,55 +863,18 @@ function bwEditTool(bw: BwState): ToolDefinition<typeof bwEditParams, EditDetail
 		],
 		parameters: bwEditParams,
 		async execute(_id, params, signal, _onUpdate, ctx) {
-			// Refused before any window: a secret given a value, or a custom field both removed and set.
-			for (const [field, value] of Object.entries(params.fields ?? {})) {
-				if (value && isSecretField("login", field)) {
-					// Only a login's own secrets can be told before the item's type is known; the core checks the rest.
-					if (["password", "totp"].includes(field)) return fail(`"${field}" is a secret field: name it in \`secrets\` so the user types it in a dialog`);
-				}
-			}
 			try {
-				// The folder is resolved before the window so the window can name it.
-				let folderId: string | undefined;
-				let folderName: string | undefined;
-				if (params.folder?.trim()) {
-					try {
-						folderId = (await findBitwardenFolder(bw, bitwardenHost(ctx), params.folder, signal)).id;
-						folderName = params.folder.trim();
-					} catch (error) {
-						return fail(`Bitwarden: ${describe(error)}`);
-					}
-				}
-				const saved = await editBitwardenItem(
-					bw,
-					bitwardenHost(ctx),
-					{
-						item: params.item,
-						name: params.name,
-						fields: params.fields,
-						secrets: params.secrets,
-						username: params.username,
-						uris: params.uri,
-						notes: params.notes,
-						customFields: params.customFields,
-						customSecrets: params.customSecrets,
-						removeCustomFields: params.removeCustomFields,
-					},
-					{
-						folderId,
-						folderName,
-						askSecret: (label, askSignal) =>
-							promptSecret(dialogs(ctx), tr("Bitwarden · new value", "Bitwarden · 新值"), label, askSignal ?? signal),
-					},
-					signal,
-				);
+				const { uri, ...request } = params;
+				const saved = await editBitwardenItem(bw, bitwardenHost(ctx), { ...request, uris: uri }, {
+					askSecret: (label, askSignal) =>
+						promptSecret(dialogs(ctx), tr("Bitwarden · new value", "Bitwarden · 新值"), label, askSignal ?? signal),
+				}, signal);
 				return {
 					content: [{ type: "text" as const, text: `Changed ${saved.changes} ${saved.changes === 1 ? "field" : "fields"} on the Bitwarden item "${saved.name}" (${saved.id}).` }],
 					details: saved,
 				};
 			} catch (error) {
 				const message = describe(error);
-				await auditEvent("bw.edit", `error item="${forDialog(params.item, 80)}" ${message}`, sessionLabel(ctx));
 				if (/declined the edit/i.test(message)) return fail(`user declined the edit — do not retry`, true);
 				return fail(`Bitwarden: ${message}`);
 			}
@@ -1208,48 +1001,14 @@ async function importBitwarden(
 ): Promise<{ text: string; ok: boolean; count: number }> {
 	const auth = await ensureUnlocked(scope, ctx, signal);
 	if (!auth) return { text: LOCKED, ok: false, count: 0 };
-	let meta: BitwardenMeta[];
 	try {
-		meta = await queryBitwarden(bw, bitwardenHost(ctx), search, auth.signal ?? signal, auth);
-	} catch (error) {
-		return { text: `Bitwarden: ${describe(error)}`, ok: false, count: 0 };
-	}
-	if (meta.length === 0) {
-		return { text: search ? `no Bitwarden items match "${search}"` : "Bitwarden vault has no items", ok: false, count: 0 };
-	}
-	const shown = meta
-		.slice(0, 15)
-		.map((item) => `• ${item.name}${item.username ? `  user:${item.username}` : ""}${item.uri ? `  ${item.uri}` : ""}`)
-		.join("\n");
-	const more = meta.length > 15 ? tr(`\n… and ${meta.length - 15} more`, `\n… 还有 ${meta.length - 15} 条`) : "";
-	await approvalFor("import", sessionLabel(ctx), signal);
-	const allowed = await confirmWindow(
-		dialogs(ctx),
-		tr("ai-vault · import from Bitwarden", "ai-vault · 从 Bitwarden 导入"),
-		tr(`Matched ${meta.length} 条。其中带密码的登录项会写入本地加密库，同名条目会被更新。\n\n${shown}${more}\n\nImport?`, `匹配 ${meta.length} 条。其中带密码的登录项会写入本地加密库，同名条目会被更新。\n\n${shown}${more}\n\n允许导入？`),
-		signal,
-	);
-	if (!allowed) return { text: "user denied the Bitwarden import", ok: false, count: 0 };
-	let drafts;
-	try {
-		drafts = await pullBitwardenItems(bw, bitwardenHost(ctx), search, auth.signal ?? signal, auth);
-	} catch (error) {
-		return { text: `Bitwarden: ${describe(error)}`, ok: false, count: 0 };
-	}
-	if (drafts.length === 0) {
-		return { text: "nothing matched; nothing imported", ok: false, count: 0 };
-	}
-	try {
-		const saved = await cli.json<SaveResult>(["save", "--yes", ...tokenArgs(auth)], {
-			stdin: JSON.stringify(drafts),
-			...callOpts(auth, signal),
-		});
+		const saved = await importProviderEntries(auth, bw, bitwardenHost(ctx), search, signal);
 		scope.items += saved.count;
 		setStatus(ctx, scope);
 		const listed = saved.names.slice(0, 40).join(", ");
 		const extra = saved.names.length > 40 ? ` … +${saved.names.length - 40}` : "";
 		return {
-			text: `imported ${saved.count} login item(s) into the local vault: ${listed}${extra}`,
+			text: `imported ${saved.count} item(s) into the local vault: ${listed}${extra}`,
 			ok: true,
 			count: saved.count,
 		};
@@ -1275,7 +1034,7 @@ const HELP = [
 	tr("/vault revoke <name|all>           revoke grants", "/vault revoke <名称|all>           撤销授权"),
 	tr("/vault audit [n]                   the last n audit lines (default 30)", "/vault audit [n]                   最近 n 条审计（默认 30）"),
 	tr("/vault import <bitwarden.json>     import an unencrypted Bitwarden JSON export", "/vault import <bitwarden.json>     从 Bitwarden 未加密 JSON 导出导入"),
-	tr("/vault import-bw [search]          import logins straight from the bw CLI (asks first)", "/vault import-bw [搜索词]          直接从 bw CLI 导入登录项（先弹窗确认）"),
+	tr("/vault import-bw [search]          import items straight from the bw CLI (asks first)", "/vault import-bw [搜索词]          直接从 bw CLI 导入条目（先弹窗确认）"),
 	tr("/vault export [--folder f] [search] copy local entries into Bitwarden (asks first)", "/vault export [--folder 名称] [搜索词]  把本地条目复制到 Bitwarden（先弹窗确认）"),
 	tr("/bw status|unlock|lock|clear       the live Bitwarden session (see the bw_* tools)", "/bw status|unlock|lock|clear       在线 Bitwarden 会话（见 bw_* 工具）"),
 ].join("\n");
@@ -1739,32 +1498,13 @@ function commandHandler(scope: Scope, bw: BwState) {
 				}
 				const auth = await ensureUnlocked(scope, ctx);
 				if (!auth) return;
-				const args = ["import", path, ...tokenArgs(auth)];
 				try {
-					const result = await cli.json<SaveResult>(args, callOpts(auth));
+					const result = await importFile(auth, path, bitwardenHost(ctx).confirm);
 					scope.items += result.count;
 					setStatus(ctx, scope);
-					note(ctx, `imported ${result.count} login items`);
+					note(ctx, `imported ${result.count} items`);
 				} catch (error) {
-					if (!(error instanceof CliError) || error.needsUi !== "confirm") {
-						note(ctx, `ai-vault: ${describe(error)}`, error instanceof CliError && error.denied ? "warning" : "error");
-						return;
-					}
-					const sure = await confirmWindow(
-						dialogs(ctx),
-						tr("ai-vault · import from Bitwarden", "ai-vault · 从 Bitwarden 导入"),
-						tr(`Import ${path} Bitwarden logins? Same-name entries are updated.`, `导入 ${path} 里的 Bitwarden 登录项？同名条目会被更新。`),
-						auth.signal,
-					);
-					if (!sure) return;
-					try {
-						const result = await cli.json<SaveResult>([...args, "--yes"], callOpts(auth));
-						scope.items += result.count;
-						setStatus(ctx, scope);
-						note(ctx, `imported ${result.count} login items`);
-					} catch (inner) {
-						note(ctx, `ai-vault: ${describe(inner)}`, "error");
-					}
+					note(ctx, `ai-vault: ${describe(error)}`, error instanceof CliError && error.denied ? "warning" : "error");
 				}
 				return;
 			}

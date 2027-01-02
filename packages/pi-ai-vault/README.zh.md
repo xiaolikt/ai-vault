@@ -34,7 +34,7 @@ omp plugin install npm:pi-ai-vault  # omp，同一个包
 | `vault_run` | 用本地条目的密钥（`$VAULT_SECRET`）跑一条命令，输出擦洗 | 否 |
 | `vault_fill` | 把本地或 Bitwarden 登录密码填入 OpenCode Browse MCP 标签页，不提交 | 否 |
 | `vault_add` | 存一条，Bitwarden 的全部类型（登录、笔记、银行卡、身份、SSH 密钥、银行账户、驾照、护照）；秘密字段在弹窗里输 | 否 |
-| `vault_import` | 把 Bitwarden 登录项抄进本地库（先确认） | 否 |
+| `vault_import` | 确认后将匹配的 Bitwarden 条目导入本地库 | 否 |
 | `bw_save` | 把本地单条条目复制回 Bitwarden（先确认） | 否 |
 | `vault_export` | 把本地条目批量复制回 Bitwarden，整批一次确认 | 否 |
 | `bw_list` / `bw_run` / `bw_clipboard` / `bw_reveal` | 在线 Bitwarden（`bw` CLI） | 否，`bw_reveal` 除外 |

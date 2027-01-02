@@ -36,7 +36,7 @@ Do not install `pi-bitwarden` or `omp-vault` as well: they register the same `bw
 | `vault_run` | run one command with a local entry's secret in `$VAULT_SECRET`; output scrubbed | no |
 | `vault_fill` | Fill a local or Bitwarden password in OpenCode Browse MCP without submitting | no |
 | `vault_add` | store one, any Bitwarden type (login, note, card, identity, sshkey, bankaccount, driverslicense, passport); secret fields are typed in a dialog | no |
-| `vault_import` | copy Bitwarden logins into the local store (asks first) | no |
+| `vault_import` | copy matching Bitwarden entries into the local store after confirmation | no |
 | `bw_save` | copy one local entry back to Bitwarden (asks first) | no |
 | `vault_export` | copy local entries back to Bitwarden in one confirmed batch | no |
 | `bw_list` / `bw_run` / `bw_clipboard` / `bw_reveal` | live Bitwarden through the `bw` CLI | no (`bw_reveal` excepted) |
