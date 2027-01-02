@@ -60,7 +60,7 @@ export class CliError extends Error {
 	}
 }
 
-function unsupported(error: unknown, diagnostic: string, argument: string): boolean {
+export function unsupported(error: unknown, diagnostic: string, argument: string): boolean {
 	return error instanceof CliError && error.code === EXIT.usage &&
 		error.stderr.includes(`${diagnostic} '${argument}'`);
 }

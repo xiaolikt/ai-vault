@@ -72,6 +72,16 @@ enum Cmd {
         #[arg(long, value_name = "MIN")]
         idle_min: Option<i64>,
     },
+    /// Evaluate provider confirmation policy for one action
+    Approval {
+        #[arg(value_enum)]
+        action: crate::approval::Action,
+        /// Resolved Bitwarden item ID for direct use
+        #[arg(long)]
+        item_id: Option<String>,
+        #[arg(long, env = "AI_VAULT_TOKEN")]
+        token: Option<String>,
+    },
     /// Show or change machine-wide settings
     Settings {
         /// Dotted key (vault.*, bitwarden.*, ente.*, extension.*); omit
@@ -370,6 +380,14 @@ fn dispatch(cmd: Cmd, paths: &Paths, json: bool) -> Outcome {
         Cmd::Init { password_stdin, requester, idle_min } => init(paths, &out, password_stdin, &requester, idle_min),
         Cmd::Unlock { password_stdin, requester, idle_min } => {
             unlock(paths, &out, password_stdin, &requester, idle_min)
+        }
+        Cmd::Approval { action, item_id, token } => {
+            let decision = action.decide(item_id.as_deref(), || -> Result<_, Fault> {
+                let session = load_session(paths, token.as_deref())?;
+                Ok(payload_with(&session, &open_store(paths)?)?.config)
+            })?;
+            out.value(json!(decision), || format!("{:?} ({})", decision.effect, decision.rule));
+            Ok(())
         }
         Cmd::Settings { key, value, password_stdin, token } => {
             settings(paths, &out, token.as_deref(), key.as_deref(), value.as_deref(), None, password_stdin)

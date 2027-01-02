@@ -5,7 +5,7 @@
  * separately whether its `bw` session key may live on disk, and whether a hit
  * may be imported into the vault without a window.
  */
-import { VaultCli } from "./cli.js";
+import { unsupported, VaultCli } from "./cli.js";
 
 export type UnlockModeName = "never" | "time";
 export type ImportPolicy = "ask" | "always" | "never";
@@ -50,13 +50,27 @@ export type ApprovalAction = "fill" | "run" | "inject" | "clipboard" | "reveal" 
 type Decision = { effect: "ask" | "allow" | "metadata"; rule: string };
 
 export async function approvalDecision(action: ApprovalAction, signal?: AbortSignal, itemId?: string, auth?: SettingsAuth): Promise<Decision> {
-	if (action === "reveal" || action === "delete" || action === "import" || action === "export") {
-		return { effect: "ask", rule: "mandatory" };
+	const mandatory = action === "reveal" || action === "delete" || action === "import" || action === "export";
+	const unavailable: Decision = mandatory
+		? { effect: "ask", rule: "mandatory" }
+		: { effect: action === "fallback" ? "metadata" : "ask", rule: "settings-unavailable" };
+	try {
+		const result = await settingsCli().json<Decision>(
+			["approval", action, ...(itemId ? ["--item-id", itemId] : []), ...(auth?.token ? ["--token", auth.token] : [])],
+			{ signal: auth?.signal ?? signal, password: auth?.password, current: auth?.current },
+		);
+		if (mandatory || !result || !["allow", "ask", "metadata"].includes(result.effect)
+			|| (result.effect === "metadata" && action !== "fallback")
+			|| typeof result.rule !== "string" || !/^[a-zA-Z0-9.=]+$/.test(result.rule)) return unavailable;
+		return result;
+	} catch (error) {
+		if (mandatory || !unsupported(error, "unrecognized subcommand", "approval")) return unavailable;
 	}
+
+	// Only older CLIs need the complete settings document. Never retry a denied
+	// or failed native decision using a second snapshot.
 	const settings = await getSettingsSafe(signal, auth);
-	if (settings === DEFAULT_SETTINGS) {
-		return { effect: action === "fallback" ? "metadata" : "ask", rule: "settings-unavailable" };
-	}
+	if (settings === DEFAULT_SETTINGS) return unavailable;
 	const bw = settings.bitwarden;
 	switch (action) {
 		case "fallback":

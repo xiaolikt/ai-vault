@@ -132,3 +132,70 @@ test("missing policy never silently writes or uses secrets", async () => {
 		process.env.AI_VAULT_DIR = original;
 	}
 });
+
+test("native decisions match the previous SDK and expose only the decision", async t => {
+	const { settingsCli } = await import("@xiaolikt/ai-vault-sdk/settings");
+	const { CliError, EXIT } = await import("@xiaolikt/ai-vault-sdk/cli");
+	const client = settingsCli();
+	const original = client.run.bind(client);
+	let legacy = false;
+	const calls = [];
+	t.mock.method(client, "run", async (args, opts) => {
+		calls.push(args[0]);
+		if (legacy && args[0] === "approval") {
+			throw new CliError(EXIT.usage, undefined, "unsupported", "error: unrecognized subcommand 'approval'");
+		}
+		return original(args, opts);
+	});
+	const check = async (action, item, effect, rule) => {
+		const expected = { effect, rule };
+		const direct = cli("approval", action, ...(item ? ["--item-id", item] : []));
+		assert.equal(direct.status, 0, direct.stderr);
+		assert.deepEqual(JSON.parse(direct.stdout), expected);
+		calls.length = 0;
+		legacy = false;
+		assert.deepEqual(await approvalDecision(action, undefined, item), expected);
+		assert.deepEqual(calls, ["approval"]);
+		legacy = true;
+		assert.deepEqual(await approvalDecision(action, undefined, item), expected);
+	};
+	change("bitwarden.allowIds", id);
+	change("bitwarden.confirm", "true");
+	for (const action of ["fill", "run", "inject", "clipboard"]) {
+		await check(action, id.toUpperCase(), "allow", "bitwarden.allowIds");
+		await check(action, "TestService", "ask", "bitwarden.confirm");
+		await check(action, undefined, "ask", "bitwarden.confirm");
+	}
+	change("bitwarden.confirm", "false");
+	await check("run", id, "allow", "bitwarden.confirm");
+	for (const action of ["delete", "reveal", "import", "export"]) {
+		await check(action, id, "ask", "mandatory");
+	}
+	for (const [action, rule] of [["create", "bitwarden.confirmCreate"], ["edit", "bitwarden.confirmEdit"], ["ente.code", "ente.confirm"]]) {
+		change(rule, "true");
+		await check(action, id, "ask", rule);
+		change(rule, "false");
+		await check(action, id, "allow", rule);
+	}
+	for (const [mode, effect] of [["always", "allow"], ["ask", "ask"], ["never", "metadata"]]) {
+		change("bitwarden.import", mode);
+		await check("fallback", id, effect, "bitwarden.import=" + mode);
+	}
+	assert.equal(cli("approval", "unknown").status, 2);
+});
+
+test("denied or malformed native decisions never fall back to permissive settings", async t => {
+	const { settingsCli } = await import("@xiaolikt/ai-vault-sdk/settings");
+	const { CliError, EXIT } = await import("@xiaolikt/ai-vault-sdk/cli");
+	const calls = [];
+	t.mock.method(settingsCli(), "json", async args => {
+		calls.push(args[0]);
+		if (args[1] === "run") throw new CliError(EXIT.denied, undefined, "denied", "denied");
+		if (args[1] === "delete") return { effect: "allow", rule: "bitwarden.confirm" };
+		return { effect: "allow" };
+	});
+	assert.deepEqual(await approvalDecision("run"), { effect: "ask", rule: "settings-unavailable" });
+	assert.deepEqual(await approvalDecision("fallback"), { effect: "metadata", rule: "settings-unavailable" });
+	assert.deepEqual(await approvalDecision("delete"), { effect: "ask", rule: "mandatory" });
+	assert.deepEqual(calls, ["approval", "approval", "approval"]);
+});

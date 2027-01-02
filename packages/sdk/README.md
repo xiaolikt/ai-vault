@@ -29,6 +29,12 @@ for a password fill. Only pass the approved field from `field.readLocalField`
 to its intended destination. A normal shutdown drops local state. Only an
 explicit user lock clears the machine's saved Bitwarden session.
 
+Use `approvalDecision` for provider policy. The CLI evaluates
+`ai-vault approval <action> [--item-id <resolved-id>] --json` against the
+current store and returns only `effect` and `rule`. An `ask` decision requires
+a user confirmation. A `metadata` decision permits only a fallback summary.
+Only CLIs without this command use the older settings-based evaluation.
+
 Build from the ai-vault repository with `npm run build:sdk`. Run `npm test`
 for the SDK and pi adapter, and `npm run test:hosts` with the OpenCode repository
 checked out next to ai-vault for the packaged integration test.

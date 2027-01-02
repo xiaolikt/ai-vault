@@ -6,6 +6,7 @@
 //! this binary to unlock, gets a short-lived session token, and passes that
 //! token back on every later call.
 
+mod approval;
 mod audit;
 mod cli;
 mod config;
