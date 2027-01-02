@@ -17,7 +17,7 @@ import { spawn } from "node:child_process";
 import { existsSync, promises as fs } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
-import { bitwardenItems, filterItems, isSecretField, ITEM_TYPES, localItemToBitwarden } from "./import-map.js";
+import { bitwardenItems, filterItems, isSecretField, ITEM_TYPES, localItemToBitwarden, parseItemType } from "./import-map.js";
 import type { Draft, Field, ItemType, VaultItem } from "./types.js";
 import { CliError, npmShimLaunch, type CliLaunch } from "./cli.js";
 import { approvalDecision, getSettingsSafe, settingsCli, type ApprovalAction, type Settings, type SettingsAuth } from "./settings.js";
@@ -715,7 +715,7 @@ export interface BitwardenCreateRequest {
 	name: string;
 	type: ItemType;
 	/** The type's own non-secret fields, by Bitwarden's names. Values the model gave. */
-	fields?: Record<string, string>;
+	fields?: Record<string, string | undefined>;
 	/**
 	 * Optional secret fields the user is to be asked for as well, by name
 	 * (a login's `totp`). The type's primary secret is always asked for; the
@@ -728,7 +728,7 @@ export interface BitwardenCreateRequest {
 	uris?: string[];
 	notes?: string;
 	/** Custom fields the model supplies, NAME → value. Stored as plain text: a value the model has is no secret. */
-	customFields?: Record<string, string>;
+	customFields?: Record<string, string | undefined>;
 	/**
 	 * Custom fields the user is to type, each in a window, stored hidden
 	 * (Bitwarden type 1): an API key, a recovery code. Their names only.
@@ -1626,8 +1626,13 @@ export async function createBitwardenItem(
 	options: BitwardenCreateOptions,
 	signal?: AbortSignal,
 ): Promise<BitwardenSaveResult> {
+	return writeNewItem(st, host, req, options, planCreate(req), signal);
+}
+
+function planCreate(req: BitwardenCreateRequest) {
+	if (!req.name.trim()) throw new Error("the item needs a name");
 	const kind = req.type;
-	const given: Record<string, string> = {};
+	const given: Record<string, string> = Object.create(null);
 	for (const [field, value] of Object.entries(req.fields ?? {})) {
 		const text = typeof value === "string" ? value : "";
 		if (text !== "" && isSecretField(kind, field)) {
@@ -1647,6 +1652,88 @@ export async function createBitwardenItem(
 	// first window, so nothing is refused after the user has typed anything.
 	const secrets = secretsToAsk(kind, req.secrets);
 	const planned = planCustomFields(req.customFields, req.customSecrets);
+	return { given, secrets, planned };
+}
+
+export interface BwCreateInput {
+	name: string;
+	type?: string;
+	username?: string;
+	uri?: string;
+	notes?: string;
+	fields?: Record<string, string | undefined>;
+	secrets?: string[];
+	customFields?: Record<string, string | undefined>;
+	customSecrets?: string[];
+	folder?: string;
+}
+
+/** Validate and preview the same snapshot that will be written, before any secret prompt. */
+export async function createFromTool(
+	st: BwState,
+	host: BwHost,
+	input: BwCreateInput,
+	askSecret: BitwardenCreateOptions["askSecret"],
+	signal?: AbortSignal,
+) {
+	const kind = parseItemType(input.type) ?? (input.type ? undefined : "login");
+	if (!kind) throw new Error(`unknown type "${input.type}" — login, note, card, identity, sshkey, bankaccount, driverslicense, passport`);
+	const req: BitwardenCreateRequest = {
+		name: input.name.trim(), type: kind, username: input.username, notes: input.notes,
+		uris: input.uri ? [input.uri] : [], fields: input.fields, secrets: input.secrets,
+		customFields: input.customFields, customSecrets: input.customSecrets,
+	};
+	const plan = planCreate(req);
+	const { given, secrets, planned } = plan;
+	const epoch = st.epoch;
+	const shown = [
+		...(input.username ? [`Username: ${forDialog(input.username, 60)}`] : []),
+		...Object.entries(given).map(([f, v]) => `${f} ${forDialog(v, 120)}`),
+		...secrets.map((f) => `${f} ••••`),
+		...planned.fields.map((f) => `${f.name} ${forDialog(f.value, 120)}`),
+		...planned.hidden.map((name) => `${name} ••••`),
+		...(input.uri ? [`URI: ${forDialog(input.uri, 120)}`] : []),
+		...(input.notes ? [`Notes: ${forDialog(input.notes, 120)}`] : []),
+	];
+	const folder = input.folder?.trim();
+	const assertCurrent = () => {
+		if (signal?.aborted || st.epoch !== epoch) throw new Error("Cancelled: Bitwarden session changed.");
+	};
+	const decision = await approvalFor("create", host.sessionLabel, signal);
+	assertCurrent();
+	const allowed = decision === "allow" || await host.confirm(
+		tr("Bitwarden · create item", "Bitwarden · 新建条目"),
+		tr(
+			`Create the ${kind} "${forDialog(req.name)}" in Bitwarden?${shown.length ? `\n${shown.join("\n")}` : ""}${folder ? `\nFolder: ${forDialog(folder, 80)}` : ""}\n\nA window opens next for each hidden field. Nothing enters the conversation.`,
+			`在 Bitwarden 新建${kind}「${forDialog(req.name)}」吗？${shown.length ? `\n${shown.join("\n")}` : ""}${folder ? `\n文件夹: ${forDialog(folder, 80)}` : ""}\n\n接下来每个隐藏字段弹一个窗口。密钥不会进入对话。`,
+		),
+		signal,
+	);
+	if (!allowed) {
+		await auditEvent("bw.create", `deny item="${forDialog(req.name, 80)}"`, host.sessionLabel);
+		return { denied: true } as const;
+	}
+	try {
+		assertCurrent();
+		const folderId = folder ? (await findBitwardenFolder(st, host, folder, signal)).id : undefined;
+		assertCurrent();
+		const saved = await writeNewItem(st, host, req, { folderId, askSecret }, plan, signal);
+		return { denied: false, kind, saved } as const;
+	} catch (error) {
+		await auditEvent("bw.create", `error item="${forDialog(req.name, 80)}"`, host.sessionLabel);
+		throw error;
+	}
+}
+
+async function writeNewItem(
+	st: BwState,
+	host: BwHost,
+	req: BitwardenCreateRequest,
+	options: BitwardenCreateOptions,
+	{ given, secrets, planned }: ReturnType<typeof planCreate>,
+	signal?: AbortSignal,
+): Promise<BitwardenSaveResult> {
+	const kind = req.type;
 	const session = await ensureUnlocked(st, host, signal);
 	const assertCurrent = sessionGuard(st, session, signal);
 	// A name that already names an item would end with two of the same: the

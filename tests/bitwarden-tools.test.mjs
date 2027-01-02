@@ -476,3 +476,21 @@ test("bw_list sees SSH keys added by an external sync even after a partial hit",
 		rmSync(file, { force: true });
 	}
 });
+
+test("locking during the create preview cancels before unlock or secret entry", async () => {
+	const { createFromTool, lock, newBwState } = await import("@xiaolikt/ai-vault-sdk/bw-core");
+	const st = newBwState();
+	const host = {
+		confirm: async (_title, preview) => {
+			assert.match(preview, /CancelledPreview/);
+			assert.match(preview, /password ••••/);
+			await lock(st, "test");
+			return true;
+		},
+		askMasterPassword: async () => assert.fail("must not unlock after lock"),
+	};
+	await assert.rejects(
+		createFromTool(st, host, { name: "CancelledPreview" }, async () => assert.fail("must not ask for secrets")),
+		/session changed/,
+	);
+});
