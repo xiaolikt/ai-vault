@@ -5,7 +5,7 @@
     "": {
       "name": "@xiaolikt/ai-vault",
       "dependencies": {
-        "@xiaolikt/ai-vault-sdk": "^0.1.0",
+        "@xiaolikt/ai-vault-sdk": "^0.2.0",
       },
       "devDependencies": {
         "@earendil-works/pi-coding-agent": "^1.5.0",
@@ -15,16 +15,16 @@
         "typescript": "^5.9.0",
       },
       "optionalDependencies": {
-        "@xiaolikt/ai-vault-darwin-arm64": "0.25.0",
-        "@xiaolikt/ai-vault-darwin-x64": "0.25.0",
-        "@xiaolikt/ai-vault-linux-arm64": "0.25.0",
-        "@xiaolikt/ai-vault-linux-x64": "0.25.0",
-        "@xiaolikt/ai-vault-win32-x64": "0.25.0",
+        "@xiaolikt/ai-vault-darwin-arm64": "0.26.0",
+        "@xiaolikt/ai-vault-darwin-x64": "0.26.0",
+        "@xiaolikt/ai-vault-linux-arm64": "0.26.0",
+        "@xiaolikt/ai-vault-linux-x64": "0.26.0",
+        "@xiaolikt/ai-vault-win32-x64": "0.26.0",
       },
     },
     "packages/sdk": {
       "name": "@xiaolikt/ai-vault-sdk",
-      "version": "0.1.1",
+      "version": "0.2.0",
     },
   },
   "packages": {
@@ -180,17 +180,7 @@
 
     "@types/retry": ["@types/retry@0.12.0", "", {}, "sha512-wWKOClTTiizcZhXnPY4wikVAwmdYHp8q6DmC+EJUzAMsycb7HB32Kh9RN4+0gExjmPmZSAQjgURXIGATPegAvA=="],
 
-    "@xiaolikt/ai-vault-darwin-arm64": ["@xiaolikt/ai-vault-darwin-arm64@0.25.0", "", { "os": "darwin", "cpu": "arm64" }, "sha512-EYwyIis6TTw4rVp12j3kU0RyOZEwCg4N6ylmAFI1jvwHMpGa6nHa0w7yFpmBu1nDpgdlUAGwVkCsVFvlYFXXZA=="],
-
-    "@xiaolikt/ai-vault-darwin-x64": ["@xiaolikt/ai-vault-darwin-x64@0.25.0", "", { "os": "darwin", "cpu": "x64" }, "sha512-tHhz1ZvNWuZi2zPpBdGE/VpDCs+l28eLyD79skfU2altIMlyUqZaAzlqz6EFU5qI+sLT/7MNCwaBmKVITWGvHA=="],
-
-    "@xiaolikt/ai-vault-linux-arm64": ["@xiaolikt/ai-vault-linux-arm64@0.25.0", "", { "os": "linux", "cpu": "arm64" }, "sha512-sriRTc7Ivf6SPyX3rBJRtKcxl72cid8LmlX1V6LelKp79Xwhg707hnjEp8iEdqgncn8mNYp2dImONpRqLSnYkg=="],
-
-    "@xiaolikt/ai-vault-linux-x64": ["@xiaolikt/ai-vault-linux-x64@0.25.0", "", { "os": "linux", "cpu": "x64" }, "sha512-7Nun+UOMwbWjxqKawbBX99dx2OeOOk6yPfPJAgrLsPiKYHmaXXAsut4h2KTUr+yje60W89cl+ACUiR0ive5T+Q=="],
-
     "@xiaolikt/ai-vault-sdk": ["@xiaolikt/ai-vault-sdk@workspace:packages/sdk"],
-
-    "@xiaolikt/ai-vault-win32-x64": ["@xiaolikt/ai-vault-win32-x64@0.25.0", "", { "os": "win32", "cpu": "x64" }, "sha512-YIaI5DUyotd/IX/r4kh+WZ9dmbej2/p4ge/HgB7uiHaGiIGe+J55KIBn8HPO9j6ownZCE7nIAwq6kVadrw2yWQ=="],
 
     "agent-base": ["agent-base@9.0.0", "", {}, "sha512-TQf59BsZnytt8GdJKLPfUZ54g/iaUL2OWDSFCCvMOhsHduDQxO8xC4PNeyIkVcA5KwL2phPSv0douC0fgWzmnA=="],
 

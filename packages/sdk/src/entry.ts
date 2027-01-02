@@ -84,9 +84,9 @@ export async function saveEntry(
 	if (req.username !== undefined) args.push("--username", req.username);
 	if (req.uri?.trim()) args.push("--uri", req.uri.trim());
 	if (req.notes?.trim()) args.push("--notes", req.notes.trim());
-	if (req.username) shown.push(`Username: ${forDialog(req.username, 60)}`);
-	if (req.uri) shown.push(`URI: ${forDialog(req.uri, 120)}`);
-	if (req.notes) shown.push(`Notes: ${forDialog(req.notes, 120)}`);
+	if (req.username) shown.push(`${tr("Username:", "用户名:")} ${forDialog(req.username, 60)}`);
+	if (req.uri) shown.push(`${tr("URI:", "网址:")} ${forDialog(req.uri, 120)}`);
+	if (req.notes) shown.push(`${tr("Notes:", "备注:")} ${forDialog(req.notes, 120)}`);
 	let legacy = false;
 	for (let attempt = 0; attempt < 12; attempt++) {
 		const { flags, stdin } = legacy ? legacyInput(kind, secrets) : secrets.size

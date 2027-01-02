@@ -20,8 +20,9 @@ import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
-import { forDialog } from "./prompt.js";
-import { settingsCli } from "./settings.js";
+import { forDialog, promptSecret, type PromptHost } from "./prompt.js";
+import { settingsCli, type SettingsAuth } from "./settings.js";
+import { callOpts, tokenArgs } from "./session.js";
 import { approvalFor, auditEvent, type BwHost } from "./bw-core.js";
 
 export interface EnteCodeMeta {
@@ -194,6 +195,14 @@ function resolveRef(items: EnteCodeMeta[], ref: string): EnteCodeMeta | undefine
 	if (exact.length === 1) return exact[0];
 	const hits = items.filter((item) => haystack(item).includes(query));
 	return hits.length === 1 ? hits[0] : undefined;
+}
+
+export async function promptEnteKey(auth: SettingsAuth, dialogs: PromptHost): Promise<boolean> {
+	const key = await promptSecret(dialogs, tr("ai-vault · Ente key", "ai-vault · Ente 密钥"),
+		tr("the key printed by ente vault key generate", "ente vault key generate 输出的密钥"), auth.signal);
+	if (!key || !auth.current()) return false;
+	await settingsCli().run(["ente-session", "put", ...tokenArgs(auth)], { stdin: key, ...callOpts(auth) });
+	return true;
 }
 
 export async function listEnteCodes(session: string, signal?: AbortSignal) {

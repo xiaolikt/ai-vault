@@ -383,13 +383,25 @@ ai-vault settings bitwarden.allowIds none
 
 ## Bitwarden
 
-需要 `bw`（先 `bw login`）。没有有效的会话时要主密码，之后按操作和条目策略决定是否确认。
+先运行 `bw login`。在 Pi、omp 或 OpenCode 中用 `/bw unlock`，也可以在终端运行
+`ai-vault bw-unlock`（`bw` 需在 PATH 上）。终端命令要创建新会话，需先解锁本地库。
+命令只输出状态，不返回会话密钥，也不会在当前 Shell 设置 `BW_SESSION`。
+
+显式解锁先复用有效会话，否则只查找本地登录条目 `bw-cli`，遵守原有的读取审批。
+可用 `AI_VAULT_BW_ENTRY` 指定其他条目名，终端命令也支持 `--entry 名称`。
+没有该条目时，在密码窗口直接输入 Bitwarden 主密码即可；插件在本地库没有可用会话时
+也会提示手动输入。取消后不重试。终端可用 `--bw-password-stdin` 从受信管道读取一行，
+代替已保存的条目。手动输入不会自动保存为登录条目，只按 `bitwarden.unlock` 和
+`bitwarden.hours` 封存会话。
+
+保存的主密码与其他本地登录条目适用相同的读取权限。不想保存时，直接使用手动输入。
+`/bw lock` 后，后台工具不会自动用该条目重新解锁。
 
 - 要跑一条命令、又不想让密码进对话：`bw_run`。值在子进程环境里，命令结束就没了；stdout/stderr 里出现原值、base64/base64url/URL/hex 形式（包括 `base64` 的 76 列换行和 `xxd` 的空格 hex）都会被替换成 `[BW_SCRUBBED:VAR]`。输出最多保留 8 MiB，超出部分丢弃并标注。
 - pi 上还可以 `bw_inject` 注入 bash 环境，后续多条命令都能用。
 - `bw_clipboard` 复制的值也会登记到擦洗列表：之后用 `pbpaste` / `xclip -o` / `wl-paste` 读回剪贴板，结果同样会被擦洗。
 - 确认窗口里显示的是**实际命中的条目**（名称+用户名），不是模型给的引用。
-- `/bw lock` 丢弃当前绑定的会话密钥和落盘的密封副本，下一次调用会重新要主密码。仅当这条命令释放了当前进程的最后一把密钥时，才执行全局 `bw lock`。这也会影响共用同一 CLI 配置的其他进程。
+- `/bw lock` 丢弃当前绑定的会话密钥和落盘的密封副本，下一次普通工具调用会重新要主密码。仅当这条命令释放了当前进程的最后一把密钥时，才执行全局 `bw lock`。这也会影响共用同一 CLI 配置的其他进程。
 - 会话结束（`/new`、`/fork`、子代理跑完、退出）或空闲超过 `extension.autoLockMinutes`，只锁它自己那个绑定。密封的密钥属于整台机器，会留给下一个会话：`time` 到期自己失效，只有 `/bw lock` 会提前拿走它。
 - Bitwarden 会话密钥只在 agent 进程内存里，不进 bash 环境；只有 `bitwarden.unlock` 是 `never`/`time` 时才密封落盘（见*安全*）。
 - 多个 pi / omp 进程共用同一个库时，会按顺序解锁 Bitwarden。等待的进程会先验证刚保存的密钥。主动锁定会等已经发出的保存操作结束，再清除密钥。保存失败时，本次解锁仍可用，插件会显示警告。锁定失败时请重试 `/bw lock`。审计中可查 `save-failed`、`clear-failed` 和 `bw-lock-failed`。

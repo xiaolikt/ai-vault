@@ -1,4 +1,4 @@
-import { CliError } from "./cli.js";
+import { CliError, EXIT } from "./cli.js";
 import { tr } from "./i18n.js";
 import { promptSecret, untilAborted, type PromptHost } from "./prompt.js";
 import { settingsCli, type SettingsAuth } from "./settings.js";
@@ -101,6 +101,52 @@ export function track<T>(scope: Scope, pending: Promise<T>): Promise<T> {
 	const done = () => { scope.pending.delete(pending); };
 	void pending.then(done, done);
 	return pending;
+}
+
+export async function initializeStore(scope: Scope, host: Pick<VaultHost, "dialogs" | "requester">,
+	options: { nativeDialog: boolean; signal?: AbortSignal }) {
+	if (!cli.available) throw new Error(CLI_MISSING);
+	const binding = scope.cancel.signal;
+	const signal = options.signal ? AbortSignal.any([binding, options.signal]) : binding;
+	const args = ["--requester", host.requester];
+	const finish = async (result: UnlockResult) => {
+		if (signal.aborted) {
+			if (result.token && !result.auto) await cli.run(["lock", "--token", result.token]).catch(() => undefined);
+			return;
+		}
+		scope.token = !result.auto && result.mode !== "every" ? result.token ?? undefined : undefined;
+		scope.items = result.items;
+		return { items: result.items, mode: result.mode ?? "time" };
+	};
+
+	if (signal.aborted) return;
+	let password: string | undefined;
+	if (options.nativeDialog && process.platform !== "linux") {
+		try {
+			password = await cli.nativeInitPassword(signal);
+			// Older CLIs combine the dialog and creation. A late result is revoked by finish.
+			if (password === undefined && !signal.aborted) return track(scope, cli.open<UnlockResult>("init", args).then(finish));
+		} catch (error) {
+			if (!(error instanceof CliError) || !error.needsUi) throw error;
+		}
+	}
+	if (signal.aborted) return;
+	if (password === undefined) {
+		const ask = (title: string, label: string) => promptSecret(host.dialogs, title, label, signal, undefined, { reveal: true });
+		password = await ask(tr("ai-vault · set master password", "ai-vault · 创建主密码"), tr("at least 8 characters", "至少 8 位"));
+		if (signal.aborted) return;
+		if (!password || password.length < 8) {
+			throw new CliError(EXIT.denied, undefined, tr("cancelled, or the password is shorter than 8 characters", "已取消，或密码短于 8 位"), "");
+		}
+		const again = await ask(tr("ai-vault · confirm master password", "ai-vault · 确认主密码"), tr("type it again", "再输入一次"));
+		if (signal.aborted) return;
+		if (again !== password) {
+			throw new CliError(EXIT.denied, undefined, tr("the two passwords do not match; cancelled", "两次主密码不一致，已取消"), "");
+		}
+	}
+	if (!password || signal.aborted) return;
+	// Lock cancels dialogs but waits for a started write and any late token revocation.
+	return track(scope, cli.open<UnlockResult>("init", [...args, "--password-stdin"], { stdin: `${password}\n` }).then(finish));
 }
 
 /** Share the reusable unlock, never the password or approval for an `every` call. */

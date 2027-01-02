@@ -1,0 +1,46 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  linux:
+    # The author develops on Linux: this is the fast feedback loop for every
+    # push and PR. The release build (build.yml) runs on tags and covers all
+    # five platforms, including the Windows test run.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: format
+        run: cargo fmt --check
+
+      - name: lint
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: unit tests
+        run: cargo test --locked
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: install
+        run: npm install --no-audit --no-fund
+
+      - name: typecheck
+        run: npx tsc --noEmit
+
+      - name: extension + CLI tests
+        run: npm test
+
+      - name: end-to-end (bash)
+        run: bash test/cli.sh
+
+      - name: json contract
+        run: bash test/json-contract.sh

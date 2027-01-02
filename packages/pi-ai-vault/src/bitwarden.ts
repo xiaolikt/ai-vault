@@ -3,9 +3,9 @@
  *
  * Security model
  * ==============
- * - Master password: asked in a desktop window, or the host's input dialog
- *   when no window can open (prompt.ts). Lives in memory only for the duration
- *   of one `bw unlock` call, passed via env var (never argv). The CLI seals
+ * - Explicit /bw unlock can use the designated local login under vault policy.
+ *   Otherwise the user types the password in a dialog (prompt.ts). Only the
+ *   unlock child receives it via an env var, never argv. The CLI seals
  *   the session key for reuse across bindings under the configured policy.
  *   BW_SESSION is passed only to bw, never to bash, logs or tool results.
  * - Each binding owns its in-memory copy, cache and injected variables.
@@ -56,7 +56,7 @@ import {
 	auditEvent,
 	bwStatus,
 	deleteBitwardenItem,
-	ensureUnlocked,
+	unlockBitwardenCli,
 	FIELD_RE,
 	searchItems,
 	runBitwardenCommand,
@@ -74,6 +74,7 @@ import {
 } from "@xiaolikt/ai-vault-sdk/bw-core";
 import { onSessionLeave, sessionLabel, withTier } from "./host.js";
 import { confirmWindow, hasDisplay, promptSecret } from "@xiaolikt/ai-vault-sdk/prompt";
+import type { Scope } from "@xiaolikt/ai-vault-sdk/session";
 import { tr } from "@xiaolikt/ai-vault-sdk/i18n";
 import { scrubDeep, scrubText } from "@xiaolikt/ai-vault-sdk/scrub";
 
@@ -241,7 +242,7 @@ const bwDeleteParams = Type.Object({
  * Register the Bitwarden tools for one binding. `st` is that binding's own
  * state (see BwState), so nothing here can reach another session's unlock.
  */
-export function registerBitwarden(pi: ExtensionAPI, st: BwState, ompHost: boolean): void {
+export function registerBitwarden(pi: ExtensionAPI, st: BwState, ompHost: boolean, scope: Scope): void {
 	// pi honors createBashTool's spawnHook. OMP already has its own bash tool and
 	// discards that env, so registering another bash would only shadow it.
 	if (!ompHost) {
@@ -610,7 +611,7 @@ export function registerBitwarden(pi: ExtensionAPI, st: BwState, ompHost: boolea
 			}
 			if (sub === "unlock") {
 				try {
-					await ensureUnlocked(st, bitwardenHost(ctx));
+					await unlockBitwardenCli(st, bitwardenHost(ctx), scope, ctx);
 					safeStatus(ctx, `🔓 bw: ${st.injected.size} env var(s)`);
 					ctx.ui.notify("Bitwarden: unlocked", "info");
 				} catch (e: unknown) {

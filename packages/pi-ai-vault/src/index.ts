@@ -1,7 +1,7 @@
 import { LOCAL_FIELD_RE, readLocalField, type LocalSecretRead } from "@xiaolikt/ai-vault-sdk/field";
 import {
-	CLI_MISSING, callOpts, ensureUnlocked as unlockVault, forgetRejectedToken, lockNow, newScope,
-	tokenArgs, track, type Scope, type StatusResult, type UnlockModeName, type UnlockResult,
+	CLI_MISSING, callOpts, ensureUnlocked as unlockVault, forgetRejectedToken, initializeStore, lockNow, newScope,
+	tokenArgs, track, type Scope, type StatusResult, type UnlockModeName,
 } from "@xiaolikt/ai-vault-sdk/session";
 import { tr } from "@xiaolikt/ai-vault-sdk/i18n";
 /**
@@ -18,9 +18,7 @@ import { tr } from "@xiaolikt/ai-vault-sdk/i18n";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
-	approvalFor,
 	auditEvent,
-	lookupBitwardenItem,
 	newBwState,
 	runLocalCommand,
 	createFromTool,
@@ -31,12 +29,15 @@ import {
 } from "@xiaolikt/ai-vault-sdk/bw-core";
 import { bitwardenHost, registerBitwarden } from "./bitwarden.js";
 import { CliError } from "@xiaolikt/ai-vault-sdk/cli";
-import { ITEM_TYPES, isSecretField, parseItemType } from "@xiaolikt/ai-vault-sdk/import-map";
-import type { Draft, ItemType, ItemSummary } from "@xiaolikt/ai-vault-sdk/types";
+import { parseItemType } from "@xiaolikt/ai-vault-sdk/import-map";
+import type { ItemType } from "@xiaolikt/ai-vault-sdk/types";
 import { registerEnte } from "./ente.js";
 import { isOmpHost, onSessionLeave, sessionLabel, subagentId, withTier } from "./host.js";
-import { confirmWindow, forDialog, promptSecret, type PromptHost } from "@xiaolikt/ai-vault-sdk/prompt";
-import { settingsCli, type Settings, type SettingsAuth } from "@xiaolikt/ai-vault-sdk/settings";
+import { forDialog, promptSecret, type PromptHost } from "@xiaolikt/ai-vault-sdk/prompt";
+import { getSettings, settingsCli, type Settings, type SettingsAuth } from "@xiaolikt/ai-vault-sdk/settings";
+import { getSetting, listLocalEntries, readAudit, removeLocalEntry, setSetting } from "@xiaolikt/ai-vault-sdk/local";
+import { entryMetadata } from "@xiaolikt/ai-vault-sdk/metadata";
+import { promptEnteKey } from "@xiaolikt/ai-vault-sdk/ente";
 import { saveEntry, passwordDescription, type EntryInput } from "@xiaolikt/ai-vault-sdk/entry";
 import { importFile, importProviderEntries, exportLocalEntries, type ExportDetails, type ExportRequest } from "@xiaolikt/ai-vault-sdk/transfer";
 import { fillLogin } from "@xiaolikt/ai-vault-sdk/browse";
@@ -44,28 +45,6 @@ import { fillLogin } from "@xiaolikt/ai-vault-sdk/browse";
 type Ctx = ExtensionToolContext | ExtensionCommandContext;
 
 const GRANT_MS_DEFAULT = 5 * 60_000;
-
-interface ListResult {
-	ok: boolean;
-	count: number;
-	items: ItemSummary[];
-}
-
-interface RemovingResult {
-	ok: boolean;
-	removed: boolean;
-}
-
-interface SaveResult {
-	ok: boolean;
-	count: number;
-	names: string[];
-}
-
-interface AuditResult {
-	ok: boolean;
-	entries: { ts: string; session: string; event: string; item?: string; reason?: string }[];
-}
 
 const cli = settingsCli();
 const LOCKED = "local vault is locked (no master password entered, or the window was cancelled)";
@@ -140,7 +119,7 @@ function vaultListTool(scope: Scope): ToolDefinition<typeof vaultListParams, { o
 			const auth = await ensureUnlocked(scope, ctx, signal);
 			if (!auth) return fail(LOCKED);
 			try {
-				const result = await cli.json<ListResult>(["list", ...tokenArgs(auth)], callOpts(auth, signal));
+				const result = await listLocalEntries(auth, signal);
 				scope.items = result.count;
 				setStatus(ctx, scope);
 				return {
@@ -160,111 +139,6 @@ const vaultGetParams = Type.Object({
 	reason: Type.Optional(Type.String({ description: "Optional context, used only when reporting a Bitwarden hit" })),
 });
 type VaultGetDetails = { ok?: boolean; denied?: boolean; item?: string; via?: string };
-
-/**
- * Metadata of a Bitwarden draft without any secret value: what vault_get may
- * show. Passwords, TOTP seeds, keys, PINs, card numbers, note bodies (a secure
- * note *is* its body) and hidden custom fields are all left out.
- */
-function draftMetadata(draft: Draft): Record<string, unknown> {
-	const fields: Record<string, string> = {};
-	if (draft.username) fields.username = draft.username;
-	if (draft.type !== "login" && draft.data) {
-		for (const [key, value] of Object.entries(draft.data)) {
-			if (key === "password" || isSecretField(draft.type, key)) continue;
-			if (typeof value === "string" && value.length > 0) fields[key] = value;
-		}
-	}
-	for (const field of draft.fields ?? []) {
-		if (field.type !== 1 && field.name && field.value) fields[field.name] = field.value;
-	}
-	return {
-		name: draft.name,
-		type: draft.type,
-		username: draft.username ?? null,
-		uris: draft.uris ?? [],
-		fields,
-		hasNotes: !!(draft.notes && draft.notes.length > 0),
-	};
-}
-
-/**
- * The local vault is the first stop; Bitwarden is the fallback. A hit is shown
- * as metadata only; it can be imported so later reads never touch Bitwarden.
- * No secret is ever returned here: Bitwarden values are used with bw_run /
- * bw_inject, local ones with vault_run.
- */
-async function bitwardenFallback(
-	scope: Scope,
-	auth: SettingsAuth,
-	ctx: Ctx,
-	bw: BwState,
-	name: string,
-	reason: string | undefined,
-	localMiss: string,
-	signal?: AbortSignal,
-): Promise<ToolOutcome> {
-	const missing = localMiss;
-	const cancelled = () => fail(tr("cancelled: vault session changed", "已取消：密码库会话已更改"), true);
-	let hit;
-	try {
-		hit = await lookupBitwardenItem(bw, bitwardenHost(ctx), name, signal, auth);
-	} catch (error) {
-		if (!auth.current()) return cancelled();
-		return fail(`${missing} — the Bitwarden lookup failed: ${describe(error)}`);
-	}
-	if (!auth.current()) return cancelled();
-	if (!hit) return fail(`${missing} — not in Bitwarden either${reason ? ` (reason: ${reason})` : ""}`);
-	const draft = hit.draft;
-	const metadata = draftMetadata(draft);
-	const useHint = "Secrets are withheld; use bw_run (or bw_inject) to use this Bitwarden entry without showing it.";
-
-	const responded = (via: string, note: string): ToolOutcome => !auth.current() ? cancelled() : ({
-		content: [
-			{
-				type: "text" as const,
-				text: JSON.stringify({ ...metadata, via, note }, null, 1),
-			},
-		],
-		details: { item: draft.name, via },
-	});
-
-	const importIt = async (): Promise<ToolOutcome> => {
-		try {
-			const saved = await cli.json<SaveResult>(["save", "--yes", ...tokenArgs(auth)], {
-				stdin: JSON.stringify([draft]),
-				...callOpts(auth, signal),
-			});
-			if (!auth.current()) return cancelled();
-			scope.items += saved.count;
-			setStatus(ctx, scope);
-		} catch (error) {
-			if (!auth.current()) return cancelled();
-			return fail(`found "${draft.name}" in Bitwarden but could not import it: ${describe(error)}`);
-		}
-		return responded("imported-from-bitwarden", "Imported into ai-vault. Secrets are withheld; use vault_run to use it.");
-	};
-
-	const policy = await approvalFor("fallback", sessionLabel(ctx), signal, undefined, auth);
-	if (!auth.current()) return cancelled();
-	if (policy === "allow") {
-		// bitwarden.import = always: the user opted into pulling hits in silently.
-		return importIt();
-	}
-	if (policy === "metadata") return responded("bitwarden-meta", useHint);
-
-	const confirmed = await confirmWindow(
-		dialogs(ctx),
-		tr("pi-ai-vault · import into ai-vault", "pi-ai-vault · 导入到 ai-vault"),
-		tr(
-			`Not in the local store as "${forDialog(name)}", but Bitwarden has:\n${forDialog(hit.label)}\n\nWrite "${forDialog(draft.name)}" into ai-vault?\n\nAllow → vault_run can use it from the local store from now on\nDeny → nothing is written; use bw_run to use the Bitwarden entry`,
-			`本地库没有「${forDialog(name)}」，Bitwarden 里有：\n${forDialog(hit.label)}\n\n把「${forDialog(draft.name)}」写进 ai-vault 吗？\n\n允许 → 以后可以用 vault_run 从本地库使用\n拒绝 → 不写入；用 bw_run 使用 Bitwarden 里的这一条`,
-		),
-		signal,
-	);
-	if (!auth.current()) return cancelled();
-	return confirmed ? importIt() : responded("bitwarden-meta", useHint);
-}
 
 function vaultGetTool(scope: Scope, bw: BwState): ToolDefinition<typeof vaultGetParams, VaultGetDetails> {
 	const tool: ToolDefinition<typeof vaultGetParams, VaultGetDetails> = {
@@ -286,29 +160,16 @@ function vaultGetTool(scope: Scope, bw: BwState): ToolDefinition<typeof vaultGet
 			const auth = await ensureUnlocked(scope, ctx, signal);
 			if (!auth) return fail(LOCKED);
 			try {
-				const result = await cli.json<ListResult>(["list", ...tokenArgs(auth)], callOpts(auth, signal));
-				if (!auth.current()) return fail(tr("cancelled: vault session changed", "已取消：密码库会话已更改"), true);
-				const wanted = params.name.trim().toLowerCase();
-				const hit = result.items.find((item) => item.name.toLowerCase() === wanted);
-				if (hit) {
-					setStatus(ctx, scope, "·ok");
-					return {
-						content: [
-							{
-								type: "text" as const,
-								text: JSON.stringify(
-									{ ...hit, via: "local", note: "Secrets are withheld; use vault_run to use this entry's secret." },
-									null,
-									1,
-								),
-							},
-						],
-						details: { item: hit.name, via: "local" },
-					};
+				const { metadata, imported } = await entryMetadata(auth, bw, bitwardenHost(ctx), params.name, params.reason);
+				if (metadata.via === "local") setStatus(ctx, scope, "·ok");
+				if (metadata.via === "imported-from-bitwarden") {
+					scope.items += imported;
+					setStatus(ctx, scope);
 				}
-				const names = result.items.map((item) => item.name);
-				const missing = `no such entry: "${params.name}". available: ${names.length > 0 ? names.join(", ") : "(empty)"}`;
-				return await bitwardenFallback(scope, auth, ctx, bw, params.name, params.reason, missing, auth.signal);
+				return {
+					content: [{ type: "text" as const, text: JSON.stringify(metadata, null, 1) }],
+					details: { item: metadata.name, via: metadata.via },
+				};
 			} catch (error) {
 				if (error instanceof CliError && error.denied) setStatus(ctx, scope, "·denied");
 				return failure(scope, auth, error);
@@ -955,68 +816,15 @@ async function initStore(scope: Scope, ctx: Ctx, label: string): Promise<void> {
 		note(ctx, CLI_MISSING, "error");
 		return;
 	}
-	const epoch = scope.epoch;
-	const binding = scope.cancel.signal;
-	const finish = async (result: UnlockResult): Promise<void> => {
-		const token = result.auto ? undefined : result.token ?? undefined;
-		if (scope.epoch !== epoch) {
-			if (token) await cli.run(["lock", "--token", token]).catch(() => undefined);
-			return;
-		}
-		scope.token = token;
-		scope.items = 0;
+	try {
+		const result = await initializeStore(scope, { requester: label, dialogs: dialogs(ctx) }, { nativeDialog: true });
+		if (!result) return;
 		setStatus(ctx, scope);
 		note(ctx, tr(`ai-vault created: ${cli.dir}/store.json`, `ai-vault 已创建: ${cli.dir}/store.json`));
-	};
-	// Prompting is not tracked: a lock or shutdown cancels it instead of
-	// waiting for the user. Only the non-interactive mint is, so a store is
-	// never half-created when the session goes away.
-	let password: string | undefined;
-	if (process.platform !== "linux") {
-		try {
-			password = await cli.nativeInitPassword(binding);
-			if (password === undefined && !binding.aborted) {
-				// Older binaries combine the dialog and the mint; a late token
-				// is revoked by finish's epoch check.
-				try {
-					await finish(await cli.open<UnlockResult>("init", ["--requester", label]));
-				} catch (error) {
-					note(ctx, `ai-vault: ${error instanceof CliError ? error.message : describe(error)}`, "error");
-				}
-				return;
-			}
-		} catch (error) {
-			if (!(error instanceof CliError) || !error.needsUi) {
-				if (error instanceof CliError && error.denied) note(ctx, error.message, "warning");
-				else note(ctx, `ai-vault: ${describe(error)}`, "error");
-				return;
-			}
-			// No native window on this machine: the host dialog asks below.
-		}
+	} catch (error) {
+		if (error instanceof CliError && error.denied) note(ctx, error.message, "warning");
+		else note(ctx, `ai-vault: ${describe(error)}`, "error");
 	}
-	if (password === undefined && !binding.aborted) {
-		const pass = await promptSecret(dialogs(ctx), tr("ai-vault · set master password", "ai-vault · 创建主密码"), tr("at least 8 characters", "至少 8 位"), binding, undefined, { reveal: true });
-		if (scope.epoch !== epoch || binding.aborted) return;
-		if (!pass || pass.length < 8) {
-			note(ctx, tr("cancelled, or the password is shorter than 8 characters", "已取消，或密码短于 8 位"), "warning");
-			return;
-		}
-		const again = await promptSecret(dialogs(ctx), tr("ai-vault · confirm master password", "ai-vault · 确认主密码"), tr("type it again", "再输入一次"), binding, undefined, { reveal: true });
-		if (scope.epoch !== epoch || binding.aborted) return;
-		if (again !== pass) {
-			note(ctx, tr("the two passwords do not match; cancelled", "两次主密码不一致，已取消"), "warning");
-			return;
-		}
-		password = pass;
-	}
-	if (!password || binding.aborted || scope.epoch !== epoch) return;
-	await track(scope, (async () => {
-		try {
-			await finish(await cli.open<UnlockResult>("init", ["--requester", label, "--password-stdin"], { stdin: `${password}\n` }));
-		} catch (error) {
-			note(ctx, `ai-vault: ${error instanceof CliError ? error.message : describe(error)}`, "error");
-		}
-	})());
 }
 
 function settingsText(s: Settings): string {
@@ -1131,14 +939,11 @@ function commandHandler(scope: Scope, bw: BwState) {
 				// Saved sealed, so `ente.unlock = never | time` can use it.
 				const auth = await ensureUnlocked(scope, ctx);
 				if (!auth) return;
-				const key = await promptSecret(dialogs(ctx), tr("ai-vault · Ente key", "ai-vault · Ente 密钥"), tr("the key printed by ente vault key generate", "ente vault key generate 输出的密钥"), auth.signal);
-				if (!key) {
-					note(ctx, tr("cancelled", "已取消"), "warning");
-					return;
-				}
 				try {
-					const args = ["ente-session", "put", ...tokenArgs(auth)];
-					await cli.run(args, { stdin: key, ...callOpts(auth) });
+					if (!await promptEnteKey(auth, dialogs(ctx))) {
+						note(ctx, tr("cancelled", "已取消"), "warning");
+						return;
+					}
 					note(ctx, tr("saved (sealed). You can now set /vault settings ente.unlock never", "已保存（封存）。现在可以设置 /vault settings ente.unlock never"));
 				} catch (error) {
 					note(ctx, `ai-vault: ${describe(error)}`, "error");
@@ -1153,7 +958,7 @@ function commandHandler(scope: Scope, bw: BwState) {
 				if (!auth) return;
 				if (!arg) {
 					try {
-						const current = await cli.json<Settings>(["settings", ...tokenArgs(auth)], callOpts(auth));
+						const current = await getSettings(auth.signal, auth);
 						note(ctx, `vault.confirm: ${current.vault.confirm}${current.vault.confirm ? tr("  (a window per read while unlocked)", "  （解锁后每次读取弹确认窗）") : tr("  (the unlock is the approval; reads are audited)", "  （解锁即授权；读取仍记审计）")}`);
 					} catch (error) {
 						note(ctx, `ai-vault: ${describe(error)}`, "error");
@@ -1167,10 +972,8 @@ function commandHandler(scope: Scope, bw: BwState) {
 				}
 				const turnOff = value === "off" || value === "false";
 				try {
-					const run = await cli.withPassword(["settings", "vault.confirm", turnOff ? "false" : "true", ...tokenArgs(auth)], () =>
-						promptSecret(dialogs(ctx), tr("ai-vault · master password", "ai-vault · 主密码"), tr("turn off the per-read confirmation", "关闭每次读取的确认窗"), auth.signal, undefined, { reveal: true }),
-					callOpts(auth));
-					const updated = JSON.parse(run.stdout) as Settings;
+					const updated = await setSetting(auth, "vault.confirm", turnOff ? "false" : "true", dialogs(ctx),
+						tr("turn off the per-read confirmation", "关闭每次读取的确认窗"));
 					note(
 						ctx,
 						updated.vault.confirm
@@ -1194,18 +997,16 @@ function commandHandler(scope: Scope, bw: BwState) {
 				if (!auth) return;
 				try {
 					if (!key) {
-						note(ctx, settingsText(await cli.json<Settings>(["settings", ...tokenArgs(auth)], callOpts(auth))));
+						note(ctx, settingsText(await getSettings(auth.signal, auth)));
 						return;
 					}
 					if (!value) {
-						const one = await cli.json<{ key: string; value: string }>(["settings", key, ...tokenArgs(auth)], callOpts(auth));
+						const one = await getSetting(auth, key);
 						note(ctx, `${one.key}: ${one.value}`);
 						return;
 					}
-					const run = await cli.withPassword(["settings", key, value, ...tokenArgs(auth)], () =>
-						promptSecret(dialogs(ctx), tr("ai-vault · master password", "ai-vault · 主密码"), tr(`verify setting: ${forDialog(key)}`, `验证设置：${forDialog(key)}`), auth.signal, undefined, { reveal: true }),
-					callOpts(auth));
-					const updated = JSON.parse(run.stdout) as Settings;
+					const updated = await setSetting(auth, key, value, dialogs(ctx),
+						tr(`verify setting: ${forDialog(key)}`, `验证设置：${forDialog(key)}`));
 					if (auth.current() && ["vault.unlock", "vault.mode", "unlock", "mode", "vault.hours", "hours", "vault.confirm", "confirm"].includes(key.trim().toLowerCase())) {
 						await lockNow(scope);
 						setStatus(ctx, scope);
@@ -1265,7 +1066,7 @@ function commandHandler(scope: Scope, bw: BwState) {
 				const auth = await ensureUnlocked(scope, ctx);
 				if (!auth) return;
 				try {
-					const result = await cli.json<ListResult>(["list", ...tokenArgs(auth)], callOpts(auth));
+					const result = await listLocalEntries(auth);
 					scope.items = result.count;
 					const rows = result.items.map((i) => `${i.name}\t${i.username ?? ""}\t${i.uris[0] ?? ""}`);
 					note(ctx, rows.join("\n") || "(empty)");
@@ -1310,27 +1111,14 @@ function commandHandler(scope: Scope, bw: BwState) {
 					note(ctx, tr("usage: /vault remove <name>", "用法: /vault remove <名称>"), "warning");
 					return;
 				}
-				const args = ["remove", name, ...tokenArgs(auth)];
 				try {
-					const result = await cli.json<RemovingResult>(args, callOpts(auth));
-					if (result.removed) scope.items = Math.max(0, scope.items - 1);
+					const removed = await removeLocalEntry(auth, name, dialogs(ctx));
+					if (removed === undefined) return;
+					if (removed) scope.items = Math.max(0, scope.items - 1);
 					setStatus(ctx, scope);
-					note(ctx, result.removed ? "removed" : "not found", result.removed ? "info" : "warning");
+					note(ctx, removed ? "removed" : "not found", removed ? "info" : "warning");
 				} catch (error) {
-					if (!(error instanceof CliError) || error.needsUi !== "confirm") {
-						note(ctx, `ai-vault: ${describe(error)}`, error instanceof CliError && error.denied ? "warning" : "error");
-						return;
-					}
-					const sure = await confirmWindow(dialogs(ctx), tr("ai-vault · delete entry", "ai-vault · 删除条目"), tr(`Delete "${forDialog(name)}"? This cannot be undone.`, `删除「${forDialog(name)}」？删除后无法恢复。`), auth.signal);
-					if (!sure) return;
-					try {
-						const result = await cli.json<RemovingResult>([...args, "--yes"], callOpts(auth));
-						if (result.removed) scope.items = Math.max(0, scope.items - 1);
-						setStatus(ctx, scope);
-						note(ctx, result.removed ? "removed" : "not found", result.removed ? "info" : "warning");
-					} catch (inner) {
-						note(ctx, `ai-vault: ${describe(inner)}`, "error");
-					}
+					note(ctx, `ai-vault: ${describe(error)}`, error instanceof CliError && error.denied ? "warning" : "error");
 				}
 				return;
 			}
@@ -1384,8 +1172,8 @@ function commandHandler(scope: Scope, bw: BwState) {
 				const asked = Number(rest[0] ?? 30);
 				const n = Number.isFinite(asked) && asked > 0 ? Math.min(Math.trunc(asked), 1000) : 30;
 				try {
-					const result = await cli.json<AuditResult>(["audit", String(n)]);
-					const rows = result.entries.map(
+					const entries = await readAudit(n);
+					const rows = entries.map(
 						(e) => `${e.ts} ${e.session} ${e.event}${e.item ? ` ${e.item}` : ""}${e.reason ? ` (${e.reason})` : ""}`,
 					);
 					note(ctx, rows.join("\n") || "(no entries)");
@@ -1465,7 +1253,7 @@ export default function aiVault(pi: ExtensionAPI): void {
 	pi.registerTool(bwSaveTool(scope, bw));
 	pi.registerTool(bwCreateTool(bw));
 	pi.registerTool(bwEditTool(bw));
-	registerBitwarden(pi, bw, omp);
+	registerBitwarden(pi, bw, omp, scope);
 	// Ente Auth: the `ente` CLI keeps its own login; these tools only read codes.
 	registerEnte(pi);
 	pi.registerCommand("vault", {

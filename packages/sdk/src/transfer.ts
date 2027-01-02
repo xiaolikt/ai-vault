@@ -5,6 +5,7 @@ import { tr } from "./i18n.js";
 import { forDialog } from "./prompt.js";
 import { settingsCli, type SettingsAuth } from "./settings.js";
 import { callOpts, tokenArgs } from "./session.js";
+import { listLocalEntries } from "./local.js";
 import type { ItemSummary, VaultItem } from "./types.js";
 
 type SaveMode = BitwardenSaveResult["mode"];
@@ -51,7 +52,7 @@ async function link(auth: SettingsAuth, item: VaultItem, bitwardenId: string): P
 	} catch (error) {
 		if (!unsupported(error, "unrecognized subcommand", "link-bitwarden")) throw error;
 		// CLI 0.25 has no atomic link operation. Check the revision again before saving.
-		const { items } = await cli.json<{ items: ItemSummary[] }>(["list", ...tokenArgs(auth)], opts);
+		const { items } = await listLocalEntries(auth);
 		if (!items.some(entry => entry.name === item.name && entry.updatedAt === item.updatedAt)) {
 			throw new Error("local entry changed during export");
 		}
@@ -74,7 +75,7 @@ export async function exportLocalEntries(
 		}
 	};
 	assertCurrent();
-	const entries = (await cli.json<{ items?: ItemSummary[] }>(["list", ...tokenArgs(auth)], callOpts(auth, signal))).items ?? [];
+	const { items: entries } = await listLocalEntries(auth, signal);
 	const byName = (name: string) => entries.find((entry) => entry.name.toLowerCase() === name.toLowerCase());
 	let chosen: ItemSummary[];
 	if (req.names) {

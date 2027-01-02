@@ -8,6 +8,7 @@
 
 mod approval;
 mod audit;
+mod bitwarden;
 mod cli;
 mod config;
 mod crypto;

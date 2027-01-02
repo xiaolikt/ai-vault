@@ -69,7 +69,7 @@ For SSH, pass the item ID from `bw_list` and `field: "privateKey"` to `bw_run` (
 
 ```
 /vault init | unlock | lock | status | list | add | remove
-/vault mode [never|time|session]      unlock policy (switching needs the master password)
+/vault mode [every|time|never]      unlock policy (switching needs the master password)
 /vault settings [key value]           bitwarden.*, ente.*
 /vault ente-key                       save Ente's ENTE_CLI_VAULT_KEY
 /vault grant <name> [minutes] | revoke <name|all> | audit [n]
@@ -77,18 +77,23 @@ For SSH, pass the item ID from `bw_list` and `field: "privateKey"` to `bw_run` (
 /bw status|unlock|lock|clear
 ```
 
+After `bw login`, use `/bw unlock` to reuse a verified session or the exact
+login `bw-cli` in the unlocked local vault (`AI_VAULT_BW_ENTRY` overrides its
+name). Normal vault read permissions apply. Without a usable local session
+or a matching login, enter your Bitwarden master password in the window.
+Manual input is not saved as a login. Never enter a master password in chat.
+
 ## Unlock policies
 
 When the local store asks for its master password is a per-machine setting (`/vault mode`, switching needs the password):
 
 | Mode | Behaviour |
 |---|---|
+| `time` (default, 4 hours) | asks once, then every pi/omp process on the machine shares that unlock for N hours |
 | `every` | asks on every call; nothing is kept that could open the store |
 | `never` | never asks, and reads open no window — the "the agent may use these freely" passwords |
 
 By default (`time`) a read opens no window either: the master password that unlocked the session is the approval, and every read is audited. `/vault confirm on` puts a window on every read.
-| `time` | asks again N hours after the unlock (default 8) |
-| `time` (default, 4 h) | once, then every pi/omp process on the machine uses that unlock for N hours |
 
 `vault_get` returns metadata only (never the secret). On a local miss it searches Bitwarden and shows you the metadata; following `bitwarden.import`, the hit is imported into ai-vault (so it never touches Bitwarden again). Use `vault_run` to use a local secret without showing it, and `bw_run` / `bw_inject` / `bw_clipboard` for Bitwarden. So **only the passwords you approve for import ever enter ai-vault**.
 

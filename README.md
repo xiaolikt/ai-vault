@@ -526,7 +526,7 @@ nothing.
 /vault init                        create the local store (dialog sets the master password)
 /vault add card:Visa brand=Visa code   type:name, fields on the line, a bare field typed in a dialog
 /vault unlock | lock               unlock / lock this session
-/vault mode [never|time|session]   show / switch the unlock policy (switching needs the password)
+/vault mode [every|time|never]   show / switch the unlock policy (switching needs the password)
 /vault settings [key value]        show / change settings (bitwarden.*, ente.*)
 /vault ente-key                    save Ente's ENTE_CLI_VAULT_KEY (no keychain, no login)
 /vault status                      state, expiry, grants left
@@ -558,8 +558,24 @@ nothing.
 
 ## Bitwarden
 
-Requires `bw` (run `bw login` first). The first use asks for the master password
-in a window; after that each call only needs "allow" in the confirm window.
+Run `bw login` first. To unlock Bitwarden explicitly, use `/bw unlock` in Pi,
+omp or OpenCode, or `ai-vault bw-unlock` in a terminal with `bw` on PATH.
+The terminal command requires an unlocked local vault to seal a new session.
+It prints status only, not a key, and does not set `BW_SESSION` in your shell.
+
+An explicit unlock first reuses a verified session. Otherwise it looks for the
+exact local login `bw-cli` (override with `AI_VAULT_BW_ENTRY`, or `--entry NAME`
+on the CLI). The login follows normal vault read approvals. If absent, enter
+the Bitwarden master password in the window. The plugins also offer manual
+entry if no local session is available. Cancel to stop, without a retry.
+For one-time terminal input from a trusted pipe, `--bw-password-stdin` reads
+one line instead of using the login. Manual input is never saved as a login.
+Only the session is sealed under `bitwarden.unlock` and `bitwarden.hours`.
+
+A saved master password is an ordinary local login with the same access
+rules as other logins. Prefer manual entry if you don't want to store it.
+After `/bw lock`, background tools still ask for a password rather than
+automatically reading that login.
 
 - To run a command without the secret entering the conversation: `bw_run`. The
   value is in the child's environment and gone when the command ends; the raw
@@ -572,7 +588,7 @@ in a window; after that each call only needs "allow" in the confirm window.
 - The confirm window shows the **entry actually matched** (name + username), not
   the reference the model gave.
 - `/bw lock` drops the current binding's session key and the sealed copy, so
-  the next call asks for the master password again; a global `bw lock` runs
+  the next ordinary tool call asks for the master password again; a global `bw lock` runs
   only if this command releases the last key in this process. That global
   lock can invalidate keys in other processes using the same CLI profile.
 - Hosts sharing a store serialize Bitwarden unlocks. Each waiter checks the

@@ -130,6 +130,18 @@ test("time mode without a saved key passes no vault key", async () => {
 	assert.match(enteEnv(), /^key=$/m);
 });
 
+test("/vault ente-key seals the dialog input without printing it", async () => {
+	const b = bind(aiVault, true);
+	const { ctx, notes, last } = makeCtx();
+	answers.master(dir, "correct horse battery");
+	answers.entryPassword(dir, "synthetic-ente-key");
+	await b.cmd("ente-key", ctx);
+	assert.equal(last().type, "info");
+	assert.doesNotMatch(JSON.stringify(notes), /synthetic-ente-key/);
+	await b.tool("ente_list", {}, ctx);
+	assert.match(enteEnv(), /^key=synthetic-ente-key$/m);
+});
+
 test("a fresh binding uses the sealed Ente key in every mode", async () => {
 	const bin = process.env.AI_VAULT_BIN;
 	const set = setSetting("ente.unlock", "never");

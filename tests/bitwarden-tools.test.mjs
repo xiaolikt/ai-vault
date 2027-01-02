@@ -409,9 +409,9 @@ test("locking during approval invalidates the pending Bitwarden request", async 
 });
 
 test("locking during secret entry prevents the pending Bitwarden write", async () => {
-	const { createBitwardenItem, lock, newBwState } = await import("@xiaolikt/ai-vault-sdk/bw-core");
+	const { createFromTool, lock, newBwState } = await import("@xiaolikt/ai-vault-sdk/bw-core");
 	const st = newBwState();
-	const host = { askMasterPassword: async () => "testmaster", setInterval: () => ({ clear() {} }) };
+	const host = { askMasterPassword: async () => "testmaster", confirm: async () => true, setInterval: () => ({ clear() {} }) };
 	const log = join(dir, "bw.log");
 	rmSync(log, { force: true });
 	const askSecret = async () => {
@@ -419,7 +419,7 @@ test("locking during secret entry prevents the pending Bitwarden write", async (
 		return "mock-password";
 	};
 	await assert.rejects(
-		createBitwardenItem(st, host, { name: "CancelledCreate", type: "login", secrets: ["password"] }, { askSecret }),
+		createFromTool(st, host, { name: "CancelledCreate", type: "login", secrets: ["password"] }, askSecret),
 		/session changed/,
 	);
 	assert.doesNotMatch(readFileSync(log, "utf8"), /create item/);

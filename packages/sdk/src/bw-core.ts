@@ -18,10 +18,11 @@ import { existsSync, promises as fs } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { bitwardenItems, filterItems, isSecretField, ITEM_TYPES, localItemToBitwarden, parseItemType } from "./import-map.js";
-import type { Draft, Field, ItemType, VaultItem } from "./types.js";
+import type { Draft, Field, ItemSummary, ItemType, VaultItem } from "./types.js";
 import { CliError, npmShimLaunch, type CliLaunch } from "./cli.js";
 import { approvalDecision, getSettingsSafe, settingsCli, type ApprovalAction, type Settings, type SettingsAuth } from "./settings.js";
 import { tr } from "./i18n.js";
+import { ensureUnlocked as unlockLocal, tokenArgs, type Scope } from "./session.js";
 import { loginPassword } from "./entry.js";
 import { LOCAL_FIELD_RE, readLocalField } from "./field.js";
 import { forDialog, untilAborted, type PromptHost } from "./prompt.js";
@@ -1228,6 +1229,59 @@ function isCurrent({ signal, auth }: UnlockWaiter): boolean {
 	return !signal?.aborted && (!auth || auth.current());
 }
 
+/**
+ * Only an explicit /bw unlock may use a local login. Background tools still prompt after /bw lock.
+ * The native bw-unlock subcommand (crates/ai-vault/src/cli.rs) applies the same local-login
+ * policy for callers without a host; keep the two in sync.
+ */
+export async function unlockBitwardenCli(st: BwState, host: BwHost, scope: Scope, dialogs: PromptHost): Promise<void> {
+	const binding = scope.cancel.signal;
+	const cli = settingsCli();
+	await ensureUnlocked(st, {
+		...host,
+		async askMasterPassword(signal) {
+			const name = (process.env.AI_VAULT_BW_ENTRY ?? "bw-cli").trim();
+			if (!name) throw new Error("AI_VAULT_BW_ENTRY must name a local login.");
+			const request = signal ? AbortSignal.any([signal, binding]) : binding;
+			if (!cli.available || !existsSync(path.join(cli.dir, "store.json"))) return host.askMasterPassword(request);
+			const token = scope.token;
+			const current = () => !request.aborted && scope.token === token;
+			let list;
+			try {
+				// Do not open a second, local master-password dialog just to check for the login.
+				list = await cli.json<{ items: ItemSummary[] }>(["list", ...tokenArgs({ token })], {
+					signal: request, current, env: { AI_VAULT_NO_UI: "1" },
+				});
+			} catch (error) {
+				if (current() && !token && error instanceof CliError && (error.auth || error.needsUi === "password")) {
+					return host.askMasterPassword(request);
+				}
+				throw error;
+			}
+			const item = list.items.find(i => i.name.toLowerCase() === name.toLowerCase());
+			if (!item) return host.askMasterPassword(request);
+			if (item.type !== "login") throw new Error("The Bitwarden entry must be a local login.");
+			const auth = await unlockLocal(scope, {
+				requester: host.sessionLabel ?? "bw-unlock", dialogs,
+				notify(message) { throw new Error(message); },
+			}, request);
+			if (!auth) throw new Error("Cancelled.");
+			const result = await readLocalField(auth, {
+				name: item.name, field: "password", reason: "Unlock Bitwarden CLI",
+				confirm: {
+					title: tr("ai-vault · unlock Bitwarden", "ai-vault · 解锁 Bitwarden"),
+					message: tr(
+						`Use "${forDialog(item.name)}" to unlock Bitwarden CLI? This grants the same requester read access for 5 minutes.`,
+						`使用「${forDialog(item.name)}」解锁 Bitwarden CLI？同一请求方将获得 5 分钟读取授权。`,
+					),
+				},
+			}, dialogs, request);
+			if (!auth.current()) throw new Error("Cancelled: vault session changed.");
+			return result.value;
+		},
+	}, binding);
+}
+
 export async function ensureUnlocked(st: BwState, host: BwHost, signal?: AbortSignal, auth?: SettingsAuth): Promise<string> {
 	const waiter = { signal: requestSignal(signal, auth), auth };
 	if (!isCurrent(waiter)) throw new Error("Cancelled: vault session changed.");
@@ -1358,7 +1412,7 @@ async function refreshSession(st: BwState, host: BwHost, signal: AbortSignal, wa
 		});
 		if (r.code !== 0) {
 			await auditEvent("unlock", "deny=bad-password", st.sessionLabel);
-			throw new Error(`Unlock failed (wrong master password or CLI error). ${tail(r.stderr, 120)}`);
+			throw new Error("Unlock failed (wrong master password or CLI error).");
 		}
 		const key = r.stdout.replace(/[\r\n]+$/, "");
 		if (!key) throw new Error("Unlock failed: empty session key.");
@@ -1663,22 +1717,6 @@ export async function saveLocalItemToBitwarden(
 	return { id: sourceId ?? "", name: item.name, mode, relinked };
 }
 
-/**
- * Create an item in Bitwarden directly, with nothing in the local store.
- *
- * Login passwords can be supplied explicitly or collected through the host.
- * Other secrets come from individual prompts. The payload travels on stdin.
- */
-export async function createBitwardenItem(
-	st: BwState,
-	host: BwHost,
-	req: BitwardenCreateRequest,
-	options: BitwardenCreateOptions,
-	signal?: AbortSignal,
-): Promise<BitwardenSaveResult> {
-	return writeNewItem(st, host, req, options, planCreate(req), signal);
-}
-
 function planCreate(req: BitwardenCreateRequest) {
 	if (!req.name.trim()) throw new Error("the item needs a name");
 	const kind = req.type;
@@ -1739,13 +1777,13 @@ export async function createFromTool(
 	const { given, secrets, planned } = plan;
 	const epoch = st.epoch;
 	const shown = [
-		...(input.username ? [`Username: ${forDialog(input.username, 60)}`] : []),
+		...(input.username ? [`${tr("Username:", "用户名:")} ${forDialog(input.username, 60)}`] : []),
 		...Object.entries(given).map(([f, v]) => `${f} ${forDialog(v, 120)}`),
 		...secrets.map((f) => `${f} ••••`),
 		...planned.fields.map((f) => `${f.name} ${forDialog(f.value, 120)}`),
 		...planned.hidden.map((name) => `${name} ••••`),
-		...(input.uri ? [`URI: ${forDialog(input.uri, 120)}`] : []),
-		...(input.notes ? [`Notes: ${forDialog(input.notes, 120)}`] : []),
+		...(input.uri ? [`${tr("URI:", "网址:")} ${forDialog(input.uri, 120)}`] : []),
+		...(input.notes ? [`${tr("Notes:", "备注:")} ${forDialog(input.notes, 120)}`] : []),
 	];
 	const folder = input.folder?.trim();
 	const assertCurrent = () => {

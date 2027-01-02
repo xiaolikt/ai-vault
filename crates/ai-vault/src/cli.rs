@@ -95,6 +95,17 @@ enum Cmd {
         #[arg(long, env = "AI_VAULT_TOKEN")]
         token: Option<String>,
     },
+    /// Unlock the logged-in Bitwarden CLI and seal its session for ai-vault
+    BwUnlock {
+        /// Local login holding the Bitwarden master password (otherwise prompt)
+        #[arg(long, default_value = "bw-cli", env = "AI_VAULT_BW_ENTRY")]
+        entry: String,
+        /// Read a one-time Bitwarden password from stdin instead of using a saved login
+        #[arg(long, conflicts_with = "password_stdin")]
+        bw_password_stdin: bool,
+        #[arg(long, env = "AI_VAULT_TOKEN")]
+        token: Option<String>,
+    },
     /// The persisted `bw` session key (bitwarden.unlock = never | time)
     BwSession {
         /// get | put | clear
@@ -403,6 +414,9 @@ fn dispatch(cmd: Cmd, paths: &Paths, json: bool) -> Outcome {
         Cmd::Settings { key, value, password_stdin, token } => {
             settings(paths, &out, token.as_deref(), key.as_deref(), value.as_deref(), None, password_stdin)
         }
+        Cmd::BwUnlock { entry, bw_password_stdin, token } => {
+            bw_unlock(paths, &out, token.as_deref(), &entry, bw_password_stdin)
+        }
         Cmd::BwSession { action, token } => sealed_session(paths, &out, Kind::Bitwarden, &action, token.as_deref()),
         Cmd::EnteSession { action, token } => sealed_session(paths, &out, Kind::Ente, &action, token.as_deref()),
         Cmd::Mode { action, value, hours, password_stdin, token } => {
@@ -623,6 +637,11 @@ fn hold_bw_session_lock(paths: &Paths, out: &Out) -> Outcome {
                 out.value(json!({ "ok": true }), || "ready".into());
             }
             Event::Closed(result) => {
+                // A host that queued for the lock and left before it was held
+                // never saw "ready": JSON mode still owes its one object.
+                if result.is_ok() && guard.is_none() {
+                    out.json_value(json!({ "ok": false, "cancelled": true }));
+                }
                 return result.map(|_| ()).map_err(|e| Fault::Error(format!("cannot read stdin: {e}")));
             }
         }
@@ -1847,6 +1866,89 @@ fn provider_policy(config: &config::Config, kind: Kind) -> config::StorePolicy {
     }
 }
 
+// The SDK's unlockBitwardenCli (packages/sdk/src/bw-core.ts) mirrors this local-login
+// policy for host callers; keep the two in sync.
+fn bw_unlock(paths: &Paths, out: &Out, token: Option<&str>, entry: &str, from_stdin: bool) -> Outcome {
+    use crate::bitwarden::{self, Status};
+    use zeroize::Zeroizing;
+
+    let entry = entry.trim();
+    if entry.is_empty() {
+        return Err(Fault::Usage(
+            tr("expected a non-empty Bitwarden login name", "Bitwarden 登录条目名不能为空").into(),
+        ));
+    }
+    let _guard = session::PromptLock::bitwarden(paths)?;
+    let kind = Kind::Bitwarden;
+    let cached = {
+        let _store = StoreLock::acquire(paths)?;
+        sealed::load(paths, kind)?
+            .filter(|stored| !stored.needs_policy_check())
+            .and_then(|stored| stored.key(paths, kind).ok())
+            .map(Zeroizing::new)
+    };
+    if let Some(key) = cached {
+        if bitwarden::status(Some(&key))? == Status::Unlocked {
+            out.value(json!({"ok": true, "unlocked": true, "via": "session"}), || {
+                tr("Bitwarden: unlocked (existing session)", "Bitwarden：已解锁（沿用现有会话）").into()
+            });
+            return Ok(());
+        }
+    }
+    if bitwarden::status(None)? == Status::Unauthenticated {
+        return Err(Fault::Auth(
+            tr("Bitwarden CLI is not logged in; run `bw login` first", "Bitwarden CLI 尚未登录；请先运行 `bw login`")
+                .into(),
+        ));
+    }
+
+    // An unlock invalidates the previous bw key. Require authority to save its replacement first.
+    let session = load_session(paths, token)?;
+    let payload = payload_with(&session, &open_store(paths)?)?;
+    let login = store::find(&payload.items, entry);
+    let (password, via) = if from_stdin {
+        (read_password()?, "manual")
+    } else if let Some(item) = login {
+        if item.r#type != ItemType::Login || item.password.is_empty() {
+            return Err(Fault::Usage(
+                tr(
+                    "the Bitwarden entry must be a login with a password",
+                    "指定的 Bitwarden 条目必须是带密码的登录条目",
+                )
+                .into(),
+            ));
+        }
+        authorize_read(paths, &session, payload.config.unlock.confirm, item, Some("Unlock Bitwarden CLI"), None)?;
+        (item.password.clone(), "entry")
+    } else {
+        let password = ask_password(
+            paths,
+            tr("Bitwarden · master password", "Bitwarden · 主密码"),
+            tr("Unlock Bitwarden CLI (not saved)", "解锁 Bitwarden CLI（不会保存主密码）"),
+        )?;
+        (password, "manual")
+    };
+    let password = Zeroizing::new(password);
+    let current = revalidate_session(paths, &session, &open_store(paths)?)?;
+    if via == "entry" && store::find(&current.items, entry) != login {
+        return Err(Fault::Denied(
+            tr("Bitwarden login changed during unlock", "解锁期间本地登录条目发生了变化").into(),
+        ));
+    }
+    let key = bitwarden::unlock(&password).map_err(|error| {
+        audit::append(&paths.audit(), &session.requester, "bw_unlock_failed", None, Some(via));
+        Fault::Error(error)
+    })?;
+    let _store = StoreLock::acquire(paths)?;
+    let current = revalidate_session(paths, &session, &open_store(paths)?)?;
+    let expires_at = sealed::save(paths, kind, &key, current.config.bitwarden.store)?;
+    audit::append(&paths.audit(), &session.requester, "bw_unlock", None, Some(via));
+    out.value(json!({"ok": true, "unlocked": true, "via": via, "expiresAt": expires_at}), || {
+        tr("Bitwarden: unlocked for ai-vault", "Bitwarden：已为 ai-vault 解锁").into()
+    });
+    Ok(())
+}
+
 fn sealed_session(paths: &Paths, out: &Out, kind: Kind, action: &str, token: Option<&str>) -> Outcome {
     match action.trim() {
         "" | "get" => {
@@ -2054,6 +2156,25 @@ fn get(
         ))
     })?;
 
+    let via =
+        authorize_read(paths, &session, payload.config.unlock.confirm, &item, reason, Some((answer_stdin, approval)))?;
+
+    let mut value = serde_json::to_value(&item).map_err(|e| Fault::Error(e.to_string()))?;
+    if let Some(record) = value.as_object_mut() {
+        record.insert("via".into(), json!(via));
+    }
+    out.value(value.clone(), || serde_json::to_string_pretty(&value).unwrap_or_default());
+    Ok(())
+}
+
+fn authorize_read(
+    paths: &Paths,
+    session: &Session,
+    confirm: bool,
+    item: &Item,
+    reason: Option<&str>,
+    relay: Option<(bool, Option<String>)>,
+) -> Result<&'static str, Fault> {
     let now = session::now_ms();
     // `never` mode is the "the agent may use these freely" mode: the machine-wide
     // session is the authorization, so no window opens on each read.
@@ -2067,7 +2188,7 @@ fn get(
     // opened can only exist because the user typed the password (a token the
     // model finds on disk is useless without the host secret). Every read is
     // still written to the audit log, entry by entry.
-    let no_confirm = !payload.config.unlock.confirm;
+    let no_confirm = !confirm;
     let via = if auto {
         "no-password"
     } else if every {
@@ -2089,12 +2210,16 @@ fn get(
             dialog::for_dialog(&session.requester, 40),
             tr("Reason:", "原因:"),
             dialog::for_dialog(reason_text, 120),
-            tr(
-                "Allowing lets the same requester read it again for 5 minutes. The password enters the conversation.",
-                "允许后 5 分钟内同一请求方可再次读取。密码会进入对话。"
-            )
+            if relay.is_none() {
+                tr("Use this password once to unlock the Bitwarden CLI?", "仅本次使用该密码解锁 Bitwarden CLI？")
+            } else {
+                tr(
+                    "Allowing lets the same requester read it again for 5 minutes. The password enters the conversation.",
+                    "允许后 5 分钟内同一请求方可再次读取。密码会进入对话。"
+                )
+            }
         );
-        let approved = if answer_stdin {
+        let approved = if let Some((true, approval)) = &relay {
             if session.mac.is_none() {
                 return Err(Fault::Usage("--answer-stdin requires an explicit session token".into()));
             }
@@ -2116,7 +2241,7 @@ fn get(
             let Some(approval) = approval else {
                 return Err(Fault::Usage("--answer-stdin needs --approval <hmac of the answer>".into()));
             };
-            if !approval_ok(&secret, &session.token, &item.name, answer, &approval) {
+            if !approval_ok(&secret, &session.token, &item.name, answer, approval) {
                 audit::append(&paths.audit(), &session.requester, "read_deny", Some(&item.name), Some("bad-approval"));
                 return Err(Fault::Denied(format!("approval signature mismatch for \"{}\"", item.name)));
             }
@@ -2139,15 +2264,15 @@ fn get(
                 item.name
             )));
         }
-        if session.mac.is_some() {
+        if relay.is_some() && session.mac.is_some() {
             "interactive-grant"
         } else {
             "interactive-once"
         }
     };
 
-    update_session(paths, &session, |current, payload| {
-        if store::find(&payload.items, &item.name) != Some(&item) {
+    update_session(paths, session, |current, payload| {
+        if store::find(&payload.items, &item.name) != Some(item) {
             return Err(Fault::Error(format!("\"{}\" changed during this call — try again", item.name)));
         }
         let now = session::now_ms();
@@ -2176,13 +2301,7 @@ fn get(
         _ => None,
     };
     audit::append(&paths.audit(), &session.requester, "read_allow", Some(&item.name), policy_reason.or(reason));
-
-    let mut value = serde_json::to_value(&item).map_err(|e| Fault::Error(e.to_string()))?;
-    if let Some(record) = value.as_object_mut() {
-        record.insert("via".into(), json!(via));
-    }
-    out.value(value.clone(), || serde_json::to_string_pretty(&value).unwrap_or_default());
-    Ok(())
+    Ok(via)
 }
 
 struct AddRequest {
@@ -2265,12 +2384,17 @@ fn add(paths: &Paths, out: &Out, token: Option<String>, req: AddRequest) -> Outc
     if req.secrets_stdin {
         let supplied: std::collections::BTreeMap<String, String> = serde_json::from_str(&read_stdin_text()?)
             .map_err(|_| Fault::Usage("expected a JSON object of hidden fields on stdin".into()))?;
-        for (field, value) in supplied {
-            if !kind.fields().contains(&field.as_str()) || !is_secret_field(kind, &field) || value.is_empty() {
-                return Err(Fault::Usage("invalid or empty hidden field on stdin".into()));
+        for (raw, value) in supplied {
+            let field = resolve_field_name(kind, &raw)
+                .ok_or_else(|| Fault::Usage(format!("\"{raw}\" is not a field of a {}", kind_label(kind))))?;
+            if !is_secret_field(kind, &field) {
+                return Err(Fault::Usage(format!("\"{field}\" is not a hidden field; use --field for it")));
+            }
+            if value.is_empty() {
+                return Err(Fault::Usage(format!("hidden field \"{field}\" on stdin is empty")));
             }
             if data.contains_key(&field) {
-                return Err(Fault::Usage("duplicate hidden field".into()));
+                return Err(Fault::Usage(format!("duplicate hidden field \"{field}\"")));
             }
             to_type.retain(|name| name != &field);
             data.insert(field, serde_json::Value::String(value));
